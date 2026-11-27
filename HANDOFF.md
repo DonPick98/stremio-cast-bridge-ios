@@ -1,3 +1,13 @@
+# 0.8.1 (59) · Continuità Cast e attività in background · 2026-11-27
+
+Branch `fix/background-battery-20261127` da `8e7ad98`. CB-001/002/004/009/014 implementati da verificare. Il distacco del mittente Cast conserva il produttore locale e la posizione confermata. La riconnessione attende uno stato recente del ricevitore. Mantiene il flusso se è ancora attivo, riprende lo stesso percorso se la TV conferma che è vuota e rispetta lo stop o un altro contenuto. I tentativi di connessione rallentano fino a una volta al minuto in background.
+
+Il polling a riposo in background è disattivato. Una sessione diretta attiva viene controllata ogni 5 s mentre lavora in background. Il flusso locale conserva il controllo a 1 s. La batteria viene monitorata durante la sessione e le scritture di posizione e del progresso di sistema vengono saltate quando i valori sono invariati. Queste modifiche riducono attività periodica e scritture duplicate. Il consumo effettivo resta da misurare sullo stesso iPhone, con stessa sorgente e uguale durata, a schermo bloccato.
+
+Regressioni Swift locali della politica di riconnessione e polling passate. Build per iPhone e prova fuori app al simulatore tramite GitHub Actions. Da convalidare su iPhone e Chromecast per cambio app, blocco prolungato, interruzione con recupero, posizione e pause.
+
+---
+
 # 0.8.1 (58) · Efficienza, continuità e sottotitoli · 2026-11-18
 
 Candidata iPhone da `757e767d1fa954b9df45ad199e3625ca5694fc5b` su `fix/cast-energy-background`. Build unsigned e regressioni [44370789658](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/44370789658) passate. L'IPA ha 69.521.927 byte e SHA-256 `29368c479b68eeb405e509c7a376d4991bedefdfec4f736c4b2d76db68e3069a`. Verificati build 58 di app ed estensione, assenza di firma e provisioning per entrambe, `CC1AD845`, modalità `audio` e `processing`, bundle JS con licenza MIT. [Artifact CI](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/44370789658/artifacts/14459710978)

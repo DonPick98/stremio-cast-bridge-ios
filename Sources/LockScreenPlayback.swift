@@ -113,8 +113,8 @@ import BackgroundTasks
     }
     private func applyProgress() {
         guard #available(iOS 26.0,*),let task=task as? BGContinuedProcessingTask else{return}
-        task.progress.totalUnitCount=state.total
-        task.progress.completedUnitCount=state.completed
+        if task.progress.totalUnitCount != state.total { task.progress.totalUnitCount=state.total }
+        if task.progress.completedUnitCount != state.completed { task.progress.completedUnitCount=state.completed }
     }
     func finish(success:Bool=false) {
         let current=task;task=nil;onExpiration=nil;state.finish();lastProgressAt=nil

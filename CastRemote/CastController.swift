@@ -286,6 +286,7 @@ import AVFAudio
     private var work: Task<Void, Never>?
     private var loadRequest: GCKRequest?
     private var timer: Timer?
+    private var lastPersistedPosition: Double?
     private var lastGoodPosition: Double = 0
     private var loadPending = false
     private var loadAccepted = false
@@ -350,12 +351,17 @@ import AVFAudio
     private let lockScreen = LockScreenPlayback()
     private var lastDevice: GCKDevice?
     private var reconnectTask: Task<Void,Never>?
+    private var rejoinStatus = CastRejoinStatus()
     private var trackChangePending = false
     private var trackApplyTask: Task<Void,Never>?
     private var seekDispatchTask: Task<Void,Never>?
     private var seekIntent=PlaybackSeekIntent()
     private var seekRebuildPending=false
-    private var wantsPlayback = false
+    private var wantsPlayback = false {
+        didSet {
+            if wantsPlayback != oldValue { UIDevice.current.isBatteryMonitoringEnabled = wantsPlayback }
+        }
+    }
     private var lastDiagnosticSnapshot = Date.distantPast
     private var transferCheckpoint:(engine:ObjectIdentifier,time:Date,metrics:LocalTransferMetrics)?
     var displayTitle: String { MediaDisplayTitle.clean(selectedSource?.filename ?? selectedSource?.descriptionText.components(separatedBy:.newlines).first ?? "Video da Stremio") }
@@ -373,7 +379,6 @@ import AVFAudio
             self?.subtitlePlaybackWarning=issue
         }
         PlaybackDiagnostics.record(.app,["phase":"launch"])
-        UIDevice.current.isBatteryMonitoringEnabled = true
         NotificationCenter.default.addObserver(forName:UIApplication.didReceiveMemoryWarningNotification,object:nil,queue:.main) { _ in
             Task { @MainActor in PlaybackDiagnostics.record(.app,["phase":"memory_warning"]) }
         }
@@ -381,10 +386,6 @@ import AVFAudio
         if let positionKey { lastGoodPosition = UserDefaults.standard.double(forKey: positionKey) }
         CastActivityCommands.handler = { [weak self] command in await self?.handleCommand(command) ?? false }
         lockScreen.handler = { [weak self] command in await self?.handleCommand(command) ?? false }
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.updateStatus() }
-        }
-        timer?.tolerance=0.1
     }
     private var castSession: GCKCastSession? { GCKCastContext.sharedInstance().sessionManager.currentCastSession }
     private var client: GCKRemoteMediaClient? { castSession?.remoteMediaClient }
@@ -399,16 +400,23 @@ import AVFAudio
         return candidates.contains { contentDigest($0) == saved }
     }
     private func capturePosition() {
-        guard timeline.target == nil, timeline.queuedTarget == nil, !checkingStream, ownsCurrentMedia, !loadPending, let client,
+        guard connected, !rejoinStatus.pending, timeline.target == nil, timeline.queuedTarget == nil, !checkingStream, ownsCurrentMedia, !loadPending, let client,
               let state = client.mediaStatus?.playerState, state == .playing || state == .paused else { return }
         guard let value=receiverClock.capture(relative:client.approximateStreamPosition(),loaded:hasLoaded,suspended:backgroundServiceStopped) else{return}
         lastGoodPosition = value
-        if let positionKey { UserDefaults.standard.set(value, forKey: positionKey);UserDefaults.standard.set(Date(),forKey:positionKey+".updated") }
+        persistPosition(value, now:Date())
+    }
+    private func persistPosition(_ value: Double, now: Date) {
+        guard let positionKey, lastPersistedPosition.map({abs(value - $0) >= 0.1}) ?? true else { return }
+        UserDefaults.standard.set(value,forKey:positionKey)
+        UserDefaults.standard.set(now,forKey:positionKey+".updated")
+        lastPersistedPosition = value; lastPositionSave = now
     }
     func savePlaybackPosition(phase:String = "background") {
         capturePosition();syncStremioProgress(force:true)
         PlaybackDiagnostics.record(.app,["phase":phase,"position":PlaybackDiagnostics.number(lastGoodPosition)])
         recordEnergySnapshot(); PlaybackDiagnostics.shared.flush()
+        updateStatusTimer()
     }
     private func syncStremioProgress(completed:Bool=false,force:Bool=false) {
         guard let handoff,let confirmed=lastConfirmedPosition,confirmed.isFinite,confirmed>=0,duration.isFinite,duration>0 else{return}
@@ -472,7 +480,7 @@ import AVFAudio
         let report = [playbackEnergy.report,PlaybackDiagnostics.shared.report()].compactMap{$0}.joined(separator:"\n\n")
         UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic:report]],options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(3600)])
     }
-    func refreshConnection() {
+    func refreshConnection(retryImmediately: Bool = false) {
         // A handoff/permission alert can start preparation while inactive.
         // Declare the ongoing finite job once foreground becomes available;
         // never recreate a job expired/cancelled by the system or the user.
@@ -485,11 +493,12 @@ import AVFAudio
         if observedClient !== client {
             observedClient?.remove(self); observedClient = client; client?.add(self)
         }
-        client?.requestStatus()
+        if !rejoinStatus.pending { client?.requestStatus() }
         if let device = castSession?.device { lastDevice = device }
+        if retryImmediately && !manager.hasConnectedCastSession() { reconnectControls(immediate:true) }
         updateStatus()
         if resumePendingRecovery() { return }
-        if connected && wantsPlayback && prepared != nil && !busy && !loading && !hasLoaded && !loadPending {
+        if connected && !rejoinStatus.pending && wantsPlayback && prepared != nil && !busy && !loading && !hasLoaded && !loadPending {
             if recovery.attempts>0 {
                 if !recoverPlayback(allowVideoConversion:false) {
                     message="Il recupero automatico non è riuscito. Puoi riprovare dal punto conservato."
@@ -502,36 +511,114 @@ import AVFAudio
     func sessionManager(_ manager: GCKSessionManager, didResumeSession session: GCKSession) { refreshConnection() }
     @objc(sessionManager:didSuspendSession:withReason:)
     func sessionManager(_ manager:GCKSessionManager,didSuspend session:GCKSession,with reason:GCKConnectionSuspendReason) {
+        guard castSession == nil || castSession === session else { return }
         PlaybackDiagnostics.record(.cast,["phase":"suspend","code":String(reason.rawValue)])
-        guard wantsPlayback else { return }
-        connected = false; message = "Ricollego i controlli alla TV…"
-        reconnectControls()
+        castConnectionLost()
     }
     func sessionManager(_ manager: GCKSessionManager, didEnd session: GCKSession, withError error: Error?) {
+        guard castSession == nil || castSession === session else { return }
         var fields=error.map{PlaybackDiagnostics.errorFields($0,phase:"end")} ?? ["phase":"end"]
         fields["result"]=error == nil ? "normal":"error"
         PlaybackDiagnostics.record(.cast,fields)
-        if error != nil && wantsPlayback && (hasLoaded || localProcessing) {
-            connected = false; finishCommand(false)
-            message = "Ricollego i controlli alla TV…"
-            reconnectControls(); return
-        }
-        wantsPlayback = false; reconnectTask?.cancel(); reconnectTask = nil; lockScreen.clear()
-        stopCaptionDelivery()
-        streamCheckTask?.cancel(); checkingStream = false; loading = false
-        capturePosition(); stopLocalProcessing(); connected = false; playing = false; finishCommand(false)
-    }
-    func remoteMediaClient(_ client: GCKRemoteMediaClient, didUpdate mediaStatus: GCKMediaStatus?) { updateStatus() }
-    private func updateStatus() {
-        guard UIApplication.shared.applicationState == .active || localProcessing || lockScreen.active else { return }
-        connected = GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession()
-        PlaybackDiagnostics.shared.changed("connection",event:.cast,["connected":String(connected)])
-        guard !backgroundServiceStopped else{return}
-        guard let session = castSession, let client = session.remoteMediaClient, connected else {
-            if wantsPlayback { reconnectControls(); updateActivity(status:"Ricollego i controlli…") }
+        if wantsPlayback && (error != nil || UIApplication.shared.applicationState != .active) {
+            castConnectionLost()
             return
         }
+        capturePosition()
+        abandonDelivery()
+        connected = false; updateStatusTimer()
+    }
+    private func castConnectionLost() {
+        connected = false
+        if wantsPlayback && !backgroundServiceStopped {
+            if hasLoaded || loadPending || expectedContentID != nil { rejoinStatus.disconnected() }
+            progress.reset(); bufferingSince = nil
+            loadTimeout?.cancel(); loadTimeout = nil
+            subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
+            finishCommand(false)
+            message = "Ricollego i controlli alla TV…"
+            reconnectControls()
+        }
+        updateStatusTimer()
+    }
+    func remoteMediaClient(_ client: GCKRemoteMediaClient, didUpdate mediaStatus: GCKMediaStatus?) {
+        guard client === observedClient, client === self.client else { return }
+        updateStatus(fresh:mediaStatus != nil)
+    }
+    private func updateStatusTimer() {
+        let interval = CastStatusCadence.interval(foreground:UIApplication.shared.applicationState == .active,
+            connected:connected,deliveringLocally:localProcessing,starting:loadPending || checkingStream,
+            ownsPlayback:wantsPlayback && !backgroundServiceStopped)
+        guard timer?.timeInterval != interval else { return }
+        timer?.invalidate(); timer = nil
+        guard let interval else { return }
+        timer = Timer.scheduledTimer(withTimeInterval:interval,repeats:true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updateStatus() }
+        }
+        timer?.tolerance = interval / 10
+    }
+    private func updateStatus(fresh: Bool = false) {
+        defer { updateStatusTimer() }
+        let isConnected = GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession()
+        PlaybackDiagnostics.shared.changed("connection",event:.cast,["connected":String(isConnected)])
+        guard let session = castSession, let client = session.remoteMediaClient, isConnected else {
+            if connected { castConnectionLost() }
+            else if wantsPlayback && !backgroundServiceStopped { reconnectControls() }
+            return
+        }
+        connected = true
+        guard !backgroundServiceStopped else { return }
         reconnectTask?.cancel(); reconnectTask = nil
+        if rejoinStatus.pending {
+            let now = ProcessInfo.processInfo.systemUptime
+            if rejoinStatus.shouldRequest(now:now) { client.requestStatus() }
+            guard let status = client.mediaStatus else { return }
+            let owns = ownsCurrentMedia
+            let sameSession = loadedMediaSessionID.map { $0 > 0 && $0 == status.mediaSessionID } ?? false
+            let idle = status.playerState == .idle
+            let stopped = !loadPending && !checkingStream && idle && status.idleReason == .cancelled
+                && (owns || (sameSession && status.mediaInformation == nil))
+            let decision = rejoinStatus.observe(now:now,fresh:fresh,matches:owns,
+                hasMedia:status.mediaInformation != nil,idle:idle,stopped:stopped)
+            guard decision != .wait else { return }
+            rejoinStatus.reset()
+            PlaybackDiagnostics.record(.cast,["phase":"rejoin","result":String(describing:decision)])
+            switch decision {
+            case .owned:
+                if idle && status.idleReason == .finished && hasLoaded && !loadPending && !checkingStream {
+                    finishOwnedPlayback()
+                    return
+                }
+                if loadPending {
+                    // A fresh status for the requested content can outlive the
+                    // transport acknowledgement. Existing readiness checks still apply.
+                    loadAccepted = loadAccepted || !idle
+                    armLoadTimeout()
+                }
+            case .stopped:
+                abandonDelivery(); message = "Riproduzione interrotta."
+                return
+            case .otherMedia:
+                abandonDelivery(); message = "La TV sta riproducendo un altro contenuto."
+                return
+            case .missing:
+                if PlaybackCompletion.detachedEnd(finished:status.idleReason == .finished,hasLoaded:hasLoaded,
+                    pending:loadPending,informationPresent:false,currentSession:status.mediaSessionID,lastSession:loadedMediaSessionID) {
+                    finishOwnedPlayback()
+                    return
+                }
+                if !checkingStream {
+                    clearLoadRequest()
+                    if !recoverPlayback(allowVideoConversion:false,forceLocalOnDirectFailure:false) {
+                        abandonDelivery()
+                        message = "Il recupero automatico non è riuscito. Puoi riprovare dal punto conservato."
+                        playbackIssue = message
+                    }
+                }
+                return
+            case .wait: return
+            }
+        }
         if resumePendingRecovery() { return }
         if !userAdjustingVolume { volume = Double(session.currentDeviceVolume) }
         deviceMuted = session.currentDeviceMuted
@@ -549,10 +636,18 @@ import AVFAudio
             if PlaybackCompletion.detachedEnd(finished:status.playerState == .idle && status.idleReason == .finished,hasLoaded:hasLoaded,pending:loadPending,informationPresent:status.mediaInformation != nil,currentSession:status.mediaSessionID,lastSession:loadedMediaSessionID) {
                 finishOwnedPlayback();return
             }
+            if status.playerState == .idle, status.idleReason == .cancelled, hasLoaded, !loadPending,
+               status.mediaInformation == nil, let loadedMediaSessionID, loadedMediaSessionID > 0,
+               loadedMediaSessionID == status.mediaSessionID {
+                abandonDelivery(); message = "Riproduzione interrotta."
+                return
+            }
             // Receivers can reuse mediaSessionID across LOAD calls. Match the
             // expected content instead; never copy another video's position.
             guard ownsCurrentMedia else {
-                if hasLoaded && !loadPending && !checkingStream { stopCaptionDelivery();stopLocalProcessing(); hasLoaded = false; wantsPlayback = false; lockScreen.clear(); message = "La TV sta riproducendo un altro contenuto." }
+                if hasLoaded && !loadPending && status.mediaInformation != nil {
+                    abandonDelivery(); message = "La TV sta riproducendo un altro contenuto."
+                }
                 if !loadPending && timeline.target == nil { playing = false }
                 return
             }
@@ -585,8 +680,9 @@ import AVFAudio
                 lastGoodPosition = observed
                 let actual=status.streamPosition+streamOffset
                 if actual.isFinite,actual >= 0 { lastConfirmedPosition=actual;backgroundProcessing.update(position:actual) }
-                if let positionKey, observed > 0, Date().timeIntervalSince(lastPositionSave) >= 10 {
-                    UserDefaults.standard.set(observed, forKey: positionKey);UserDefaults.standard.set(Date(),forKey:positionKey+".updated"); lastPositionSave = Date()
+                let now = Date()
+                if observed > 0, now.timeIntervalSince(lastPositionSave) >= 10 {
+                    persistPosition(observed,now:now)
                 }
                 if !userSeeking { position = observed }
             }
@@ -639,26 +735,41 @@ import AVFAudio
             } else if status.playerState == .idle && currentLoad && status.idleReason == .finished {
                 finishOwnedPlayback()
             } else if status.playerState == .idle && currentLoad && status.idleReason == .cancelled {
-                stopCaptionDelivery()
-                wantsPlayback = false; lockScreen.clear()
-                loadPending = false; loading = false; loadTimeout?.cancel(); hasLoaded = false
-                stopLocalProcessing(); message = "Riproduzione interrotta."
-                updateActivity(status:"Riproduzione interrotta")
+                abandonDelivery(); message = "Riproduzione interrotta."
             }
         }
     }
-    private func reconnectControls() {
-        guard reconnectTask == nil, wantsPlayback, let device = lastDevice else { return }
+    private func reconnectControls(immediate: Bool = false) {
+        guard wantsPlayback, !backgroundServiceStopped, let device = lastDevice else { return }
+        if immediate { reconnectTask?.cancel(); reconnectTask = nil }
+        guard reconnectTask == nil else { return }
         reconnectTask = Task { [weak self] in
-            for delay in [1,2,4,8,12] {
-                try? await Task.sleep(nanoseconds:UInt64(delay)*1_000_000_000)
-                guard !Task.isCancelled, let self, self.wantsPlayback else { return }
+            var schedule = CastReconnectSchedule()
+            var delay: TimeInterval = immediate ? 0 : schedule.delay(foreground:UIApplication.shared.applicationState == .active)
+            while !Task.isCancelled {
+                if delay > 0 { try? await Task.sleep(nanoseconds:UInt64(delay * 1_000_000_000)) }
+                guard !Task.isCancelled, let self else { return }
+                guard self.wantsPlayback, !self.backgroundServiceStopped else { self.reconnectTask = nil; return }
                 let manager = GCKCastContext.sharedInstance().sessionManager
-                if manager.hasConnectedCastSession() { self.refreshConnection(); return }
-                if manager.connectionState != .connecting { _ = manager.startSession(with:device) }
+                if manager.hasConnectedCastSession(), self.client != nil {
+                    self.reconnectTask = nil; self.refreshConnection(); return
+                }
+                if !manager.hasConnectedCastSession(), manager.connectionState != .connecting {
+                    _ = manager.startSession(with:device)
+                }
+                delay = schedule.delay(foreground:UIApplication.shared.applicationState == .active)
             }
-            self?.reconnectTask = nil
         }
+    }
+    private func abandonDelivery() {
+        samplePlaybackEnergy(); playbackEnergy.end()
+        wantsPlayback = false; reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
+        recovery.reset(); progress.reset(); bufferingSince = nil
+        streamRequests.invalidate()
+        streamCheckTask?.cancel(); streamCheckTask = nil; checkingStream = false
+        clearLoadRequest(); finishCommand(false)
+        stopCaptionDelivery(); independentCaptions.stop(); stopLocalProcessing()
+        lockScreen.clear(); hasLoaded = false; playing = false
     }
     private func finishOwnedPlayback() {
         guard wantsPlayback || hasLoaded else{return}
@@ -669,6 +780,7 @@ import AVFAudio
         backgroundProcessing.finish(success:true)
         let continueSeries=(UserDefaults.standard.object(forKey:"cast.series.autoplay") as? Bool ?? true) && (SeriesNavigation.autoplayNext(orderedEpisodes,current:currentEpisodeID) != nil)
         stopCaptionDelivery();wantsPlayback=false;lockScreen.clear(reason:"finished")
+        reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
         loadPending=false;loading=false;loadTimeout?.cancel();loadRequest=nil
         if let positionKey { UserDefaults.standard.set(0,forKey:positionKey);UserDefaults.standard.set(Date(),forKey:positionKey+".updated") }
         sourceResume=nil;hasLoaded=false;lastGoodPosition=0;lastConfirmedPosition=nil
@@ -1181,7 +1293,12 @@ import AVFAudio
     }
     private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true) {
         PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay)])
-        guard let prepared, let client else { message = "Collega prima il Chromecast e scegli un file."; return }
+        guard let prepared else { return }
+        guard let client, GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
+            castConnectionLost()
+            _ = recoverPlayback(allowVideoConversion:false,forceLocalOnDirectFailure:false)
+            return
+        }
         guard !loadPending, subtitleRequest == nil else { return }
         // startPlayback captured the original-media position before replacing
         // the old engine. Reading it again here would lose the old stream offset.
@@ -1262,18 +1379,28 @@ import AVFAudio
             loadRequest = request; request.delegate = self
             message = "Invio il video al Chromecast…"
             updateActivity(status: "Caricamento")
-            loadTimeout?.cancel()
-            loadTimeout = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
-                guard !Task.isCancelled, let self, self.loadPending else { return }
-                self.loadPending = false; self.loading = false; self.loadRequest = nil
-                if self.advanceAutoplaySource(){return}
-                if self.recoverPlayback(allowVideoConversion:false) { return }
-                self.message = "La TV non ha avviato il video dopo l’adattamento automatico. La posizione è conservata."
-                self.playbackIssue = "La TV non ha avviato il flusso dopo l’adattamento automatico. La posizione è conservata."
-                self.updateActivity(status: "Apri l’app per riprovare")
-            }
+            armLoadTimeout()
+            updateStatusTimer()
         } catch { message = "Non riesco a preparare il video con queste tracce." }
+    }
+    private func clearLoadRequest() {
+        loadTimeout?.cancel(); loadTimeout = nil; loadPending = false
+        loading = false; loadAccepted = false; loadRequest = nil
+    }
+    private func armLoadTimeout() {
+        loadTimeout?.cancel()
+        loadTimeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds:20_000_000_000)
+            guard !Task.isCancelled, let self, self.loadPending else { return }
+            guard GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
+                self.castConnectionLost(); return
+            }
+            self.clearLoadRequest()
+            if self.advanceAutoplaySource() || self.recoverPlayback(allowVideoConversion:false) { return }
+            self.message = "La TV non ha avviato il video dopo l’adattamento automatico. La posizione è conservata."
+            self.playbackIssue = "La TV non ha avviato il flusso dopo l’adattamento automatico. La posizione è conservata."
+            self.updateActivity(status:"Apri l’app per riprovare")
+        }
     }
     func extractEmbeddedSubtitles() {
         guard let prepared, !busy, !loading else { return }
@@ -1850,7 +1977,7 @@ import AVFAudio
         controlRequests.invalidate();finishCommand(false)
         intentCorrectionRequest?.cancel();intentCorrectionRequest=nil;intentCorrection=nil;playbackIntent.reset()
         streamRequests.invalidate();loadedStreamGeneration=nil
-        wantsPlayback=false;reconnectTask?.cancel();reconnectTask=nil
+        wantsPlayback=false;reconnectTask?.cancel();reconnectTask=nil;rejoinStatus.reset()
         streamCheckTask?.cancel();streamCheckTask=nil;checkingStream=false
         seekDispatchTask?.cancel();seekDispatchTask=nil
         seekIntent.cancel();seekRebuildPending=false
@@ -1873,7 +2000,7 @@ import AVFAudio
         standardCaptions.stop();loadedDirectCaptionURLs=[:];loadedDirectCaptionIdentity=""
         subtitleDownloadBusy=false
     }
-    @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true) -> Bool {
+    @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true) -> Bool {
         guard prepared != nil,wantsPlayback else { return false }
         let alreadyPending=recovery.pending
         guard recovery.request() else {
@@ -1881,14 +2008,14 @@ import AVFAudio
             return false
         }
         if !alreadyPending,allowVideoConversion,localProcessing,localFallbackLevel < 2 { localFallbackLevel += 1 }
-        if !localProcessing { forceLocalPlayback=true }
+        if !localProcessing && forceLocalOnDirectFailure { forceLocalPlayback=true }
         PlaybackDiagnostics.record(.recovery,["phase":"queued","attempt":String(recovery.attempts),"position":PlaybackDiagnostics.number(lastConfirmedPosition ?? lastGoodPosition),"connected":String(connected)])
         if !connected { reconnectControls() }
         _ = resumePendingRecovery()
         return true
     }
     @discardableResult private func resumePendingRecovery() -> Bool {
-        guard wantsPlayback,prepared != nil,client != nil,
+        guard wantsPlayback,prepared != nil,client != nil,!rejoinStatus.pending,
               recovery.begin(connected:connected,blocked:checkingStream || loading || loadPending || subtitleRequest != nil) else { return false }
         playbackEnergy.addRecovery()
         transportRetries=recovery.attempts
@@ -1930,7 +2057,16 @@ import AVFAudio
         if request == intentCorrectionRequest { intentCorrectionRequest=nil;intentCorrection=nil;playbackIntent.reset();return }
         if request == subtitleRequest { subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil; subtitleIssue = "La TV non ha applicato il cambio. Puoi riprovare."; flushQueuedSeek(); return }
         if request == commandRequest { finishCommand(false); return }
-        if request == loadRequest { loadPending = false; loading = false; loadTimeout?.cancel(); loadRequest = nil; if advanceAutoplaySource(){return};if recoverPlayback(allowVideoConversion:false) { return }; message = "Errore Cast \(error.code): il formato non è stato riprodotto dopo l’adattamento automatico."; playbackIssue = message; updateActivity(status: "Apri l’app per riprovare") }
+        if request == loadRequest {
+            if rejoinStatus.pending { loadRequest = nil; return }
+            if !GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() {
+                loadRequest = nil; castConnectionLost(); return
+            }
+            clearLoadRequest()
+            if advanceAutoplaySource() || recoverPlayback(allowVideoConversion:false) { return }
+            message = "Errore Cast \(error.code): il formato non è stato riprodotto dopo l’adattamento automatico."
+            playbackIssue = message; updateActivity(status:"Apri l’app per riprovare")
+        }
     }
     func request(_ request: GCKRequest, didAbortWith abortReason: GCKRequestAbortReason) {
         var fields=requestFields(request,phase:"cast_abort");fields["code"]=String(abortReason.rawValue)
@@ -1939,7 +2075,11 @@ import AVFAudio
         if request == subtitleRequest { subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil; message = "Cambio sottotitoli interrotto. Riprova."; flushQueuedSeek(); return }
         if request == commandRequest { finishCommand(false); return }
         if request == loadRequest {
-            loadPending = false; loading = false; loadTimeout?.cancel(); loadRequest = nil
+            if rejoinStatus.pending { loadRequest = nil; return }
+            if !GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() {
+                loadRequest = nil; castConnectionLost(); return
+            }
+            clearLoadRequest()
             message = "Impossibile verificare l’avvio. Riprova: la posizione è conservata."
             updateActivity(status: "Apri l’app per riprovare")
         }
@@ -2000,7 +2140,7 @@ import AVFAudio
     }
     private func performActivityCommand(_ command: String) async -> Bool {
         let sourceToken = sourceRequests.generation
-        if client == nil || !connected { reconnectControls() }
+        if client == nil || !connected { reconnectControls(immediate:true) }
         for _ in 0..<20 {
             guard !Task.isCancelled else{return false}
             if client != nil { break }
@@ -2076,7 +2216,7 @@ import AVFAudio
         recovery.reset();progress.reset();lastConfirmedPosition=nil;confirmedChoice=nil;intentCorrection=nil
         transferCheckpoint=nil
         intentCorrectionRequest?.cancel();intentCorrectionRequest=nil
-        wantsPlayback = false; reconnectTask?.cancel(); reconnectTask = nil
+        wantsPlayback = false; reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
         trackApplyTask?.cancel(); trackApplyTask = nil; lockScreen.clear()
         embeddedCaptionTask?.cancel(); embeddedCaptionTask = nil
         seekDispatchTask?.cancel(); seekDispatchTask = nil
@@ -2088,7 +2228,7 @@ import AVFAudio
         stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0
         captionCache.removeAll(); captionFailures.removeAll()
         if let positionKey, lastGoodPosition > 0 { UserDefaults.standard.set(lastGoodPosition, forKey: positionKey) }
-        positionKey = nil
+        positionKey = nil; lastPersistedPosition = nil; lastPositionSave = .distantPast
         finishCommand(false)
         loadTimeout?.cancel(); loadPending = false; loading = false; loadAccepted = false; loadRequest = nil; bufferingSince = nil
         expectedContentID = nil; loadedSignature = nil; loadedSubtitle = nil; loadedStreamGeneration = nil;loadedMediaSessionID=nil
@@ -2099,6 +2239,7 @@ import AVFAudio
         UserDefaults.standard.removeObject(forKey: "cast.session.duration")
         lastGoodPosition = 0; position = 0; duration = 0
         timeline.reset(); playWhenReady = true; playing = false; transportRetries = 0
+        updateStatusTimer()
     }
     private func updateActivity(status: String) {
         if wantsPlayback && (hasLoaded || loadPending || localProcessing) {

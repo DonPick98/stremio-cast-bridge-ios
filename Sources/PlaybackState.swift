@@ -102,6 +102,65 @@ struct PlaybackRecoveryState {
     mutating func reset() { pending = false; attempts = 0 }
 }
 
+struct CastReconnectSchedule {
+    private var nextAttempt = 0
+    private static let initialDelays: [TimeInterval] = [1, 2, 4, 8, 12]
+
+    mutating func delay(foreground: Bool) -> TimeInterval {
+        guard nextAttempt < Self.initialDelays.count else { return foreground ? 30 : 60 }
+        defer { nextAttempt += 1 }
+        return Self.initialDelays[nextAttempt]
+    }
+}
+
+enum CastStatusCadence {
+    static func interval(foreground: Bool, connected: Bool, deliveringLocally: Bool,
+                         starting: Bool, ownsPlayback: Bool) -> TimeInterval? {
+        guard connected else { return nil }
+        if foreground || deliveringLocally || starting { return 1 }
+        return ownsPlayback ? 5 : nil
+    }
+}
+
+/// A connected sender is not proof that the receiver has restored its media
+/// status. An empty cached status cannot invalidate an existing delivery.
+struct CastRejoinStatus {
+    enum Decision: Equatable { case wait, owned, otherMedia, stopped, missing }
+    private(set) var pending = false
+    private var connectedAt: TimeInterval?
+    private var receivedStatus = false
+    private var lastRequest: TimeInterval?
+
+    mutating func disconnected() {
+        pending = true
+        connectedAt = nil
+        receivedStatus = false
+        lastRequest = nil
+    }
+
+    mutating func shouldRequest(now: TimeInterval) -> Bool {
+        guard pending else { return false }
+        if connectedAt == nil { connectedAt = now }
+        if let lastRequest, now - lastRequest < (now - (connectedAt ?? now) < 15 ? 5 : 15) { return false }
+        lastRequest = now; return true
+    }
+
+    mutating func observe(now: TimeInterval, fresh: Bool, matches: Bool,
+                          hasMedia: Bool, idle: Bool, stopped: Bool) -> Decision {
+        guard let connectedAt else { return .wait }
+        receivedStatus = receivedStatus || fresh
+        // The SDK may invoke its session callback before the media listener
+        // is rebound. A later status query provides the needed fresh sample.
+        guard receivedStatus else { return .wait }
+        if stopped { return .stopped }
+        if matches { return .owned }
+        if hasMedia { return .otherMedia }
+        return idle && now - connectedAt >= 5 ? .missing : .wait
+    }
+
+    mutating func reset() { self = Self() }
+}
+
 enum PlaybackCompletion {
     static func detachedEnd(finished:Bool,hasLoaded:Bool,pending:Bool,informationPresent:Bool,currentSession:Int,lastSession:Int?) -> Bool {
         guard let lastSession,lastSession>0 else { return false }
