@@ -4,7 +4,13 @@ Branch `fix/background-battery-20261127` da `8e7ad98`. CB-001/002/004/009/014 im
 
 Il polling a riposo in background è disattivato. Una sessione diretta attiva viene controllata ogni 5 s mentre lavora in background. Il flusso locale conserva il controllo a 1 s. La batteria viene monitorata durante la sessione e le scritture di posizione e del progresso di sistema vengono saltate quando i valori sono invariati. Queste modifiche riducono attività periodica e scritture duplicate. Il consumo effettivo resta da misurare sullo stesso iPhone, con stessa sorgente e uguale durata, a schermo bloccato.
 
-Regressioni Swift locali della politica di riconnessione e polling passate. Build per iPhone e prova fuori app al simulatore tramite GitHub Actions. Da convalidare su iPhone e Chromecast per cambio app, blocco prolungato, interruzione con recupero, posizione e pause.
+Regressioni Swift locali della politica di riconnessione e polling passate. Il commit applicativo è `dd71037c7e34555af8038f65f91a4544225340d8`. [Build iPhone 46009213346](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/46009213346) riuscita, inclusi test di regressione e packaging. IPA 69.526.145 byte, SHA-256 `a3f1fbf9f7a32482729559be314dacdd767287c84bcde0e153b4f09f97a84d9e`. Verificate versione e build di app ed estensione, assenza di firma e ricevitore `CC1AD845`.
+
+[Validazione nativa 46009213106](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/46009213106): build simulatore, controlli di sistema, callback di sospensione Cast e 5/5 scenari gateway passati. Il controllo `captionSync` è fallito e la suite si è fermata prima di matrice e background.
+
+Nella [prova mirata 46019778449](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/46019778449/job/140576104399) lo step `Verify transfer, pause, resume and cleanup in background` è riuscito. La sonda richiede il simulatore in background, almeno 60 secondi di trasferimento, pausa, ripresa e rilascio del motore. Lo step successivo di restituzione del JSON è fallito, perciò il job risulta fallito nel complesso e la durata esatta non è disponibile nel workspace.
+
+Da convalidare su iPhone e Chromecast per cambio app, blocco prolungato, interruzione con recupero, posizione e pause. Il consumo richiede un confronto sulla stessa sorgente, distinguendo cast diretto e conversione locale. L'API GitHub restituisce 403 da questo ambiente. Gli esiti di CB-001/002/004/009/014 sono riportati qui per il registro condiviso.
 
 ---
 
