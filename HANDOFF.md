@@ -4,7 +4,7 @@ Branch `feat/subtitle-phrase-sync` da `b7667f4`. Nuova voce proposta per il regi
 
 Regolazione disponibile a ±0,5 e ±0,1 s, entro ±300 s. Il ricevitore standard conserva al massimo 21 varianti per traccia. Gli scatti piccoli intorno al centro usano gli ID già registrati. Un valore fuori dalle varianti attuali ricentra il set con la procedura esistente e conserva la posizione. Le tracce grafiche hanno solo la regolazione numerica.
 
-Test Swift locali di WebVTT, ricerca, allineamento e ID al decimo passati. La build iPhone verifica anche dipendenze e integrazione su macOS. Resta il collaudo su iPhone e Chromecast reali con tracce testuali esterne e incorporate. L'aggiornamento del registro richiede l'API GitHub, bloccata nel cloud.
+Test Swift locali di WebVTT, ricerca, allineamento e ID al decimo passati. [Build e regressioni iPhone 46200329498](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/46200329498) riuscite sul commit `97067be`. IPA verificata, 69.630.006 byte, SHA-256 `425e6c9e18ddfe05298c4cc11e7940ede54604e9fd86e9a273a666a515782b29`, versione 0.8.2 (60) di app ed estensione, senza firma. Resta il collaudo su iPhone e Chromecast reali con tracce testuali esterne e incorporate. L'aggiornamento del registro richiede l'API GitHub, bloccata nel cloud.
 
 ---
 
