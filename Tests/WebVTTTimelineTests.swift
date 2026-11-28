@@ -20,6 +20,15 @@ import Foundation
         precondition(earlier.contains("00:00:00.000 --> 00:00:02.000") && !earlier.contains("Ciao"))
         let inlineDelayed = String(data:try WebVTTTimeline.rebased(annotated,offset:10,delay:0.5),encoding:.utf8)!
         precondition(inlineDelayed.contains("<00:00:01.000>Ciao"))
+        let tenthsDelayed = String(data:try WebVTTTimeline.rebased(annotated,offset:10,delay:0.1),encoding:.utf8)!
+        precondition(tenthsDelayed.contains("00:00:00.100 --> 00:00:02.100") && tenthsDelayed.contains("<00:00:00.600>Ciao"))
+        let transcript = "\u{feff}WEBVTT\r\n\r\nNOTE ignore this\r\nmetadata\r\n\r\n4\r\n00:06.200 --> 00:08.000 align:start\r\n<v Actor><i>Caffè &amp; tè</i></v>\r\n&lt;qui&gt;\r\n\r\n00:02.100 --> 00:04.000\r\n<00:02.250>Prima &amp;lt;\r\n"
+        let phrases = try WebVTTTimeline.phrases(transcript)
+        precondition(phrases.count == 2 && phrases[0].start == 2.1 && phrases[0].end == 4)
+        precondition(phrases[0].text == "Prima &lt;" && phrases[1].text == "Caffè & tè\n<qui>")
+        precondition(SubtitleCue.searchKey(phrases[1].text).contains(SubtitleCue.searchKey("CAFFE & TE   <qui>")))
+        let emptyPhrases = try WebVTTTimeline.phrases("WEBVTT\n\n00:02.000 --> 00:03.000\n<i></i>\n\n")
+        precondition(emptyPhrases.isEmpty)
         do { _ = try WebVTTTimeline.rebased("bad",offset:1); fatalError("Invalid subtitle accepted") } catch StreamHeaderError.invalid {}
         do { _ = try WebVTTTimeline.rebased("WEBVTT\n\n999999999999999999999999:00:00.000 --> 999999999999999999999999:00:01.000\nBad\n",offset:0); fatalError("Unbounded timestamp accepted") } catch StreamHeaderError.invalid {}
         print("Caption timeline tests passed: seeking, clipped cues, settings and text preservation")

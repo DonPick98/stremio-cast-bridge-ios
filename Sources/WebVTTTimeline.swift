@@ -11,14 +11,65 @@ enum SubtitleFetchError:LocalizedError {
     }
 }
 
+struct SubtitleCue: Identifiable, Sendable {
+    let id:Int
+    let start:Double
+    let end:Double
+    let text:String
+
+    static func searchKey(_ text:String) -> String {
+        text.split(whereSeparator: { $0.isWhitespace }).joined(separator:" ")
+            .folding(options:[.caseInsensitive,.diacriticInsensitive],locale:.current)
+    }
+}
+
 enum WebVTTTimeline {
+    private static let timing = #"^(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})\s+-->\s+(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})(.*)$"#
+
+    /// Read the unshifted source cues. A previously applied delay must never
+    /// be included in the timestamps used to calculate a new delay.
+    static func phrases(_ source:String) throws -> [SubtitleCue] {
+        guard source.utf8.count <= 1_048_576 else { throw StreamHeaderError.tooLarge }
+        let text = source.trimmingCharacters(in:.whitespacesAndNewlines.union(CharacterSet(charactersIn:"\u{feff}")))
+            .replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
+        guard text.hasPrefix("WEBVTT") else { throw StreamHeaderError.invalid }
+        let stamp = try NSRegularExpression(pattern:timing)
+        let markup = try NSRegularExpression(pattern:#"</?(?:[biucv]|lang|ruby|rt)(?:[. ].*?)?>|<\d{2,}:\d{2}(?::\d{2})?\.\d{3}>"#)
+        let entities = ["&lt;":"<","&gt;":">","&nbsp;":" ","&lrm;":"\u{200e}","&rlm;":"\u{200f}","&amp;":"&"]
+        let entityPattern = try NSRegularExpression(pattern:#"&(?:lt|gt|nbsp|lrm|rlm|amp);"#)
+        var cues:[SubtitleCue] = []
+        for (index,block) in text.components(separatedBy:"\n\n").dropFirst().enumerated() {
+            try Task.checkCancellation()
+            let lines = block.split(separator:"\n",omittingEmptySubsequences:false)
+            guard let first = lines.first,
+                  first != "NOTE", !first.hasPrefix("NOTE "), !first.hasPrefix("NOTE\t"),
+                  first != "STYLE", first != "REGION" else { continue }
+            let timingIndex = first.contains("-->") ? 0 : 1
+            guard lines.indices.contains(timingIndex) else { continue }
+            let line = String(lines[timingIndex])
+            let nsLine = line as NSString
+            guard let match = stamp.firstMatch(in:line,range:NSRange(location:0,length:nsLine.length)),
+                  let start = seconds(nsLine.substring(with:match.range(at:1))),
+                  let end = seconds(nsLine.substring(with:match.range(at:2))), end > start else { continue }
+            let payload = lines.dropFirst(timingIndex+1).joined(separator:"\n")
+            let plain = markup.stringByReplacingMatches(in:payload,range:NSRange(payload.startIndex...,in:payload),withTemplate:"")
+            let visible = NSMutableString(string:plain)
+            for entity in entityPattern.matches(in:plain,range:NSRange(plain.startIndex...,in:plain)).reversed() {
+                let value = (plain as NSString).substring(with:entity.range)
+                if let decoded = entities[value] { visible.replaceCharacters(in:entity.range,with:decoded) }
+            }
+            let phrase = visible.trimmingCharacters(in:.whitespacesAndNewlines)
+            if !phrase.isEmpty { cues.append(SubtitleCue(id:index,start:start,end:end,text:phrase)) }
+        }
+        return cues.sorted { ($0.start,$0.id) < ($1.start,$1.id) }
+    }
+
     static func rebased(_ text:String, offset:Double, delay:Double = 0, droppingEmptyCues:Bool = false) throws -> Data {
         let source = text.hasPrefix("\u{feff}") ? String(text.dropFirst()) : text
         guard source.utf8.count <= 1_048_576, source.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("WEBVTT"), offset.isFinite, offset >= 0, delay.isFinite, abs(delay) <= 300 else { throw StreamHeaderError.invalid }
         let origin = offset-delay
         let normalized = source.trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
-        let pattern = #"^(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})\s+-->\s+(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})(.*)$"#
-        let regex = try NSRegularExpression(pattern:pattern)
+        let regex = try NSRegularExpression(pattern:timing)
         let inline = try NSRegularExpression(pattern:#"<(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})>"#)
         var output: [String] = []
         for block in normalized.components(separatedBy:"\n\n") {

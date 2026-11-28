@@ -113,16 +113,41 @@ enum SubtitleCatalog {
 
 struct SubtitleWindow {
     let center:Double
-    static func normalized(_ value:Double) -> Double { value.isFinite ? (min(300,max(-300,value))*2).rounded()/2 : 0 }
-    init(center:Double) { self.center = Self.normalized(center) }
+    // Keep the number of Cast tracks and the server's memory budget stable.
+    // Tenth-second adjustments cluster around the applied delay.
+    private static let offsets = [-50,-40,-30,-20,-10,-5,-4,-3,-2,-1,0,1,2,3,4,5,10,20,30,40,50]
+    private let centerTenths:Int
+    private static func tenths(_ value:Double) -> Int {
+        value.isFinite ? Int((min(300,max(-300,value))*10).rounded()) : 0
+    }
+    static func normalized(_ value:Double) -> Double { Double(tenths(value))/10 }
+    static func alignmentDelay(playbackTime:Double,cueEnd:Double) -> Double? {
+        guard playbackTime.isFinite, cueEnd.isFinite, playbackTime >= 0, cueEnd >= 0 else { return nil }
+        let delay = playbackTime-cueEnd
+        guard (-300...300).contains(delay) else { return nil }
+        return normalized(delay)
+    }
+    init(center:Double) {
+        centerTenths = Self.tenths(center)
+        self.center = Double(centerTenths)/10
+    }
     func identifier(kind:Int,delay:Double) -> Int? {
-        let delta = Int(((Self.normalized(delay)-center)*2).rounded())
-        guard abs(delta) <= 10 else { return nil }
-        return delta == 0 ? kind : kind*10000 + delta+10
+        guard delay.isFinite,(-300...300).contains(delay) else { return nil }
+        let delta = Self.tenths(delay)-centerTenths
+        guard Self.offsets.contains(delta) else { return nil }
+        if delta == 0 { return kind }
+        let suffix = delta.isMultiple(of:5) ? delta/5 + 10 : 100 + delta
+        return kind*10000 + suffix
+    }
+    func delay(for id:Int) -> Double {
+        guard id >= 10000 else { return center }
+        let suffix = id%10000
+        let delta = suffix < 21 ? (suffix-10)*5 : suffix-100
+        return Double(centerTenths+delta)/10
     }
     func variants(kind:Int) -> [(id:Int,delay:Double)] {
-        (-10...10).compactMap { step in
-            let delay = center+Double(step)/2
+        Self.offsets.compactMap { delta in
+            let delay = Double(centerTenths+delta)/10
             guard (-300.0...300.0).contains(delay), let id = identifier(kind:kind,delay:delay) else { return nil }
             return (id,delay)
         }

@@ -55,7 +55,7 @@ enum EmbeddedMediaError: LocalizedError {
         guard let id = captionWindow.identifier(kind:kind,delay:delay), readyCaptions.contains(id) else { return nil }; return id
     }
     func setBurnedSubtitleDelay(_ delay:Double) {
-        player?.currentVideoSubTitleDelay = Int(SubtitleWindow.normalized(delay)*1_000_000)
+        player?.currentVideoSubTitleDelay = Int((SubtitleWindow.normalized(delay)*1_000_000).rounded())
     }
     private(set) var contentType = "video/mp4"
     private(set) var offset: Double = 0
@@ -269,7 +269,7 @@ enum EmbeddedMediaError: LocalizedError {
         media.addOption(":network-caching=1500")
         if let audioID, !repairInput { media.addOption(":audio-track-id=\(audioID)") }
         if let subtitleID {
-            media.addOption(":sub-delay=\(Int(SubtitleWindow.normalized(subtitleDelay)*10))")
+            media.addOption(":sub-delay=\(Int((SubtitleWindow.normalized(subtitleDelay)*10).rounded()))")
             media.addOption(repairInput ? ":sub-track=0" : ":sub-track-id=\(subtitleID)")
             let font = style.font == "serif" ? "Georgia" : style.font == "mono" ? "Courier New" : "Arial"
             media.addOption(":freetype-font=\(font)")

@@ -1,3 +1,13 @@
+# 0.8.2 (60) · Sincronizzazione sottotitoli da una frase
+
+Branch `feat/subtitle-phrase-sync` da `b7667f4`. Nuova voce proposta per il registro: FT-006, sincronizzazione visuale. Dalla selezione sottotitoli o da Opzioni tracce si apre l'elenco della traccia attiva. Le frasi mantengono i timestamp originali. La ricerca ignora maiuscole, accenti e spazi multipli. È possibile fissare il punto TV prima di cercare. Il tap allinea la fine della frase scelta al clock originale del ricevitore. Il ritardo resta in bozza finché non si preme Applica.
+
+Regolazione disponibile a ±0,5 e ±0,1 s, entro ±300 s. Il ricevitore standard conserva al massimo 21 varianti per traccia. Gli scatti piccoli intorno al centro usano gli ID già registrati. Un valore fuori dalle varianti attuali ricentra il set con la procedura esistente e conserva la posizione. Le tracce grafiche hanno solo la regolazione numerica.
+
+Test Swift locali di WebVTT, ricerca, allineamento e ID al decimo passati. La build iPhone verifica anche dipendenze e integrazione su macOS. Resta il collaudo su iPhone e Chromecast reali con tracce testuali esterne e incorporate. L'aggiornamento del registro richiede l'API GitHub, bloccata nel cloud.
+
+---
+
 # 0.8.1 (59) · Continuità Cast e attività in background · 2026-11-27
 
 Branch `fix/background-battery-20261127` da `8e7ad98`. CB-001/002/004/009/014 implementati da verificare. Il distacco del mittente Cast conserva il produttore locale e la posizione confermata. La riconnessione attende uno stato recente del ricevitore. Mantiene il flusso se è ancora attivo, riprende lo stesso percorso se la TV conferma che è vuota e rispetta lo stop o un altro contenuto. I tentativi di connessione rallentano fino a una volta al minuto in background.

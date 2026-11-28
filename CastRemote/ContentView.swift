@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var showTrackOptions = false
     @State private var showSubtitleAppearance = false
     @State private var showOnlineSubtitles = false
+    @State private var showSubtitleSync = false
     @State private var diagnosticsCopied = false
     @State private var showPreferences=false
     @State private var showEpisodes=false
@@ -67,6 +68,7 @@ struct ContentView: View {
             .sheet(isPresented:$showTrackOptions) { TrackOptionsView().environmentObject(cast) }
             .sheet(isPresented:$showSubtitleAppearance) { SubtitleAppearanceView().environmentObject(cast) }
             .sheet(isPresented:$showOnlineSubtitles) { SubtitleBrowserView().environmentObject(cast) }
+            .sheet(isPresented:$showSubtitleSync) { SubtitlePhraseSyncView().environmentObject(cast) }
             .sheet(item:$trackPicker,onDismiss:finishTrackAction) { snapshot in
                 TrackSelectionSheet(snapshot:snapshot,onSelect:{ key in
                     guard cast.sourceRevision == snapshot.sourceRevision else { return }
@@ -78,7 +80,7 @@ struct ContentView: View {
             }
             .onChange(of:cast.sourceRevision) { _ in
                 pendingTrackAction=nil;trackPicker=nil
-                showTrackOptions = false; showSubtitleAppearance = false; showOnlineSubtitles = false
+                showTrackOptions = false; showSubtitleAppearance = false; showOnlineSubtitles = false; showSubtitleSync = false
             }
             .alert("Diagnostica copiata",isPresented:$diagnosticsCopied) {
                 Button("OK",role:.cancel) { }
@@ -234,7 +236,7 @@ struct ContentView: View {
     private func finishTrackAction() {
         let action=pendingTrackAction;pendingTrackAction=nil
         if action == .online { showOnlineSubtitles=true }
-        else if action == .sync { showTrackOptions=true }
+        else if action == .sync { showSubtitleSync=true }
     }
     private var playButton: some View {
         Button { cast.load(preservePosition:cast.hasLoaded) } label: {
@@ -365,6 +367,7 @@ private struct TrackOptionsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showAppearance = false
     @State private var showOnline = false
+    @State private var showSync = false
     @State private var trackPicker:TrackPickerSnapshot?
     var body: some View {
         NavigationStack {
@@ -393,6 +396,9 @@ private struct TrackOptionsView: View {
                     }
                     if cast.selectedSubtitle != "none" {
                         Section("Sincronizzazione") {
+                            Button { showSync = true } label: {
+                                Label("Allinea da una frase",systemImage:"text.alignleft")
+                            }
                             SubtitleSyncControls()
                             if cast.loading { Button("Disattiva sottotitoli e riprendi") { cast.disableSubtitlesAndResume() } }
                         }
@@ -426,13 +432,14 @@ private struct TrackOptionsView: View {
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
             .sheet(isPresented:$showAppearance) { SubtitleAppearanceView().environmentObject(cast) }
             .sheet(isPresented:$showOnline) { SubtitleBrowserView().environmentObject(cast) }
+            .sheet(isPresented:$showSync) { SubtitlePhraseSyncView().environmentObject(cast) }
             .sheet(item:$trackPicker) { snapshot in
                 TrackSelectionSheet(snapshot:snapshot,onSelect:{ key in
                     guard cast.sourceRevision == snapshot.sourceRevision else { return }
                     if snapshot.audio { cast.selectAudio(key) } else { cast.selectSubtitle(key) }
                 }).equatable()
             }
-            .onChange(of:cast.sourceRevision) { _ in trackPicker=nil;showAppearance = false; showOnline = false; dismiss() }
+            .onChange(of:cast.sourceRevision) { _ in trackPicker=nil;showAppearance = false; showOnline = false; showSync = false; dismiss() }
     }
 }
 
@@ -453,6 +460,246 @@ private struct SubtitleSyncControls:View {
             HStack { Button("−5 s") { cast.changeSubtitleDelay(cast.subtitleDelay-5) }; Spacer(); Button("Azzera") { cast.changeSubtitleDelay(0) }; Spacer(); Button("+5 s") { cast.changeSubtitleDelay(cast.subtitleDelay+5) } }.buttonStyle(.borderless)
             Text("Se il testo arriva dopo la voce, anticipalo con −. Se arriva prima, ritardalo con +. La regolazione resta salvata per questo file e sottotitolo.").font(.footnote).foregroundStyle(.secondary)
         }.onAppear { draft = cast.subtitleDelay }.onChange(of:cast.subtitleDelay) { value in if !editing { draft = value } }
+    }
+}
+
+private struct SubtitlePhraseSyncView: View {
+    private enum Transcript {
+        case loading, ready, unavailable, failed(String)
+    }
+    @EnvironmentObject private var cast:CastController
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var searchFocused:Bool
+    @State private var transcript = Transcript.loading
+    @State private var cues:[SubtitleCue] = []
+    @State private var matches:[SubtitleCue] = []
+    @State private var selection:CastController.SubtitleSyncSelection?
+    @State private var selectedCue:Int?
+    @State private var pinnedTime:Double?
+    @State private var draft = 0.0
+    @State private var query = ""
+    @State private var searching = false
+    @State private var attempt = 0
+    @State private var notice:String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing:0) {
+                if case .ready = transcript { transcriptHeader }
+                switch transcript {
+                case .loading:
+                    ProgressView("Carico le frasi…").frame(maxWidth:.infinity,maxHeight:.infinity)
+                case .ready:
+                    transcriptList
+                case .unavailable:
+                    emptyState("Frasi non disponibili",detail:cast.selectedSubtitle == "none"
+                        ? "Attiva una traccia di sottotitoli per sincronizzarla."
+                        : "Per vedere le frasi, scegli sottotitoli testuali. Puoi comunque regolare il ritardo qui sotto.")
+                case .failed(let detail):
+                    VStack(spacing:4) {
+                        emptyState("Impossibile leggere le frasi",detail:detail)
+                        Button("Riprova") { attempt += 1 }.padding(.bottom,22)
+                    }
+                }
+            }
+            .background(CastPalette.background)
+            .safeAreaInset(edge:.bottom,spacing:0) { adjustmentPanel }
+            .navigationTitle("Sincronizza sottotitoli").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Button("Chiudi") { dismiss() } }
+                ToolbarItem(placement:.primaryAction) {
+                    if case .ready = transcript {
+                        Button {
+                            searching.toggle()
+                            if !searching { query = ""; searchFocused = false }
+                        } label: { Image(systemName:searching ? "xmark":"magnifyingglass") }
+                            .accessibilityLabel(searching ? "Chiudi ricerca" : "Cerca nelle frasi")
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark).tint(CastPalette.accent)
+        .task(id:attempt) {
+            let current = cast.subtitleSyncSelection
+            selection = current
+            draft = cast.subtitleDelay
+            transcript = .loading
+            do {
+                if let parsed = try await cast.subtitleSyncPhrases(for:current) {
+                    cues = parsed; matches = parsed; transcript = .ready
+                } else { transcript = .unavailable }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                transcript = .failed((error as? SubtitleFetchError)?.localizedDescription
+                    ?? "Riprova o scegli un’altra traccia.")
+            }
+        }
+        .onChange(of:cast.subtitleSyncSelection) { current in
+            if let selection, selection != current { dismiss() }
+        }
+        .onChange(of:query) { value in
+            let key = SubtitleCue.searchKey(value)
+            matches = key.isEmpty ? cues : cues.filter { SubtitleCue.searchKey($0.text).contains(key) }
+        }
+    }
+
+    private var transcriptHeader: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("Tocca l’ultima frase appena finisce. Se devi cercarla, fissa prima il punto TV.")
+                .font(.footnote).foregroundStyle(.secondary)
+            if searching {
+                HStack(spacing:10) {
+                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Cerca parole o frasi",text:$query)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .focused($searchFocused).submitLabel(.search)
+                        .onAppear { searchFocused = true }
+                        .onSubmit { searchFocused = false }
+                }
+                .padding(12).background(CastPalette.surface,in:RoundedRectangle(cornerRadius:12))
+            }
+            Button {
+                if pinnedTime != nil { pinnedTime = nil }
+                else { pinnedTime = cast.subtitleSyncPlaybackTime }
+                notice = pinnedTime == nil && cast.subtitleSyncPlaybackTime == nil ? "Attendi che la TV riproduca il video." : nil
+            } label: {
+                Label(pinnedTime.map { "Punto TV: \(clock($0))" } ?? "Fissa punto TV",
+                      systemImage:pinnedTime == nil ? "pin" : "pin.fill")
+                    .font(.subheadline.weight(.semibold)).monospacedDigit()
+            }.buttonStyle(.borderless)
+                .accessibilityHint(pinnedTime == nil ? "Memorizza il punto attuale per cercare con calma" : "Tocca per usare di nuovo il punto in diretta")
+        }.frame(maxWidth:640,alignment:.leading).frame(maxWidth:.infinity)
+            .padding(.horizontal,22).padding(.vertical,14)
+    }
+    private var transcriptList: some View {
+        let active = cueAtPlayback()
+        return ScrollViewReader { scroll in
+            ScrollView {
+                if matches.isEmpty {
+                    emptyState("Nessuna frase trovata",detail:"Prova con un’altra parola o frase.")
+                        .padding(.vertical,36)
+                } else {
+                    LazyVStack(alignment:.leading,spacing:8) {
+                        ForEach(matches) { cue in cueRow(cue,active:active == cue.id).id(cue.id) }
+                    }.frame(maxWidth:640).padding(.horizontal,14).padding(.vertical,8)
+                        .frame(maxWidth:.infinity)
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onAppear { if let active { scroll.scrollTo(active,anchor:.top) } }
+            .onChange(of:matches.first?.id) { first in
+                if searching, let first { scroll.scrollTo(first,anchor:.top) }
+            }
+            .overlay(alignment:.bottomTrailing) {
+                if !searching, let active {
+                    Button {
+                        withAnimation(.easeInOut(duration:0.25)) { scroll.scrollTo(active,anchor:.center) }
+                    } label: {
+                        Image(systemName:"location").font(.body.weight(.semibold))
+                            .frame(width:46,height:46).background(.regularMaterial,in:Circle())
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("Vai al punto attuale della TV")
+                    .padding(.trailing,16).padding(.bottom,10)
+                }
+            }
+        }
+    }
+    private func cueRow(_ cue:SubtitleCue,active:Bool) -> some View {
+        let chosen = selectedCue == cue.id
+        return Button {
+            searchFocused = false
+            guard let time = pinnedTime ?? cast.subtitleSyncPlaybackTime else {
+                notice = "Attendi che la TV riproduca il video."
+                return
+            }
+            guard let delay = SubtitleWindow.alignmentDelay(playbackTime:time,cueEnd:cue.end) else {
+                notice = "La frase è a più di 5 minuti dal punto TV. Scegline una più vicina."
+                return
+            }
+            selectedCue = cue.id
+            draft = delay
+            notice = nil
+        } label: {
+            HStack(alignment:.firstTextBaseline,spacing:14) {
+                Text(clock(cue.start)).font(.caption.weight(.medium)).monospacedDigit()
+                    .fixedSize().frame(minWidth:42,alignment:.leading)
+                    .foregroundStyle(chosen || active ? CastPalette.accent : Color.secondary)
+                Text(cue.text).font(.title3.weight(chosen || active ? .bold : .semibold))
+                    .foregroundStyle(chosen || active ? Color.white : Color(white:0.72))
+                    .multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading)
+                if chosen { Image(systemName:"checkmark.circle.fill").foregroundStyle(CastPalette.accent) }
+            }
+            .padding(.horizontal,14).padding(.vertical,11)
+            .background(chosen ? CastPalette.accent.opacity(0.15) : active ? CastPalette.surface : .clear,
+                        in:RoundedRectangle(cornerRadius:14))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+    private var adjustmentPanel: some View {
+        VStack(spacing:10) {
+            HStack {
+                Text("Ritardo").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(String(format:"%+.1f s",locale:Locale.current,draft)).font(.title3.weight(.semibold)).monospacedDigit()
+            }
+            ViewThatFits(in:.horizontal) {
+                HStack { adjustment(-0.5); adjustment(-0.1); adjustment(0.1); adjustment(0.5) }
+                VStack {
+                    HStack { adjustment(-0.5); adjustment(-0.1) }
+                    HStack { adjustment(0.1); adjustment(0.5) }
+                }
+            }
+            if let notice {
+                Text(notice).font(.footnote).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+            }
+            Button {
+                guard selection == cast.subtitleSyncSelection else { return }
+                cast.changeSubtitleDelay(draft)
+                pinnedTime = nil
+                notice = "Ritardo salvato per questa traccia."
+            } label: {
+                Text("Applica").font(.headline).frame(maxWidth:.infinity).padding(.vertical,11)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(cast.selectedSubtitle == "none" || draft == cast.subtitleDelay)
+        }.frame(maxWidth:600).padding(.horizontal,22).padding(.vertical,12)
+            .frame(maxWidth:.infinity).background(.regularMaterial)
+    }
+    private func adjustment(_ delta:Double) -> some View {
+        Button {
+            draft = SubtitleWindow.normalized(draft+delta)
+            notice = nil
+        } label: {
+            Text(String(format:"%+.1f s",locale:Locale.current,delta)).monospacedDigit().fixedSize()
+                .frame(maxWidth:.infinity,minHeight:31)
+        }.buttonStyle(.bordered)
+            .disabled(cast.selectedSubtitle == "none" || SubtitleWindow.normalized(draft+delta) == draft)
+            .accessibilityLabel("\(delta < 0 ? "Anticipa" : "Ritarda") di \(abs(delta).formatted()) secondi")
+    }
+    private func emptyState(_ title:String,detail:String) -> some View {
+        VStack(spacing:8) {
+            Text(title).font(.headline)
+            Text(detail).font(.subheadline).foregroundStyle(.secondary)
+        }.multilineTextAlignment(.center).padding(22).frame(maxWidth:.infinity,maxHeight:.infinity)
+    }
+    private func cueAtPlayback() -> Int? {
+        guard let time = cast.subtitleSyncPlaybackTime else { return nil }
+        let sourceTime = time-cast.subtitleDelay
+        var start = 0
+        var end = cues.count
+        while start < end {
+            let i = start+(end-start)/2
+            if cues[i].start <= sourceTime { start = i+1 }
+            else { end = i }
+        }
+        return start == 0 ? cues.first?.id : cues[start-1].id
+    }
+    private func clock(_ seconds:Double) -> String {
+        let value = Int(seconds)
+        if value >= 3600 { return String(format:"%d:%02d:%02d",value/3600,value/60%60,value%60) }
+        return String(format:"%02d:%02d",value/60,value%60)
     }
 }
 

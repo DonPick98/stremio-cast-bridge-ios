@@ -1344,8 +1344,8 @@ import AVFAudio
             for (id,url) in captions.sorted(by:{$0.key < $1.key}) {
                 let kind = SubtitleWindow.kind(id)
                 let language = kind == 2 ? extractedCaptionLanguage : externalSubtitleLanguage
-                let center = urlOverride != nil ? (nativeEngine?.captionWindow.center ?? 0) : standardCaptions.window.center
-                let delay = id >= 10000 ? center+Double(id%10000-10)/2 : center
+                let window = urlOverride != nil ? (nativeEngine?.captionWindow ?? SubtitleWindow(center:0)) : standardCaptions.window
+                let delay = window.delay(for:id)
                 let name = SubtitleLanguage.name(language) + (urlOverride == nil ? "" : String(format:" · %+.1f s",delay))
                 if urlOverride != nil || url.pathExtension.lowercased() == "vtt",
                    let track = GCKMediaTrack(identifier:id,contentIdentifier:url.absoluteString,contentType:"text/vtt",type:.text,textSubtype:.subtitles,name:name,languageCode:SubtitleLanguage.code(language),customData:nil) { textTracks.append(track) }
@@ -1569,6 +1569,62 @@ import AVFAudio
     private func restoreSubtitleDelay(fallback:Double = 0) {
         let saved = subtitlePreferenceKey.flatMap{UserDefaults.standard.object(forKey:$0) as? NSNumber}?.doubleValue
         subtitleDelay = SubtitleWindow.normalized(saved ?? fallback)
+    }
+    struct SubtitleSyncSelection: Equatable {
+        let source:UUID
+        let choice:UUID
+        let track:String
+    }
+    var subtitleSyncSelection: SubtitleSyncSelection {
+        let track = selectedSubtitle == "embedded" && !extractedCaptionKey.isEmpty ? extractedCaptionKey : subtitleIdentity
+        return SubtitleSyncSelection(source:sourceRequests.generation,choice:subtitleChoices.generation,track:track)
+    }
+    var subtitleSyncPlaybackTime: Double? {
+        guard connected, !rejoinStatus.pending, !backgroundServiceStopped, hasLoaded, !loading, !loadPending,
+              !checkingStream, timeline.target == nil, timeline.queuedTarget == nil, !userSeeking,
+              ownsCurrentMedia, let client, let state = client.mediaStatus?.playerState,
+              state == .playing || state == .paused else { return nil }
+        return receiverClock.capture(relative:client.approximateStreamPosition(),loaded:true,suspended:false)
+    }
+    func subtitleSyncPhrases(for selection:SubtitleSyncSelection) async throws -> [SubtitleCue]? {
+        guard selection == subtitleSyncSelection else { throw CancellationError() }
+        let text:String
+        if selectedSubtitle == "external", let url = externalSubtitleURL {
+            if let cached = captionCache[url] { text = cached }
+            else { text = try await WebVTTTimeline.fetch(url) }
+        } else if selectedSubtitle == "embedded" {
+            if let extractedCaptionText { text = extractedCaptionText }
+            else if let embeddedSubtitleURL { text = try await WebVTTTimeline.fetch(embeddedSubtitleURL) }
+            else { throw SubtitleFetchError.format }
+        } else if selectedEmbeddedText, let prepared,
+                  let ordinal = prepared.subtitles.firstIndex(where:{$0.key == selectedSubtitle}) {
+            let track = prepared.subtitles[ordinal]
+            if let embeddedCaptionTask { await embeddedCaptionTask.value }
+            try Task.checkCancellation()
+            guard selection == subtitleSyncSelection else { throw CancellationError() }
+            let cacheKey = CaptionDocumentCache.key(input:prepared.directURL,track:track.key)
+            if extractedCaptionKey == track.key, let extractedCaptionText { text = extractedCaptionText }
+            else if let cached = completeCaptionCache.get(cacheKey) { text = cached }
+            else {
+                let catalog = try await CaptionExtractor.catalog(prepared.directURL)
+                try Task.checkCancellation()
+                let selected = try catalog.selected(ordinal:ordinal,vlcID:Int(track.key.dropFirst(4)),language:track.language,codec:track.codec)
+                text = try await CaptionExtractor.fullDocument(input:prepared.directURL,track:selected)
+                try Task.checkCancellation()
+                guard selection == subtitleSyncSelection else { throw CancellationError() }
+                completeCaptionCache.put(text,key:cacheKey)
+            }
+        } else {
+            return nil
+        }
+        try Task.checkCancellation()
+        guard selection == subtitleSyncSelection else { throw CancellationError() }
+        let work = Task.detached(priority:.userInitiated) { try WebVTTTimeline.phrases(text) }
+        let cues = try await withTaskCancellationHandler(operation:{try await work.value},onCancel:{work.cancel()})
+        guard !cues.isEmpty else { throw SubtitleFetchError.format }
+        try Task.checkCancellation()
+        guard selection == subtitleSyncSelection else { throw CancellationError() }
+        return cues
     }
     func changeSubtitleDelay(_ value:Double) {
         subtitleIssue = nil
