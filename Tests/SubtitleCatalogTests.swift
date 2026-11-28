@@ -32,6 +32,23 @@ import Foundation
         precondition(SubtitleWindow.alignmentDelay(playbackTime:92.14,cueEnd:93.2) == -1.1)
         precondition(SubtitleWindow.alignmentDelay(playbackTime:94.24,cueEnd:93.2) == 1)
         precondition(SubtitleWindow.alignmentDelay(playbackTime:0,cueEnd:400) == nil)
+        let slow = SubtitleFrameRate.scale(source:24,video:23.976)
+        precondition(abs(slow-1.001) < 0.0000001)
+        precondition(SubtitleFrameRate.scale(source:nil,video:25) == 1)
+        precondition(SubtitleFrameRate.anchoredDelay(at:3600,delay:0,from:1,to:slow) == -3.6)
+        let anchored = SubtitleFrameRate.anchoredDelay(at:400,delay:2,from:1,to:24.0/25)
+        precondition(anchored == 17.9)
+        var slots = SubtitleTimingSlots()
+        let firstTiming = SubtitleTimingSlots.Timing(kind:1,delay:0.1,scale:slow)
+        precondition(slots.register(firstTiming){ _ in false } == nil)
+        precondition(slots.register(firstTiming){ _ in true } == SubtitleTimingSlots.ids.lowerBound)
+        precondition(slots.register(firstTiming){ _ in fatalError("An assigned URL must stay immutable") } == SubtitleTimingSlots.ids.lowerBound)
+        for step in 1..<SubtitleTimingSlots.ids.count {
+            let timing = SubtitleTimingSlots.Timing(kind:1,delay:Double(step),scale:slow)
+            precondition(slots.register(timing){ _ in true } == SubtitleTimingSlots.ids.lowerBound+step)
+        }
+        let overflow = SubtitleTimingSlots.Timing(kind:1,delay:299,scale:slow)
+        precondition(slots.register(overflow){ _ in fatalError("A full window must not discard an active variant") } == nil)
         let srt = "1\r\n00:00:04,250 --> 00:00:06,750\r\nCiao mondo\r\n"
         let vtt = try SubtitleDocument.normalize(Data(srt.utf8))
         precondition(vtt.contains("00:00:04.250 --> 00:00:06.750") && vtt.hasPrefix("WEBVTT"))

@@ -252,6 +252,7 @@ import AVFAudio
     @Published private(set) var subtitleIssue:String?
     @Published private(set) var subtitlePlaybackWarning:String?
     @Published private(set) var subtitleDelay:Double = 0
+    @Published private(set) var subtitleSourceFrameRate:Double?
     private var selectedOnlineSubtitle:OnlineSubtitle?
     private var subtitleSearchTask:Task<Void,Never>?
     private var subtitlePickTask:Task<Void,Never>?
@@ -276,6 +277,8 @@ import AVFAudio
     private var extractedCaptionLanguage = "en"
     private var lastAppliedSubtitleDelay:Double = 0
     private var pendingSubtitleDelay:Double?
+    private var lastAppliedSubtitleScale = 1.0
+    private var pendingSubtitleScale = 1.0
     private var loadStartPosition:Double = 0
     @Published var subtitleFile: URL?
     @Published private(set) var embeddedSubtitleURL: URL?
@@ -301,7 +304,7 @@ import AVFAudio
     private var recovery = PlaybackRecoveryState()
     private var progress = PlaybackProgressMonitor()
     private var lastConfirmedPosition:Double?
-    private var confirmedChoice:(audio:String,subtitle:String,online:OnlineSubtitle?,delay:Double)?
+    private var confirmedChoice:(audio:String,subtitle:String,online:OnlineSubtitle?,delay:Double,sourceFrameRate:Double?)?
     private var sourceResume: (content:PlaybackContent,position:Double,duration:Double,playing:Bool)?
     private var lastPositionSave = Date.distantPast
     private var positionKey: String?
@@ -706,7 +709,7 @@ import AVFAudio
                 loadedMediaSessionID=status.mediaSessionID
                 syncStremioProgress(force:wasPlaying && !playing)
                 if loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle {
-                    confirmedChoice=(selectedAudio,selectedSubtitle,selectedOnlineSubtitle,subtitleDelay)
+                    confirmedChoice=(selectedAudio,selectedSubtitle,selectedOnlineSubtitle,subtitleDelay,subtitleSourceFrameRate)
                 }
                 playWhenReady = playing
                 if loadPending { loadPending = false; loading = false; loadTimeout?.cancel(); hasLoaded = true }
@@ -1109,6 +1112,7 @@ import AVFAudio
         if selection != nativeSelection { localFallbackLevel = 0 }
         let requiredCaption = separateCaption ? nil:subtitle == "external" ? 1 : subtitle == "embedded" ? 2 : nil
         let delay = subtitleDelay
+        let timeScale = subtitleTimeScale
         if requested == nil, hasLoaded, ownsCurrentMedia, selection == nativeSelection, let engine = nativeEngine, engine.running, let url = engine.streamURL, requiredCaption == nil || engine.captionURLs[requiredCaption!] != nil {
             sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:playWhenReady)
             return
@@ -1179,11 +1183,11 @@ import AVFAudio
                         let repairAudio = AudioRepairPipe.required(audioTrack?.codec ?? "")
                         let audioIndex = prepared.audio.firstIndex(where:{$0.key == audio}) ?? 0
                         let subtitleIndex = prepared.subtitles.firstIndex(where:{$0.key == burnedSubtitle})
-                        let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:start,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:prepared.subtitles.first(where:{$0.key==burnedSubtitle}),expectsHEVC:expectsHEVC)
+                        let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:start,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:prepared.subtitles.first(where:{$0.key==burnedSubtitle}),expectsHEVC:expectsHEVC)
                         try self.validateStream(source:sourceToken,stream:streamToken)
                         guard self.prepared?.directURL == prepared.directURL, self.selectedAudio == audio, separateCaption ? self.captionIsIndependent:self.selectedSubtitle == subtitle,
                               separateCaption || (self.externalSubtitleURL == selection.external && self.subtitleIdentity == selection.captionIdentity),
-                              requiredCaption.map({engine.captionID(kind:$0,delay:self.subtitleDelay) != nil}) ?? true,
+                              requiredCaption.map({engine.captionID(kind:$0,delay:self.subtitleDelay,timeScale:self.subtitleTimeScale) != nil}) ?? true,
                               burnedSubtitle == "none" || SubtitleAppearance.load() == appearance else {
                             engine.stop()
                             self.checkingStream = false; self.loading = false
@@ -1223,6 +1227,7 @@ import AVFAudio
                             engine.reserveEmbeddedCaption(key:subtitle,delay:self.subtitleDelay)
                             self.extractedCaptionLanguage = prepared.subtitles.first(where:{$0.key==subtitle})?.language ?? "und"
                         }
+                        if !separateCaption { engine.reserveTimingSlots() }
                         self.nativeEngine?.stop()
                         self.nativeEngine = engine;self.nativeEngineGeneration=streamToken; self.nativeSelection = publishedSelection
                         if burnedSubtitle != "none" { engine.setBurnedSubtitleDelay(self.subtitleDelay) }
@@ -1269,6 +1274,7 @@ import AVFAudio
                     if !latestChoiceChanged,let previousChoice {
                         self.selectedAudio=previousChoice.audio;self.selectedSubtitle=previousChoice.subtitle
                         self.selectedOnlineSubtitle=previousChoice.online;self.subtitleDelay=previousChoice.delay
+                        self.subtitleSourceFrameRate=previousChoice.sourceFrameRate
                         self.trackChangePending=false
                     }
                     self.nativeEngine?.setReceiverPaused(!self.playWhenReady)
@@ -1310,7 +1316,7 @@ import AVFAudio
             let captions:[Int:URL] = captionIsIndependent ? [:]:urlOverride != nil ? (nativeEngine?.captionURLs ?? [:]) : directURLs
             let signature = url.absoluteString + (captionIsIndependent ? "|receiver":"|" + captions.sorted(by:{$0.key<$1.key}).map{"\($0.key):\($0.value.absoluteString)"}.joined(separator:"|"))
             let captionKind = captionIsIndependent ? nil:selectedSubtitle == "external" ? 1 : selectedSubtitle == "embedded" ? 2 : nil
-            let activeID = captionKind.flatMap{kind in urlOverride != nil ? nativeEngine?.captionID(kind:kind,delay:subtitleDelay) : standardCaptions.identifier(kind:kind,delay:subtitleDelay)}.flatMap{captions[$0] == nil ? nil : $0}
+            let activeID = captionKind.flatMap{kind in urlOverride != nil ? nativeEngine?.captionID(kind:kind,delay:subtitleDelay,timeScale:subtitleTimeScale) : standardCaptions.identifier(kind:kind,delay:subtitleDelay,timeScale:subtitleTimeScale)}.flatMap{captions[$0] == nil ? nil : $0}
             // Text tracks are attached even when disabled, so selecting one
             // later does not need to reload the movie or recreate its buffer.
             if hasLoaded && ownsCurrentMedia && loadedSignature == signature && loadedSubtitle != selectedSubtitle {
@@ -1320,6 +1326,7 @@ import AVFAudio
                 subtitleRequest = request; request.delegate = self
                 pendingSubtitle = selectedSubtitle
                 pendingSubtitleDelay = subtitleDelay
+                pendingSubtitleScale = subtitleTimeScale
                 message = "Aggiorno i sottotitoli sulla TV…"
                 return
             }
@@ -1347,7 +1354,8 @@ import AVFAudio
                 let language = kind == 2 ? extractedCaptionLanguage : externalSubtitleLanguage
                 let window = urlOverride != nil ? (nativeEngine?.captionWindow ?? SubtitleWindow(center:0)) : standardCaptions.window
                 let delay = window.delay(for:id)
-                let name = SubtitleLanguage.name(language) + (urlOverride == nil ? "" : String(format:" · %+.1f s",delay))
+                let name = SubtitleTimingSlots.ids.contains(id) ? "Sincronizzazione \(id-SubtitleTimingSlots.ids.lowerBound+1)"
+                    : SubtitleLanguage.name(language) + (urlOverride == nil ? "" : String(format:" · %+.1f s",delay))
                 if urlOverride != nil || url.pathExtension.lowercased() == "vtt",
                    let track = GCKMediaTrack(identifier:id,contentIdentifier:url.absoluteString,contentType:"text/vtt",type:.text,textSubtype:.subtitles,name:name,languageCode:SubtitleLanguage.code(language),customData:nil) { textTracks.append(track) }
             }
@@ -1359,6 +1367,7 @@ import AVFAudio
             loadPending = true
             loadStartPosition = urlOverride == nil ? max(0,lastGoodPosition) : loadOffset
             lastAppliedSubtitleDelay = subtitleDelay
+            lastAppliedSubtitleScale = subtitleTimeScale
             playbackIssue = nil
             loading = true
             hasLoaded = false
@@ -1504,7 +1513,8 @@ import AVFAudio
         subtitleSearchStamp = .distantPast; subtitleRetryAfter = .distantPast
         extractedCaptionText = nil; extractedCaptionKey = ""; extractedCaptionLanguage = "en"
         cachedCaptionCatalog=nil
-        subtitleDelay = 0; lastAppliedSubtitleDelay = 0; pendingSubtitleDelay = nil
+        subtitleDelay = 0; subtitleSourceFrameRate = nil
+        lastAppliedSubtitleDelay = 0; lastAppliedSubtitleScale = 1; pendingSubtitleDelay = nil
     }
     func searchSubtitles(refresh:Bool = false) {
         guard let handoff, let source = selectedSource, !subtitleSearchBusy else { return }
@@ -1570,6 +1580,38 @@ import AVFAudio
     private func restoreSubtitleDelay(fallback:Double = 0) {
         let saved = subtitlePreferenceKey.flatMap{UserDefaults.standard.object(forKey:$0) as? NSNumber}?.doubleValue
         subtitleDelay = SubtitleWindow.normalized(saved ?? fallback)
+        subtitleSourceFrameRate = subtitlePreferenceKey
+            .flatMap { UserDefaults.standard.object(forKey:$0+".fps") as? NSNumber }
+            .flatMap { SubtitleFrameRate.canonical($0.doubleValue) }
+    }
+    var subtitleVideoFrameRate:Double? { prepared?.video.flatMap { SubtitleFrameRate.canonical($0.frameRate) } }
+    var subtitleSuggestedFrameRate:Double? {
+        let entry = selectedOnlineSubtitle ?? sourceSubtitleOptions.first { OnlineSubtitle.safeURL($0.url) == externalSubtitleURL }
+        return entry?.fpsMilli.flatMap { SubtitleFrameRate.canonical(Double($0)/1000) }
+    }
+    var subtitleTimeScale:Double {
+        selectedSubtitle == "external" ? SubtitleFrameRate.scale(source:subtitleSourceFrameRate,video:subtitleVideoFrameRate) : 1
+    }
+    func changeSubtitleFrameRate(_ rate:Double?,at playbackTime:Double?) {
+        guard selectedSubtitle == "external", subtitleVideoFrameRate != nil else { return }
+        let canonical = rate.flatMap(SubtitleFrameRate.canonical)
+        guard subtitleSourceFrameRate != canonical else { return }
+        let oldScale = subtitleTimeScale
+        let newScale = SubtitleFrameRate.scale(source:canonical,video:subtitleVideoFrameRate)
+        var delay = subtitleDelay
+        if let playbackTime {
+            guard let aligned = SubtitleFrameRate.anchoredDelay(at:playbackTime,delay:delay,from:oldScale,to:newScale) else {
+                subtitleIssue = "Non riesco a mantenere questo punto con gli FPS scelti. Prova più vicino all’inizio del video."
+                return
+            }
+            delay = aligned
+        }
+        subtitleSourceFrameRate = canonical
+        if let key = subtitlePreferenceKey {
+            if let canonical { UserDefaults.standard.set(canonical,forKey:key+".fps") }
+            else { UserDefaults.standard.removeObject(forKey:key+".fps") }
+        }
+        applyChangedSubtitleTiming(delay)
     }
     struct SubtitleSyncSelection: Equatable {
         let source:UUID
@@ -1630,6 +1672,9 @@ import AVFAudio
     func changeSubtitleDelay(_ value:Double) {
         let delay = SubtitleWindow.normalized(value)
         guard delay != subtitleDelay else { return }
+        applyChangedSubtitleTiming(delay)
+    }
+    private func applyChangedSubtitleTiming(_ delay:Double) {
         subtitleWindowTask?.cancel(); subtitleWindowTask = nil
         if directCaptionTask != nil {
             directCaptionTask?.cancel(); directCaptionTask = nil; directCaptionAttempt = ""
@@ -1671,12 +1716,8 @@ import AVFAudio
             }
             nativeEngine?.setBurnedSubtitleDelay(subtitleDelay); lastAppliedSubtitleDelay = subtitleDelay; return
         }
-        let kind = selectedSubtitle == "embedded" ? 2 : 1
-        if let id = nativeEngine?.captionID(kind:kind,delay:subtitleDelay), let client {
-            guard lastAppliedSubtitleDelay != subtitleDelay else { return }
-            let request = client.setActiveTrackIDs([NSNumber(value:id)])
-            subtitleRequest = request; request.delegate = self; pendingSubtitle = selectedSubtitle; pendingSubtitleDelay = subtitleDelay
-        } else if rebuildWindow {
+        if applyLoadedSubtitleTrack() { return }
+        if rebuildWindow {
             capturePosition(); startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
         } else {
             scheduleSubtitleWindowUpdate()
@@ -1722,7 +1763,7 @@ import AVFAudio
         guard captionIsIndependent,let prepared else{return}
         independentCaptions.synchronize(input:prepared.directURL,tracks:prepared.subtitles,selected:selectedSubtitle,extractedKey:extractedCaptionKey,
             external:externalSubtitleURL,externalText:externalSubtitleURL.flatMap{captionCache[$0]},source:sourceRequests.generation.uuidString,
-            position:timeline.target ?? lastGoodPosition,duration:prepared.duration,delay:subtitleDelay)
+            position:timeline.target ?? lastGoodPosition,duration:prepared.duration,delay:subtitleDelay,timeScale:subtitleTimeScale)
     }
     func retryIndependentCaptions(){
         if let url=externalSubtitleURL { captionFailures[url]=nil;captionCache[url]=nil }
@@ -1742,15 +1783,18 @@ import AVFAudio
             let ids:[NSNumber]
             if selectedSubtitle=="none"{ids=[]}
             else{
-                guard directCaptionReady,loadedDirectCaptionIdentity==subtitleIdentity,
+                guard standardCaptions.identity==subtitleIdentity,standardCaptions.peer==castSession?.device.ipAddress,
+                      loadedDirectCaptionIdentity==subtitleIdentity,
                       let kind=selectedSubtitle=="embedded" ? 2:selectedSubtitle=="external" ? 1:nil,
-                      let id=standardCaptions.identifier(kind:kind,delay:subtitleDelay),
+                      let id=standardCaptions.registerTiming(kind:kind,delay:subtitleDelay,timeScale:subtitleTimeScale),
+                      loadedDirectCaptionURLs[id] != nil,
                       loadedDirectCaptionURLs[id]==standardCaptions.urls[id] else{return false}
                 ids=[NSNumber(value:id)]
             }
-            if loadedSubtitle==selectedSubtitle && lastAppliedSubtitleDelay==subtitleDelay{return true}
+            if loadedSubtitle==selectedSubtitle && lastAppliedSubtitleDelay==subtitleDelay && lastAppliedSubtitleScale==subtitleTimeScale{return true}
             let request=client.setActiveTrackIDs(ids);subtitleRequest=request;request.delegate=self
             pendingSubtitle=selectedSubtitle;pendingSubtitleDelay=subtitleDelay
+            pendingSubtitleScale=subtitleTimeScale
             PlaybackDiagnostics.record(.tracks,["phase":"direct_text_switch","subtitle":selectedSubtitle])
             return true
         }
@@ -1763,13 +1807,14 @@ import AVFAudio
         else {
             guard selection.captionIdentity == subtitleIdentity else { return false }
             let kind = selectedSubtitle == "embedded" ? 2 : selectedSubtitle == "external" ? 1 : nil
-            guard let kind, let id = engine.captionID(kind:kind,delay:subtitleDelay) else { return false }
+            guard let kind, let id = engine.registerCaptionTiming(kind:kind,delay:subtitleDelay,timeScale:subtitleTimeScale) else { return false }
             ids = [NSNumber(value:id)]
         }
-        if loadedSubtitle == selectedSubtitle && lastAppliedSubtitleDelay == subtitleDelay { return true }
+        if loadedSubtitle == selectedSubtitle && lastAppliedSubtitleDelay == subtitleDelay && lastAppliedSubtitleScale == subtitleTimeScale { return true }
         let request = client.setActiveTrackIDs(ids)
         subtitleRequest = request; request.delegate = self
         pendingSubtitle = selectedSubtitle; pendingSubtitleDelay = subtitleDelay
+        pendingSubtitleScale = subtitleTimeScale
         message = "Aggiorno i sottotitoli sulla TV…"
         PlaybackDiagnostics.record(.tracks,["phase":"text_switch","subtitle":selectedSubtitle,"position":PlaybackDiagnostics.number(position)])
         return true
@@ -1844,13 +1889,13 @@ import AVFAudio
     private var directCaptionReady:Bool{
         guard standardCaptions.identity==subtitleIdentity,standardCaptions.peer==castSession?.device.ipAddress,
               let kind=selectedSubtitle=="embedded" ? 2:selectedSubtitle=="external" ? 1:nil else{return false}
-        return standardCaptions.identifier(kind:kind,delay:subtitleDelay) != nil
+        return standardCaptions.identifier(kind:kind,delay:subtitleDelay,timeScale:subtitleTimeScale) != nil
     }
     private func prepareDirectCaption(){
         guard !captionIsIndependent,!directCaptionReady,let prepared,let peer=castSession?.device.ipAddress,
               let kind=selectedSubtitle=="embedded" ? 2:selectedSubtitle=="external" ? 1:nil else{return}
-        let identity=subtitleIdentity,delay=subtitleDelay
-        let key=contentDigest(prepared.directURL.absoluteString)+identity+peer+String(delay)
+        let identity=subtitleIdentity,delay=subtitleDelay,timeScale=subtitleTimeScale
+        let key=contentDigest(prepared.directURL.absoluteString)+identity+peer+String(delay)+"/"+String(timeScale)
         guard directCaptionAttempt != key else{return}
         directCaptionTask?.cancel();standardCaptions.cancelPreparation();directCaptionAttempt=key
         let source=sourceRequests.generation,choice=subtitleChoices.generation
@@ -1862,7 +1907,7 @@ import AVFAudio
                 if let cached=mediaCORS[prepared.directURL]{allowed=cached}
                 else{allowed=await StandardCaptionHost.supportsDirectMedia(prepared.directURL)}
                 try validateSource(source);try Task.checkCancellation()
-                guard subtitleChoices.accepts(choice),subtitleIdentity==identity,subtitleDelay==delay else{throw CancellationError()}
+                guard subtitleChoices.accepts(choice),subtitleIdentity==identity,subtitleDelay==delay,subtitleTimeScale==timeScale else{throw CancellationError()}
                 if mediaCORS.count>=8{mediaCORS.removeAll()};mediaCORS[prepared.directURL]=allowed
                 if allowed{
                     let text:String
@@ -1870,13 +1915,13 @@ import AVFAudio
                     else if let url=kind==1 ? externalSubtitleURL:embeddedSubtitleURL,let loaded=await readCaption(url){text=loaded}
                     else{throw CaptionFailure.network}
                     try validateSource(source);try Task.checkCancellation()
-                    guard subtitleChoices.accepts(choice),subtitleIdentity==identity,subtitleDelay==delay else{throw CancellationError()}
-                    try await standardCaptions.prepare(text:text,kind:kind,identity:identity,delay:delay,peer:peer,localIP:EmbeddedMediaEngine.localAddress(to:peer))
+                    guard subtitleChoices.accepts(choice),subtitleIdentity==identity,subtitleDelay==delay,subtitleTimeScale==timeScale else{throw CancellationError()}
+                    try await standardCaptions.prepare(text:text,kind:kind,identity:identity,delay:delay,peer:peer,localIP:EmbeddedMediaEngine.localAddress(to:peer),timeScale:timeScale,enableTimingSlots:true)
                     try validateSource(source);try Task.checkCancellation()
                     subtitleIssue=nil;subtitlePlaybackWarning=nil
                 }
                 PlaybackDiagnostics.record(.tracks,["phase":"caption_route","mode":allowed ? "direct":"media_proxy"])
-                guard subtitleDelay == delay else { return }
+                guard subtitleDelay == delay, subtitleTimeScale == timeScale else { return }
                 if hasLoaded,!loading,!checkingStream,!loadPending,timeline.target==nil,timeline.queuedTarget==nil{load(preservePosition:true)}
             }catch{
                 guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice),directCaptionAttempt==key else{return}
@@ -2122,7 +2167,7 @@ import AVFAudio
         if request == intentCorrectionRequest { intentCorrectionRequest=nil;intentCorrection=nil;return }
         if request == subtitleRequest {
             loadedSubtitle = pendingSubtitle
-            if let delay = pendingSubtitleDelay { lastAppliedSubtitleDelay = delay }
+            if let delay = pendingSubtitleDelay { lastAppliedSubtitleDelay = delay; lastAppliedSubtitleScale = pendingSubtitleScale }
             subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
             subtitleIssue = nil; message = "Sottotitoli aggiornati sulla TV."; flushQueuedSeek()
             if loadedSubtitle != selectedSubtitle, trackApplyTask == nil, embeddedCaptionTask == nil,

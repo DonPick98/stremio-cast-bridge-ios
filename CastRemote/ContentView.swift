@@ -616,7 +616,7 @@ private struct SubtitlePhraseSyncView: View {
                 notice = "Attendi che la TV riproduca il video."
                 return
             }
-            guard let delay = SubtitleWindow.alignmentDelay(playbackTime:time,cueEnd:cue.end) else {
+            guard let delay = SubtitleWindow.alignmentDelay(playbackTime:time,cueEnd:cue.end*cast.subtitleTimeScale) else {
                 notice = "La frase è a più di 5 minuti dal punto TV. Scegline una più vicina."
                 return
             }
@@ -657,9 +657,47 @@ private struct SubtitlePhraseSyncView: View {
             if let notice = notice ?? cast.subtitleIssue {
                 Text(notice).font(.footnote).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
             }
+            if cast.selectedSubtitle == "external", let videoRate = cast.subtitleVideoFrameRate {
+                frameRateMenu(videoRate:videoRate)
+            }
             if case .ready = transcript { searchField }
         }.frame(maxWidth:600).padding(.horizontal,22).padding(.vertical,12)
             .frame(maxWidth:.infinity).background(.regularMaterial)
+    }
+    private func frameRateMenu(videoRate:Double) -> some View {
+        Menu {
+            Button("Mantieni i tempi originali") { selectFrameRate(nil) }
+            if let suggested = cast.subtitleSuggestedFrameRate {
+                Button("Dati della traccia · \(formattedFrameRate(suggested)) FPS") { selectFrameRate(suggested) }
+            }
+            Section("FPS della versione dei sottotitoli") {
+                ForEach(SubtitleFrameRate.options,id:\.self) { rate in
+                    Button {
+                        selectFrameRate(rate)
+                    } label: {
+                        if cast.subtitleSourceFrameRate == rate { Label(formattedFrameRate(rate),systemImage:"checkmark") }
+                        else { Text(formattedFrameRate(rate)) }
+                    }
+                }
+            }
+        } label: {
+            HStack {
+                Label("Compensa FPS",systemImage:"speedometer")
+                Spacer()
+                Text(cast.subtitleSourceFrameRate.map { "\(formattedFrameRate($0)) → \(formattedFrameRate(videoRate))" } ?? "Video \(formattedFrameRate(videoRate)) FPS")
+                    .foregroundStyle(.secondary).monospacedDigit()
+                Image(systemName:"chevron.up.chevron.down").font(.caption2)
+            }.font(.subheadline).frame(minHeight:34)
+        }
+        .accessibilityHint("Corregge una differenza di velocità fra i sottotitoli esterni e il video")
+    }
+    private func selectFrameRate(_ rate:Double?) {
+        guard selection == cast.subtitleSyncSelection else { return }
+        notice = nil
+        cast.changeSubtitleFrameRate(rate,at:pinnedTime ?? cast.subtitleSyncPlaybackTime)
+    }
+    private func formattedFrameRate(_ value:Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0...3)))
     }
     private var searchField: some View {
         HStack(spacing:10) {
@@ -695,7 +733,7 @@ private struct SubtitlePhraseSyncView: View {
     }
     private func cueAtPlayback() -> Int? {
         guard let time = cast.subtitleSyncPlaybackTime ?? (cast.hasLoaded || cast.loading ? cast.position : nil) else { return nil }
-        return SubtitleCue.followedID(in:cues,playbackTime:time,delay:cast.subtitleDelay)
+        return SubtitleCue.followedID(in:cues,playbackTime:time,delay:cast.subtitleDelay,timeScale:cast.subtitleTimeScale)
     }
     private func clock(_ seconds:Double) -> String {
         let value = Int(seconds)

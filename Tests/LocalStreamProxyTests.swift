@@ -51,6 +51,7 @@ import Foundation
         precondition(!proxy.installCaptionsBeforePlayback([4:document]))
         precondition(!proxy.installCaptionRenderers([8:{ document }],reservedOnly:true))
         precondition(proxy.installCaptionRenderers([7:{ document }],reservedOnly:true))
+        precondition(!proxy.installCaptionRenderers([7:{ Data() }],reservedOnly:true))
         let (late,lateResponse)=try await URLSession.shared.data(from:reserved)
         precondition(late==document && (lateResponse as? HTTPURLResponse)?.statusCode==200)
         proxy.stop()

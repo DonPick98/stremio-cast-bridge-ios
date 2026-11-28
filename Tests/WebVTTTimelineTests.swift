@@ -22,6 +22,8 @@ import Foundation
         precondition(inlineDelayed.contains("<00:00:01.000>Ciao"))
         let tenthsDelayed = String(data:try WebVTTTimeline.rebased(annotated,offset:10,delay:0.1),encoding:.utf8)!
         precondition(tenthsDelayed.contains("00:00:00.100 --> 00:00:02.100") && tenthsDelayed.contains("<00:00:00.600>Ciao"))
+        let scaled = String(data:try WebVTTTimeline.rebased(annotated,offset:8,delay:0.1,timeScale:24.0/25),encoding:.utf8)!
+        precondition(scaled.contains("00:00:01.700 --> 00:00:03.620") && scaled.contains("<00:00:02.180>Ciao"))
         let transcript = "\u{feff}WEBVTT\r\n\r\nNOTE ignore this\r\nmetadata\r\n\r\n4\r\n00:06.200 --> 00:08.000 align:start\r\n<v Actor><i>Caffè &amp; tè</i></v>\r\n&lt;qui&gt;\r\n\r\n00:02.100 --> 00:04.000\r\n<00:02.250>Prima &amp;lt;\r\n"
         let phrases = try WebVTTTimeline.phrases(transcript)
         precondition(phrases.count == 2 && phrases[0].start == 2.1 && phrases[0].end == 4)
@@ -32,6 +34,7 @@ import Foundation
         precondition(SubtitleCue.followedID(in:phrases,playbackTime:6.25,delay:0) == phrases[1].id)
         precondition(SubtitleCue.followedID(in:phrases,playbackTime:6.25,delay:0.1) == phrases[0].id)
         precondition(SubtitleCue.followedID(in:phrases,playbackTime:6.15,delay:-0.1) == phrases[1].id)
+        precondition(SubtitleCue.followedID(in:phrases,playbackTime:6.1,delay:0.1,timeScale:24.0/25) == phrases[1].id)
         precondition(SubtitleCue.followedID(in:phrases,playbackTime:300,delay:0) == phrases[1].id)
         precondition(SubtitleCue.followedID(in:[],playbackTime:0,delay:0) == nil)
         let emptyPhrases = try WebVTTTimeline.phrases("WEBVTT\n\n00:02.000 --> 00:03.000\n<i></i>\n\n")

@@ -23,9 +23,9 @@ struct SubtitleCue: Identifiable, Sendable {
     }
 
     /// Keep the last started phrase in view through gaps in the dialogue.
-    static func followedID(in cues:[SubtitleCue],playbackTime:Double,delay:Double) -> Int? {
-        guard playbackTime.isFinite, delay.isFinite, !cues.isEmpty else { return nil }
-        let sourceTime = playbackTime-delay
+    static func followedID(in cues:[SubtitleCue],playbackTime:Double,delay:Double,timeScale:Double = 1) -> Int? {
+        guard playbackTime.isFinite, delay.isFinite, timeScale.isFinite, timeScale > 0, !cues.isEmpty else { return nil }
+        let sourceTime = (playbackTime-delay)/timeScale
         var start = 0
         var end = cues.count
         while start < end {
@@ -78,9 +78,9 @@ enum WebVTTTimeline {
         return cues.sorted { ($0.start,$0.id) < ($1.start,$1.id) }
     }
 
-    static func rebased(_ text:String, offset:Double, delay:Double = 0, droppingEmptyCues:Bool = false) throws -> Data {
+    static func rebased(_ text:String, offset:Double, delay:Double = 0, timeScale:Double = 1, droppingEmptyCues:Bool = false) throws -> Data {
         let source = text.hasPrefix("\u{feff}") ? String(text.dropFirst()) : text
-        guard source.utf8.count <= 1_048_576, source.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("WEBVTT"), offset.isFinite, offset >= 0, delay.isFinite, abs(delay) <= 300 else { throw StreamHeaderError.invalid }
+        guard source.utf8.count <= 1_048_576, source.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("WEBVTT"), offset.isFinite, offset >= 0, delay.isFinite, abs(delay) <= 300, (0.25...4).contains(timeScale) else { throw StreamHeaderError.invalid }
         let origin = offset-delay
         let normalized = source.trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
         let regex = try NSRegularExpression(pattern:timing)
@@ -97,15 +97,22 @@ enum WebVTTTimeline {
                   let start = seconds(line.substring(with:match.range(at:1))), let end = seconds(line.substring(with:match.range(at:2))) else { throw StreamHeaderError.invalid }
             if droppingEmptyCues && end == start && i <= 1 && !lines.dropFirst(i+1).contains(where:{$0.contains("-->")}) { continue }
             guard end > start else { throw StreamHeaderError.invalid }
-            if end <= origin { continue }
-            lines[i] = time(max(0,start-origin)) + " --> " + time(end-origin) + line.substring(with:match.range(at:3))
+            let rebasedEnd = end*timeScale-origin
+            if rebasedEnd <= 0 { continue }
+            let rebasedStart = max(0,start*timeScale-origin)
+            let firstStamp = time(rebasedStart), lastStamp = time(rebasedEnd)
+            if firstStamp == lastStamp { continue }
+            lines[i] = firstStamp + " --> " + lastStamp + line.substring(with:match.range(at:3))
             if i+1 < lines.count {
                 for j in (i+1)..<lines.count {
                     let original = lines[j] as NSString
                     let matches = inline.matches(in:lines[j],range:NSRange(location:0,length:original.length))
                     let changed = NSMutableString(string:lines[j])
                     for tag in matches.reversed() {
-                        if let t = seconds(original.substring(with:tag.range(at:1))) { changed.replaceCharacters(in:tag.range,with:t <= origin ? "" : "<\(time(t-origin))>") }
+                        if let t = seconds(original.substring(with:tag.range(at:1))) {
+                            let shifted = t*timeScale-origin
+                            changed.replaceCharacters(in:tag.range,with:shifted <= 0 ? "" : "<\(time(shifted))>")
+                        }
                     }
                     lines[j] = changed as String
                 }

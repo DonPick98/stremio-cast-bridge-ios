@@ -154,3 +154,42 @@ struct SubtitleWindow {
     }
     static func kind(_ id:Int) -> Int { id < 10000 ? id : id/10000 }
 }
+
+enum SubtitleFrameRate {
+    static let options:[Double] = [24000.0/1001,24,25,30000.0/1001,30,50,60000.0/1001,60]
+    static func canonical(_ value:Double) -> Double? {
+        guard value.isFinite,(10...120).contains(value) else { return nil }
+        return options.first(where:{abs($0-value)<0.001}) ?? value
+    }
+    static func scale(source:Double?,video:Double?) -> Double {
+        guard let source = source.flatMap(canonical), let video = video.flatMap(canonical),
+              (0.25...4).contains(source/video) else { return 1 }
+        return source/video
+    }
+    static func anchoredDelay(at playbackTime:Double,delay:Double,from oldScale:Double,to newScale:Double) -> Double? {
+        let sourceTime = max(0,(playbackTime-delay)/oldScale)
+        return SubtitleWindow.alignmentDelay(playbackTime:playbackTime,cueEnd:sourceTime*newScale)
+    }
+}
+
+/// A Cast receiver can select only tracks registered with its LOAD. Keep their
+/// URLs immutable and publish new timing variants into unused reserved slots.
+struct SubtitleTimingSlots {
+    static let ids = 9001...9024
+    struct Timing:Hashable {
+        let kind:Int
+        let delay:Double
+        let scale:Double
+    }
+    private var assigned:[Timing:Int] = [:]
+
+    func existing(_ timing:Timing) -> Int? { assigned[timing] }
+    mutating func register(_ timing:Timing,install:(Int)->Bool) -> Int? {
+        if let id = assigned[timing] { return id }
+        guard assigned.count < Self.ids.count else { return nil }
+        let id = Self.ids.lowerBound+assigned.count
+        guard install(id) else { return nil }
+        assigned[timing] = id
+        return id
+    }
+}

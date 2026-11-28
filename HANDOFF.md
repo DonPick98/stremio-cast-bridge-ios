@@ -1,3 +1,11 @@
+# 0.8.2 (62) · Ritocchi senza ricarica e compensazione FPS
+
+FT-006. La schermata della build 61 si applica in diretta. Questa build riserva nello stesso LOAD 24 tracce di sincronizzazione aggiuntive per la traccia testuale, da riempire al bisogno con URL immutabili. Le regolazioni note e quelle che trovano uno slot libero usano EDIT_TRACKS_INFO, nel percorso diretto e nel proxy locale. A slot esauriti, o con alcuni sottotitoli grafici impressi sul video, si usa la procedura di ricarica dalla posizione corrente.
+
+La correzione FPS è opzionale per le tracce esterne. Propone gli FPS della versione dei sottotitoli se presenti e permette di indicarli manualmente. Ridimensiona i tempi e i timestamp WebVTT in linea usando FPS sottotitoli / FPS video e mantiene come riferimento il punto TV. I tempi di tracce incorporate o prive di una correzione scelta restano originali. Test Swift locali di centratura, ricampionamento e allocazione immutabile passati. Resta il collaudo su iPhone e Chromecast.
+
+---
+
 # 0.8.2 (61) · Sincronizzazione sottotitoli immediata
 
 FT-006, rifinitura della sincronizzazione visuale sul branch `feat/subtitle-phrase-sync`. Tocco su una frase e pulsanti ±0,5 s / ±0,1 s applicano e salvano subito il ritardo. Gli aggiornamenti Cast si accodano alla richiesta in corso. Le modifiche rapide che richiedono una nuova finestra si accorpano prima di rigenerarla. La ricerca con lente è sempre in basso per le tracce testuali.
