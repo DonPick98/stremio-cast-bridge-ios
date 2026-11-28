@@ -21,6 +21,20 @@ struct SubtitleCue: Identifiable, Sendable {
         text.split(whereSeparator: { $0.isWhitespace }).joined(separator:" ")
             .folding(options:[.caseInsensitive,.diacriticInsensitive],locale:.current)
     }
+
+    /// Keep the last started phrase in view through gaps in the dialogue.
+    static func followedID(in cues:[SubtitleCue],playbackTime:Double,delay:Double) -> Int? {
+        guard playbackTime.isFinite, delay.isFinite, !cues.isEmpty else { return nil }
+        let sourceTime = playbackTime-delay
+        var start = 0
+        var end = cues.count
+        while start < end {
+            let middle = start+(end-start)/2
+            if cues[middle].start <= sourceTime { start = middle+1 }
+            else { end = middle }
+        }
+        return cues[max(0,start-1)].id
+    }
 }
 
 enum WebVTTTimeline {

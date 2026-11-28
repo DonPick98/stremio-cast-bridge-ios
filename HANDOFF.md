@@ -1,3 +1,11 @@
+# 0.8.2 (61) · Sincronizzazione sottotitoli immediata
+
+FT-006, rifinitura della sincronizzazione visuale sul branch `feat/subtitle-phrase-sync`. Tocco su una frase e pulsanti ±0,5 s / ±0,1 s applicano e salvano subito il ritardo. Gli aggiornamenti Cast si accodano alla richiesta in corso. Le modifiche rapide che richiedono una nuova finestra si accorpano prima di rigenerarla. La ricerca con lente è sempre in basso per le tracce testuali.
+
+La centratura segue il clock della TV con il ritardo applicato, anche sulle prime e ultime righe. La ricerca la sospende. Scorrere a mano esce dalla centratura e il pulsante di posizione la riattiva. Il test Swift della timeline è passato, inclusi ritardo positivo/negativo, salti e pause tra frasi. Resta la verifica dell'interazione su iPhone e Chromecast reali. L'API GitHub è bloccata nell'ambiente, perciò il registro è annotato qui.
+
+---
+
 # 0.8.2 (60) · Sincronizzazione sottotitoli da una frase
 
 Branch `feat/subtitle-phrase-sync` da `b7667f4`. Nuova voce proposta per il registro: FT-006, sincronizzazione visuale. Dalla selezione sottotitoli o da Opzioni tracce si apre l'elenco della traccia attiva. Le frasi mantengono i timestamp originali. La ricerca ignora maiuscole, accenti e spazi multipli. È possibile fissare il punto TV prima di cercare. Il tap allinea la fine della frase scelta al clock originale del ricevitore. Il ritardo resta in bozza finché non si preme Applica.

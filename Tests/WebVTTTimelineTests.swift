@@ -27,6 +27,13 @@ import Foundation
         precondition(phrases.count == 2 && phrases[0].start == 2.1 && phrases[0].end == 4)
         precondition(phrases[0].text == "Prima &lt;" && phrases[1].text == "Caffè & tè\n<qui>")
         precondition(SubtitleCue.searchKey(phrases[1].text).contains(SubtitleCue.searchKey("CAFFE & TE   <qui>")))
+        precondition(SubtitleCue.followedID(in:phrases,playbackTime:0,delay:0) == phrases[0].id)
+        precondition(SubtitleCue.followedID(in:phrases,playbackTime:5.9,delay:0) == phrases[0].id)
+        precondition(SubtitleCue.followedID(in:phrases,playbackTime:6.25,delay:0) == phrases[1].id)
+        precondition(SubtitleCue.followedID(in:phrases,playbackTime:6.25,delay:0.1) == phrases[0].id)
+        precondition(SubtitleCue.followedID(in:phrases,playbackTime:6.15,delay:-0.1) == phrases[1].id)
+        precondition(SubtitleCue.followedID(in:phrases,playbackTime:300,delay:0) == phrases[1].id)
+        precondition(SubtitleCue.followedID(in:[],playbackTime:0,delay:0) == nil)
         let emptyPhrases = try WebVTTTimeline.phrases("WEBVTT\n\n00:02.000 --> 00:03.000\n<i></i>\n\n")
         precondition(emptyPhrases.isEmpty)
         do { _ = try WebVTTTimeline.rebased("bad",offset:1); fatalError("Invalid subtitle accepted") } catch StreamHeaderError.invalid {}

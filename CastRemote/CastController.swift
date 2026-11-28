@@ -354,6 +354,7 @@ import AVFAudio
     private var rejoinStatus = CastRejoinStatus()
     private var trackChangePending = false
     private var trackApplyTask: Task<Void,Never>?
+    private var subtitleWindowTask: Task<Void,Never>?
     private var seekDispatchTask: Task<Void,Never>?
     private var seekIntent=PlaybackSeekIntent()
     private var seekRebuildPending=false
@@ -1627,46 +1628,69 @@ import AVFAudio
         return cues
     }
     func changeSubtitleDelay(_ value:Double) {
+        let delay = SubtitleWindow.normalized(value)
+        guard delay != subtitleDelay else { return }
+        subtitleWindowTask?.cancel(); subtitleWindowTask = nil
+        if directCaptionTask != nil {
+            directCaptionTask?.cancel(); directCaptionTask = nil; directCaptionAttempt = ""
+            standardCaptions.cancelPreparation()
+            if embeddedCaptionTask == nil { subtitleDownloadBusy = false }
+        }
         subtitleIssue = nil
-        subtitleDelay = SubtitleWindow.normalized(value)
+        subtitleDelay = delay
         if let key = subtitlePreferenceKey { UserDefaults.standard.set(subtitleDelay,forKey:key) }
         PlaybackDiagnostics.record(.tracks,["kind":"subtitle_delay","seconds":PlaybackDiagnostics.number(subtitleDelay)])
         applySubtitleTiming()
     }
-    private func applySubtitleTiming() {
+    private func applySubtitleTiming(rebuildWindow:Bool = false) {
         if captionIsIndependent{syncIndependentCaptions();return}
         if selectedEmbeddedText{
             guard hasLoaded,!loading,!checkingStream,embeddedCaptionTask == nil,extractedCaptionKey == selectedSubtitle,extractedCaptionText != nil else{return}
             applyReadyEmbeddedCaption();return
         }
-        guard selectedSubtitle != "none", hasLoaded, !loading, !checkingStream, trackApplyTask == nil, embeddedCaptionTask == nil, timeline.target == nil, timeline.queuedTarget == nil else { return }
+        guard selectedSubtitle != "none", connected, !rejoinStatus.pending, ownsCurrentMedia,
+              hasLoaded, !loading, !checkingStream, trackApplyTask == nil,
+              embeddedCaptionTask == nil, subtitleRequest == nil, timeline.target == nil, timeline.queuedTarget == nil else { return }
         if !localProcessing,["external","embedded"].contains(selectedSubtitle){
             if applyLoadedSubtitleTrack(){return}
+            guard rebuildWindow else { scheduleSubtitleWindowUpdate(); return }
             prepareDirectCaption()
             if directCaptionReady || prepared.map({mediaCORS[$0.directURL] == false}) == true{load(preservePosition:true)}
             return
         }
         if let nativeSelection, nativeSelection.external != externalSubtitleURL || nativeSelection.captionIdentity != subtitleIdentity {
-            guard subtitleRequest == nil else { return }; load(preservePosition:true); return
+            if rebuildWindow { load(preservePosition:true) }
+            else { scheduleSubtitleWindowUpdate() }
+            return
         }
         if selectedSubtitle.hasPrefix("vlc_") {
-            if nativeEngine?.requiresOverlayRestart == true,lastAppliedSubtitleDelay != subtitleDelay { load(preservePosition:true);return }
+            if nativeEngine?.requiresOverlayRestart == true,lastAppliedSubtitleDelay != subtitleDelay {
+                if rebuildWindow { load(preservePosition:true) }
+                else { scheduleSubtitleWindowUpdate() }
+                return
+            }
             nativeEngine?.setBurnedSubtitleDelay(subtitleDelay); lastAppliedSubtitleDelay = subtitleDelay; return
         }
-        guard subtitleRequest == nil else { return }
         let kind = selectedSubtitle == "embedded" ? 2 : 1
         if let id = nativeEngine?.captionID(kind:kind,delay:subtitleDelay), let client {
             guard lastAppliedSubtitleDelay != subtitleDelay else { return }
             let request = client.setActiveTrackIDs([NSNumber(value:id)])
             subtitleRequest = request; request.delegate = self; pendingSubtitle = selectedSubtitle; pendingSubtitleDelay = subtitleDelay
+        } else if rebuildWindow {
+            capturePosition(); startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
         } else {
-            trackApplyTask?.cancel()
-            trackApplyTask = Task {
-                try? await Task.sleep(nanoseconds:450_000_000)
-                guard !Task.isCancelled, hasLoaded, !loading else { return }
-                trackApplyTask = nil
-                capturePosition(); startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
-            }
+            scheduleSubtitleWindowUpdate()
+        }
+    }
+    private func scheduleSubtitleWindowUpdate() {
+        guard subtitleWindowTask == nil else { return }
+        let selection = subtitleSyncSelection
+        subtitleWindowTask = Task {
+            try? await Task.sleep(nanoseconds:350_000_000)
+            guard !Task.isCancelled else { return }
+            subtitleWindowTask = nil
+            guard selection == subtitleSyncSelection else { return }
+            applySubtitleTiming(rebuildWindow:true)
         }
     }
     func disableSubtitlesAndResume(automatic:Bool = false) {
@@ -1713,6 +1737,7 @@ import AVFAudio
     /// Only edit registered receiver tracks. Do not pause the producer, replace
     /// its URL, issue LOAD or touch the timeline for a text caption toggle.
     private func applyLoadedSubtitleTrack() -> Bool {
+        guard subtitleRequest == nil else { return false }
         if hasLoaded,ownsCurrentMedia,!localProcessing,!forceLocalPlayback,let client,let prepared,loadedSourceInput==prepared.directURL,loadedAudioKey==selectedAudio,mediaCORS[prepared.directURL] != false || selectedSubtitle=="none"{
             let ids:[NSNumber]
             if selectedSubtitle=="none"{ids=[]}
@@ -1851,6 +1876,7 @@ import AVFAudio
                     subtitleIssue=nil;subtitlePlaybackWarning=nil
                 }
                 PlaybackDiagnostics.record(.tracks,["phase":"caption_route","mode":allowed ? "direct":"media_proxy"])
+                guard subtitleDelay == delay else { return }
                 if hasLoaded,!loading,!checkingStream,!loadPending,timeline.target==nil,timeline.queuedTarget==nil{load(preservePosition:true)}
             }catch{
                 guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice),directCaptionAttempt==key else{return}
@@ -2051,6 +2077,7 @@ import AVFAudio
         localProcessing = false; CastActivityCommands.usesLocalStream = false
     }
     private func stopCaptionDelivery(){
+        subtitleWindowTask?.cancel(); subtitleWindowTask = nil
         directCaptionTask?.cancel();directCaptionTask=nil;directCaptionAttempt=""
         embeddedCaptionTask?.cancel();embeddedCaptionTask=nil;attemptedEmbeddedCaptions.removeAll()
         standardCaptions.stop();loadedDirectCaptionURLs=[:];loadedDirectCaptionIdentity=""

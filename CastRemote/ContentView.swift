@@ -476,9 +476,8 @@ private struct SubtitlePhraseSyncView: View {
     @State private var selection:CastController.SubtitleSyncSelection?
     @State private var selectedCue:Int?
     @State private var pinnedTime:Double?
-    @State private var draft = 0.0
     @State private var query = ""
-    @State private var searching = false
+    @State private var followsPlayback = true
     @State private var attempt = 0
     @State private var notice:String?
 
@@ -490,7 +489,9 @@ private struct SubtitlePhraseSyncView: View {
                 case .loading:
                     ProgressView("Carico le frasi…").frame(maxWidth:.infinity,maxHeight:.infinity)
                 case .ready:
-                    transcriptList
+                    TimelineView(.animation(minimumInterval:0.25,paused:!followsPlayback || isSearching || !cast.playing)) { _ in
+                        transcriptList
+                    }
                 case .unavailable:
                     emptyState("Frasi non disponibili",detail:cast.selectedSubtitle == "none"
                         ? "Attiva una traccia di sottotitoli per sincronizzarla."
@@ -507,26 +508,16 @@ private struct SubtitlePhraseSyncView: View {
             .navigationTitle("Sincronizza sottotitoli").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("Chiudi") { dismiss() } }
-                ToolbarItem(placement:.primaryAction) {
-                    if case .ready = transcript {
-                        Button {
-                            searching.toggle()
-                            if !searching { query = ""; searchFocused = false }
-                        } label: { Image(systemName:searching ? "xmark":"magnifyingglass") }
-                            .accessibilityLabel(searching ? "Chiudi ricerca" : "Cerca nelle frasi")
-                    }
-                }
             }
         }
         .preferredColorScheme(.dark).tint(CastPalette.accent)
         .task(id:attempt) {
             let current = cast.subtitleSyncSelection
             selection = current
-            draft = cast.subtitleDelay
             transcript = .loading
             do {
                 if let parsed = try await cast.subtitleSyncPhrases(for:current) {
-                    cues = parsed; matches = parsed; transcript = .ready
+                    cues = parsed; filterPhrases(query); transcript = .ready
                 } else { transcript = .unavailable }
             } catch is CancellationError {
                 return
@@ -539,27 +530,18 @@ private struct SubtitlePhraseSyncView: View {
         .onChange(of:cast.subtitleSyncSelection) { current in
             if let selection, selection != current { dismiss() }
         }
-        .onChange(of:query) { value in
-            let key = SubtitleCue.searchKey(value)
-            matches = key.isEmpty ? cues : cues.filter { SubtitleCue.searchKey($0.text).contains(key) }
-        }
+        .onChange(of:query,perform:filterPhrases)
     }
 
+    private var isSearching:Bool { searchFocused || !SubtitleCue.searchKey(query).isEmpty }
+    private func filterPhrases(_ query:String) {
+        let key = SubtitleCue.searchKey(query)
+        matches = key.isEmpty ? cues : cues.filter { SubtitleCue.searchKey($0.text).contains(key) }
+    }
     private var transcriptHeader: some View {
         VStack(alignment:.leading,spacing:12) {
             Text("Tocca l’ultima frase appena finisce. Se devi cercarla, fissa prima il punto TV.")
                 .font(.footnote).foregroundStyle(.secondary)
-            if searching {
-                HStack(spacing:10) {
-                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Cerca parole o frasi",text:$query)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .focused($searchFocused).submitLabel(.search)
-                        .onAppear { searchFocused = true }
-                        .onSubmit { searchFocused = false }
-                }
-                .padding(12).background(CastPalette.surface,in:RoundedRectangle(cornerRadius:12))
-            }
             Button {
                 if pinnedTime != nil { pinnedTime = nil }
                 else { pinnedTime = cast.subtitleSyncPlaybackTime }
@@ -575,33 +557,52 @@ private struct SubtitlePhraseSyncView: View {
     }
     private var transcriptList: some View {
         let active = cueAtPlayback()
-        return ScrollViewReader { scroll in
-            ScrollView {
-                if matches.isEmpty {
-                    emptyState("Nessuna frase trovata",detail:"Prova con un’altra parola o frase.")
-                        .padding(.vertical,36)
-                } else {
-                    LazyVStack(alignment:.leading,spacing:8) {
-                        ForEach(matches) { cue in cueRow(cue,active:active == cue.id).id(cue.id) }
-                    }.frame(maxWidth:640).padding(.horizontal,14).padding(.vertical,8)
-                        .frame(maxWidth:.infinity)
-                }
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .onAppear { if let active { scroll.scrollTo(active,anchor:.top) } }
-            .onChange(of:matches.first?.id) { first in
-                if searching, let first { scroll.scrollTo(first,anchor:.top) }
-            }
-            .overlay(alignment:.bottomTrailing) {
-                if !searching, let active {
-                    Button {
-                        withAnimation(.easeInOut(duration:0.25)) { scroll.scrollTo(active,anchor:.center) }
-                    } label: {
-                        Image(systemName:"location").font(.body.weight(.semibold))
-                            .frame(width:46,height:46).background(.regularMaterial,in:Circle())
+        let centering = followsPlayback && !isSearching
+        let centerTarget = centering ? active : nil
+        return GeometryReader { viewport in
+            ScrollViewReader { scroll in
+                ScrollView {
+                    if matches.isEmpty {
+                        emptyState("Nessuna frase trovata",detail:"Prova con un’altra parola o frase.")
+                            .padding(.vertical,36)
+                    } else {
+                        LazyVStack(alignment:.leading,spacing:8) {
+                            ForEach(matches) { cue in cueRow(cue,active:active == cue.id).id(cue.id) }
+                        }.frame(maxWidth:640).padding(.horizontal,14)
+                            // Give the first and last rows room to reach the center.
+                            .padding(.vertical,isSearching ? 8 : viewport.size.height/2)
+                            .frame(maxWidth:.infinity)
                     }
-                    .buttonStyle(.plain).accessibilityLabel("Vai al punto attuale della TV")
-                    .padding(.trailing,16).padding(.bottom,10)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .simultaneousGesture(DragGesture(minimumDistance:12).onChanged { _ in
+                    if centering { followsPlayback = false }
+                })
+                .onAppear { if let centerTarget { scroll.scrollTo(centerTarget,anchor:.center) } }
+                .onChange(of:centerTarget) { target in
+                    if let target {
+                        withAnimation(.easeInOut(duration:0.22)) { scroll.scrollTo(target,anchor:.center) }
+                    }
+                }
+                .onChange(of:viewport.size.height) { _ in
+                    if let centerTarget { scroll.scrollTo(centerTarget,anchor:.center) }
+                }
+                .onChange(of:matches.first?.id) { first in
+                    if isSearching, let first { scroll.scrollTo(first,anchor:.top) }
+                }
+                .overlay(alignment:.bottomTrailing) {
+                    if !isSearching, active != nil {
+                        Button { followsPlayback.toggle() } label: {
+                            Image(systemName:centering ? "location.fill" : "location")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(centering ? CastPalette.accent : Color.primary)
+                                .frame(width:46,height:46).background(.regularMaterial,in:Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(centering ? "Disattiva centratura automatica" : "Centra e segui i sottotitoli in corso")
+                        .accessibilityAddTraits(centering ? .isSelected : [])
+                        .padding(.trailing,16).padding(.bottom,10)
+                    }
                 }
             }
         }
@@ -609,6 +610,7 @@ private struct SubtitlePhraseSyncView: View {
     private func cueRow(_ cue:SubtitleCue,active:Bool) -> some View {
         let chosen = selectedCue == cue.id
         return Button {
+            guard selection == cast.subtitleSyncSelection else { return }
             searchFocused = false
             guard let time = pinnedTime ?? cast.subtitleSyncPlaybackTime else {
                 notice = "Attendi che la TV riproduca il video."
@@ -619,7 +621,8 @@ private struct SubtitlePhraseSyncView: View {
                 return
             }
             selectedCue = cue.id
-            draft = delay
+            cast.changeSubtitleDelay(delay)
+            pinnedTime = nil
             notice = nil
         } label: {
             HStack(alignment:.firstTextBaseline,spacing:14) {
@@ -642,7 +645,7 @@ private struct SubtitlePhraseSyncView: View {
             HStack {
                 Text("Ritardo").font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(String(format:"%+.1f s",locale:Locale.current,draft)).font(.title3.weight(.semibold)).monospacedDigit()
+                Text(String(format:"%+.1f s",locale:Locale.current,cast.subtitleDelay)).font(.title3.weight(.semibold)).monospacedDigit()
             }
             ViewThatFits(in:.horizontal) {
                 HStack { adjustment(-0.5); adjustment(-0.1); adjustment(0.1); adjustment(0.5) }
@@ -651,31 +654,37 @@ private struct SubtitlePhraseSyncView: View {
                     HStack { adjustment(0.1); adjustment(0.5) }
                 }
             }
-            if let notice {
+            if let notice = notice ?? cast.subtitleIssue {
                 Text(notice).font(.footnote).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
             }
-            Button {
-                guard selection == cast.subtitleSyncSelection else { return }
-                cast.changeSubtitleDelay(draft)
-                pinnedTime = nil
-                notice = "Ritardo salvato per questa traccia."
-            } label: {
-                Text("Applica").font(.headline).frame(maxWidth:.infinity).padding(.vertical,11)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(cast.selectedSubtitle == "none" || draft == cast.subtitleDelay)
+            if case .ready = transcript { searchField }
         }.frame(maxWidth:600).padding(.horizontal,22).padding(.vertical,12)
             .frame(maxWidth:.infinity).background(.regularMaterial)
     }
+    private var searchField: some View {
+        HStack(spacing:10) {
+            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+            TextField("Cerca parole o frasi",text:$query)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .focused($searchFocused).submitLabel(.search)
+                .onSubmit { searchFocused = false }
+            if !query.isEmpty {
+                Button { query = ""; searchFocused = false } label: {
+                    Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
+                }.buttonStyle(.plain).accessibilityLabel("Cancella ricerca")
+            }
+        }.padding(12).background(CastPalette.surface,in:RoundedRectangle(cornerRadius:12))
+    }
     private func adjustment(_ delta:Double) -> some View {
         Button {
-            draft = SubtitleWindow.normalized(draft+delta)
+            guard selection == cast.subtitleSyncSelection else { return }
+            cast.changeSubtitleDelay(cast.subtitleDelay+delta)
             notice = nil
         } label: {
             Text(String(format:"%+.1f s",locale:Locale.current,delta)).monospacedDigit().fixedSize()
                 .frame(maxWidth:.infinity,minHeight:31)
         }.buttonStyle(.bordered)
-            .disabled(cast.selectedSubtitle == "none" || SubtitleWindow.normalized(draft+delta) == draft)
+            .disabled(cast.selectedSubtitle == "none" || SubtitleWindow.normalized(cast.subtitleDelay+delta) == cast.subtitleDelay)
             .accessibilityLabel("\(delta < 0 ? "Anticipa" : "Ritarda") di \(abs(delta).formatted()) secondi")
     }
     private func emptyState(_ title:String,detail:String) -> some View {
@@ -685,16 +694,8 @@ private struct SubtitlePhraseSyncView: View {
         }.multilineTextAlignment(.center).padding(22).frame(maxWidth:.infinity,maxHeight:.infinity)
     }
     private func cueAtPlayback() -> Int? {
-        guard let time = cast.subtitleSyncPlaybackTime else { return nil }
-        let sourceTime = time-cast.subtitleDelay
-        var start = 0
-        var end = cues.count
-        while start < end {
-            let i = start+(end-start)/2
-            if cues[i].start <= sourceTime { start = i+1 }
-            else { end = i }
-        }
-        return start == 0 ? cues.first?.id : cues[start-1].id
+        guard let time = cast.subtitleSyncPlaybackTime ?? (cast.hasLoaded || cast.loading ? cast.position : nil) else { return nil }
+        return SubtitleCue.followedID(in:cues,playbackTime:time,delay:cast.subtitleDelay)
     }
     private func clock(_ seconds:Double) -> String {
         let value = Int(seconds)
