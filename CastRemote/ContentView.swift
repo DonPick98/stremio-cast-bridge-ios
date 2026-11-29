@@ -480,6 +480,9 @@ private struct SubtitlePhraseSyncView: View {
     @State private var followsPlayback = true
     @State private var attempt = 0
     @State private var notice:String?
+    @State private var manual = false
+    @State private var nextCue:Int?
+    @State private var marks:[(index:Int,mark:SubtitleCalibration.Mark)] = []
 
     var body: some View {
         NavigationStack {
@@ -508,6 +511,12 @@ private struct SubtitlePhraseSyncView: View {
             .navigationTitle("Sincronizza sottotitoli").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("Chiudi") { dismiss() } }
+                ToolbarItem(placement:.primaryAction) {
+                    if case .ready = transcript {
+                        Button(manual ? "Fine" : "Manuale") { toggleManualCalibration() }
+                            .accessibilityLabel(manual ? "Esci dalla calibrazione" : "Avvia calibrazione manuale")
+                    }
+                }
             }
         }
         .preferredColorScheme(.dark).tint(CastPalette.accent)
@@ -540,9 +549,10 @@ private struct SubtitlePhraseSyncView: View {
     }
     private var transcriptHeader: some View {
         VStack(alignment:.leading,spacing:12) {
-            Text("Tocca l’ultima frase appena finisce. Se devi cercarla, fissa prima il punto TV.")
+            Text(manual ? "Scegli una battuta riconoscibile. Segna l’inizio di cinque battute distribuite su circa un minuto."
+                 : "Tocca l’ultima frase appena finisce. Se devi cercarla, fissa prima il punto TV.")
                 .font(.footnote).foregroundStyle(.secondary)
-            Button {
+            if !manual { Button {
                 if pinnedTime != nil { pinnedTime = nil }
                 else { pinnedTime = cast.subtitleSyncPlaybackTime }
                 notice = pinnedTime == nil && cast.subtitleSyncPlaybackTime == nil ? "Attendi che la TV riproduca il video." : nil
@@ -552,12 +562,13 @@ private struct SubtitlePhraseSyncView: View {
                     .font(.subheadline.weight(.semibold)).monospacedDigit()
             }.buttonStyle(.borderless)
                 .accessibilityHint(pinnedTime == nil ? "Memorizza il punto attuale per cercare con calma" : "Tocca per usare di nuovo il punto in diretta")
+            }
         }.frame(maxWidth:640,alignment:.leading).frame(maxWidth:.infinity)
             .padding(.horizontal,22).padding(.vertical,14)
     }
     private var transcriptList: some View {
         let active = cueAtPlayback()
-        let centering = followsPlayback && !isSearching
+        let centering = followsPlayback && !isSearching && !manual
         let centerTarget = centering ? active : nil
         return GeometryReader { viewport in
             ScrollViewReader { scroll in
@@ -591,7 +602,7 @@ private struct SubtitlePhraseSyncView: View {
                     if isSearching, let first { scroll.scrollTo(first,anchor:.top) }
                 }
                 .overlay(alignment:.bottomTrailing) {
-                    if !isSearching, active != nil {
+                    if !isSearching, !manual, active != nil {
                         Button { followsPlayback.toggle() } label: {
                             Image(systemName:centering ? "location.fill" : "location")
                                 .font(.body.weight(.semibold))
@@ -608,10 +619,14 @@ private struct SubtitlePhraseSyncView: View {
         }
     }
     private func cueRow(_ cue:SubtitleCue,active:Bool) -> some View {
-        let chosen = selectedCue == cue.id
+        let chosen = manual ? nextCue.map { cues[$0].id == cue.id } ?? false : selectedCue == cue.id
         return Button {
             guard selection == cast.subtitleSyncSelection else { return }
             searchFocused = false
+            if manual {
+                if let index = cues.firstIndex(where:{$0.id == cue.id}) { chooseCalibrationCue(index) }
+                return
+            }
             guard let time = pinnedTime ?? cast.subtitleSyncPlaybackTime else {
                 notice = "Attendi che la TV riproduca il video."
                 return
@@ -643,26 +658,113 @@ private struct SubtitlePhraseSyncView: View {
     private var adjustmentPanel: some View {
         VStack(spacing:10) {
             HStack {
-                Text("Ritardo").font(.subheadline.weight(.semibold))
+                Button { cast.togglePlayback() } label: {
+                    Label(cast.playing ? "Pausa" : "Riprendi",systemImage:cast.playing ? "pause.fill" : "play.fill")
+                        .font(.subheadline.weight(.semibold))
+                }.buttonStyle(.bordered).disabled(!cast.hasLoaded && !cast.loading)
+                if !manual && cast.selectedSubtitle != "none" {
+                    Button { cast.resendSyncSubtitles() } label: { Image(systemName:"arrow.clockwise") }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Rimanda i sottotitoli alla TV")
+                        .disabled(cast.subtitleSyncPlaybackTime == nil)
+                }
                 Spacer()
-                Text(String(format:"%+.1f s",locale:Locale.current,cast.subtitleDelay)).font(.title3.weight(.semibold)).monospacedDigit()
+                if !manual {
+                    Text(String(format:"%+.1f s",locale:Locale.current,cast.subtitleDelay)).font(.title3.weight(.semibold)).monospacedDigit()
+                        .accessibilityLabel("Ritardo \(cast.subtitleDelay.formatted()) secondi")
+                }
             }
-            ViewThatFits(in:.horizontal) {
+            if manual { calibrationPanel }
+            else { ViewThatFits(in:.horizontal) {
                 HStack { adjustment(-0.5); adjustment(-0.1); adjustment(0.1); adjustment(0.5) }
                 VStack {
                     HStack { adjustment(-0.5); adjustment(-0.1) }
                     HStack { adjustment(0.1); adjustment(0.5) }
                 }
-            }
+            } }
             if let notice = notice ?? cast.subtitleIssue {
                 Text(notice).font(.footnote).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
             }
-            if cast.selectedSubtitle == "external", let videoRate = cast.subtitleVideoFrameRate {
+            if !manual, cast.selectedSubtitle == "external", let videoRate = cast.subtitleVideoFrameRate {
                 frameRateMenu(videoRate:videoRate)
             }
             if case .ready = transcript { searchField }
         }.frame(maxWidth:600).padding(.horizontal,22).padding(.vertical,12)
             .frame(maxWidth:.infinity).background(.regularMaterial)
+    }
+    private var calibrationPanel: some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Text("\(marks.count) su \(SubtitleCalibration.markCount) segnate").font(.subheadline.weight(.semibold))
+                Spacer()
+                if !marks.isEmpty {
+                    Button("Annulla ultimo") {
+                        nextCue = marks.removeLast().index
+                        notice = nil
+                    }.font(.footnote)
+                }
+            }
+            if let nextCue, cues.indices.contains(nextCue) {
+                Text(cues[nextCue].text).font(.body.weight(.medium)).lineLimit(4)
+                HStack {
+                    Button("Salta frase") { nextCalibrationCue(after:nextCue,minimumGap:0) }
+                        .font(.subheadline)
+                    Spacer()
+                    Button("Segna inizio",action:markCalibrationCue).buttonStyle(.borderedProminent)
+                        .disabled(!cast.playing || cast.loading || marks.count == SubtitleCalibration.markCount)
+                }
+            } else {
+                Text(marks.isEmpty ? "Tocca una frase nell’elenco per iniziare."
+                     : "Scegli un’altra battuta più avanti. Puoi usare la ricerca.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    private func toggleManualCalibration() {
+        manual.toggle()
+        marks = []; nextCue = nil; pinnedTime = nil; notice = nil
+        searchFocused = false
+        if !manual { followsPlayback = true }
+    }
+    private func chooseCalibrationCue(_ index:Int) {
+        guard marks.count < SubtitleCalibration.markCount else { return }
+        if let last = marks.last, cues[index].start-last.mark.cueStart < SubtitleCalibration.minimumGap {
+            notice = "Scegli una battuta almeno 12 secondi dopo l’ultima segnata."
+            return
+        }
+        nextCue = index
+        notice = nil
+    }
+    private func nextCalibrationCue(after index:Int,minimumGap:Double) {
+        let start = cues[index].start
+        let earliest = (marks.last?.mark.cueStart ?? -.infinity)+SubtitleCalibration.minimumGap
+        nextCue = cues.indices.dropFirst(index+1).first {
+            cues[$0].start >= max(start+max(0.3,minimumGap),earliest)
+        }
+    }
+    private func markCalibrationCue() {
+        guard let index = nextCue, selection == cast.subtitleSyncSelection, cast.playing,
+              marks.count < SubtitleCalibration.markCount, let time = cast.subtitleSyncPlaybackTime else { return }
+        if let last = marks.last, time-last.mark.playbackTime < SubtitleCalibration.minimumGap*0.5 {
+            notice = "Aspetta l’inizio della battuta mostrata prima di segnare."
+            return
+        }
+        marks.append((index,SubtitleCalibration.Mark(cueStart:cues[index].start,playbackTime:time)))
+        notice = nil
+        if marks.count < SubtitleCalibration.markCount {
+            nextCalibrationCue(after:index,minimumGap:15)
+            return
+        }
+        do {
+            let result = try SubtitleCalibration.fit(marks.map { $0.mark })
+            cast.applySubtitleCalibration(result)
+            toggleManualCalibration()
+            query = ""
+            notice = result.scale == 1 ? "Calibrazione applicata. Le cinque battute indicano uno scarto fisso."
+                : "Calibrazione applicata. Ho corretto lo scarto iniziale e la velocità dei sottotitoli."
+        } catch {
+            notice = error.localizedDescription
+        }
     }
     private func frameRateMenu(videoRate:Double) -> some View {
         Menu {
@@ -684,7 +786,8 @@ private struct SubtitlePhraseSyncView: View {
             HStack {
                 Label("Compensa FPS",systemImage:"speedometer")
                 Spacer()
-                Text(cast.subtitleSourceFrameRate.map { "\(formattedFrameRate($0)) → \(formattedFrameRate(videoRate))" } ?? "Video \(formattedFrameRate(videoRate)) FPS")
+                Text(cast.subtitleMeasuredScale != nil ? "Calibrazione manuale" :
+                     cast.subtitleSourceFrameRate.map { "\(formattedFrameRate($0)) → \(formattedFrameRate(videoRate))" } ?? "Video \(formattedFrameRate(videoRate)) FPS")
                     .foregroundStyle(.secondary).monospacedDigit()
                 Image(systemName:"chevron.up.chevron.down").font(.caption2)
             }.font(.subheadline).frame(minHeight:34)

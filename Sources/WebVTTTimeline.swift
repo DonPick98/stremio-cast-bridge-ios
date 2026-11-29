@@ -37,6 +37,62 @@ struct SubtitleCue: Identifiable, Sendable {
     }
 }
 
+enum SubtitleCalibration {
+    static let markCount = 5
+    static let minimumGap = 12.0
+
+    struct Mark {
+        let cueStart:Double
+        let playbackTime:Double
+    }
+    struct Result {
+        let delay:Double
+        let scale:Double
+    }
+    enum Failure:LocalizedError {
+        case spacing, inconsistent, outsideRange
+        var errorDescription:String? {
+            switch self {
+            case .spacing: return "Scegli cinque battute distanziate di almeno 12 secondi."
+            case .inconsistent: return "Le battute segnate non coincidono abbastanza. Annulla l’ultima o ricomincia da una frase riconoscibile."
+            case .outsideRange: return "La correzione supera cinque minuti. Controlla di aver scelto la versione giusta dei sottotitoli."
+            }
+        }
+    }
+
+    static func fit(_ marks:[Mark]) throws -> Result {
+        guard marks.count == markCount,
+              marks.allSatisfy({$0.cueStart.isFinite && $0.playbackTime.isFinite && $0.cueStart >= 0 && $0.playbackTime >= 0}) else { throw Failure.spacing }
+        for (previous,next) in zip(marks,marks.dropFirst()) {
+            guard next.cueStart-previous.cueStart >= minimumGap-0.001,
+                  next.playbackTime-previous.playbackTime >= minimumGap*0.5 else { throw Failure.spacing }
+        }
+        let slopes = marks.indices.dropLast().flatMap { i in
+            marks[(i+1)...].map { later in
+                (later.playbackTime-marks[i].playbackTime)/(later.cueStart-marks[i].cueStart)
+            }
+        }
+        var scale = median(slopes)
+        guard (0.8...1.25).contains(scale) else { throw Failure.inconsistent }
+        var delay = median(marks.map { $0.playbackTime-$0.cueStart*scale })
+        let errors = marks.map { abs($0.playbackTime-($0.cueStart*scale+delay)) }
+        guard errors.filter({$0 <= 0.65}).count >= 4 else { throw Failure.inconsistent }
+        let span = marks[markCount-1].cueStart-marks[0].cueStart
+        if abs(scale-1)*span < max(0.15,2*median(errors)) {
+            scale = 1
+            delay = median(marks.map { $0.playbackTime-$0.cueStart })
+        }
+        guard (-300...300).contains(delay) else { throw Failure.outsideRange }
+        return Result(delay:delay,scale:scale)
+    }
+
+    private static func median(_ values:[Double]) -> Double {
+        let ordered = values.sorted()
+        let middle = ordered.count/2
+        return ordered.count.isMultiple(of:2) ? (ordered[middle-1]+ordered[middle])/2 : ordered[middle]
+    }
+}
+
 enum WebVTTTimeline {
     private static let timing = #"^(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})\s+-->\s+(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})(.*)$"#
 

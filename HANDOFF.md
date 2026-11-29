@@ -1,3 +1,13 @@
+# 0.8.2 (63) · Visibilità dei sottotitoli e calibrazione manuale
+
+FT-006 e segnalazione di regressione a partire dalla 62, candidata CB-033. Nell'interfaccia si legge il testo ma sulla TV non compare. Possibile incompatibilità del ricevitore standard con le tracce dichiarate prima che la risorsa esista. Si torna a registrare soltanto tracce testuali con un file o renderer pronto. I ritardi già registrati restano attivabili senza LOAD. Gli altri vengono preparati prima di ricaricare dalla posizione corrente. L'icona di ricarica nella schermata ripropone i sottotitoli alla TV. La causa precisa e la resa visiva richiedono una verifica sul Chromecast utilizzato.
+
+Pausa e ripresa riusano i controlli Cast. Manuale in alto a destra apre una misurazione di cinque battute riconoscibili. La prima fissa l'origine della misurazione. Si tocca «Segna inizio» quando comincia ogni battuta mostrata, con campioni distanziati di almeno 12 secondi. Una stima robusta di offset e pendenza tollera un campione impreciso, scarta gruppi incoerenti e conserva la velocità se la deriva non è distinguibile dall'errore di tocco. La correzione si applica dopo il quinto segno e viene salvata per la traccia.
+
+I test Swift della timeline coprono uno scarto fisso, una deriva con un errore di tocco e coppie da rifiutare. L'API del registro GitHub è bloccata dall'ambiente. Da collaudare su iPhone e Chromecast con la traccia che risulta invisibile nella 62.
+
+---
+
 # 0.8.2 (62) · Ritocchi senza ricarica e compensazione FPS
 
 FT-006. La schermata della build 61 si applica in diretta. Questa build riserva nello stesso LOAD 24 tracce di sincronizzazione aggiuntive per la traccia testuale, da riempire al bisogno con URL immutabili. Le regolazioni note e quelle che trovano uno slot libero usano EDIT_TRACKS_INFO, nel percorso diretto e nel proxy locale. A slot esauriti, o con alcuni sottotitoli grafici impressi sul video, si usa la procedura di ricarica dalla posizione corrente.

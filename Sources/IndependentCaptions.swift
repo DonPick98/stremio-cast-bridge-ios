@@ -155,6 +155,17 @@ enum ReceiverConfiguration {
                 try Task.checkCancellation();guard choice==token else{return}
                 let track=try catalog.selected(ordinal:ordinal,vlcID:Int(selected.dropFirst(4)),language:native.language,codec:native.codec)
                 PlaybackDiagnostics.record(.tracks,["phase":"caption_mapped","subtitle":selected,"codec":track.codec,"tracks":String(catalog.tracks.count)])
+                if timeScale != 1 {
+                    let scale = timeScale
+                    let text = try await CaptionExtractor.fullDocument(input:input,track:track)
+                    try Task.checkCancellation()
+                    guard choice == token else { return }
+                    let data = try WebVTTTimeline.rebased(text,offset:0,timeScale:scale)
+                    let value = CaptionSnapshot(data:data,format:.vtt,start:0,coveredUntil:max(1,duration),sourceComplete:true,fonts:[])
+                    await publish(value,gateway:gateway,token:token)
+                    if choice == token { work = nil }
+                    return
+                }
                 let format:CaptionFormat=track.isASS&&ReceiverConfiguration.preserveASS && !fallbackVTT ? .ass:.vtt
                 if format == .ass,fontSource != source{
                     let fonts=(try? await CaptionExtractor.fonts(input,catalog:catalog)) ?? []

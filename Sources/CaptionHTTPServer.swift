@@ -11,7 +11,6 @@ final class CaptionHTTPServer: @unchecked Sendable {
     private var opening:CheckedContinuation<URL,Error>?
     private var connections:[UUID:NWConnection] = [:]
     private var assets:[String:(Data,String)] = [:]
-    private var timedTracks:[String:(@Sendable () throws -> Data)?] = [:]
     private var order:[String] = []
     private var state = Data("{}".utf8)
     private var stateEpoch = ""
@@ -43,27 +42,6 @@ final class CaptionHTTPServer: @unchecked Sendable {
     }
     func setState(epoch:String,data:Data){queue.async { if data.count <= 16384 {self.stateEpoch=epoch;self.state=data} }}
     func clearAssets(){queue.async{self.assets.removeAll();self.order.removeAll()}}
-    func reserveTimingTracks() -> [Int:URL] {
-        queue.sync {
-            guard port > 0 else { return [:] }
-            var urls:[Int:URL] = [:]
-            for id in SubtitleTimingSlots.ids {
-                let path = prefix+"timing-\(id).vtt"
-                guard let url = URL(string:"http://\(localIP):\(port)\(path)") else { continue }
-                timedTracks.updateValue(nil,forKey:path)
-                urls[id] = url
-            }
-            return urls
-        }
-    }
-    func installTimingTrack(_ id:Int,renderer:@escaping @Sendable () throws -> Data) -> Bool {
-        queue.sync {
-            let key = prefix+"timing-\(id).vtt"
-            guard let reserved = timedTracks[key], reserved == nil else { return false }
-            timedTracks.updateValue(renderer,forKey:key)
-            return true
-        }
-    }
     func publish(_ data:Data,format:CaptionFormat) async throws -> URL {
         try await publish(data,extension:format.rawValue,type:format == .vtt ? "text/vtt; charset=utf-8":"text/plain; charset=utf-8",font:false)
     }
@@ -106,17 +84,6 @@ final class CaptionHTTPServer: @unchecked Sendable {
                     }
                     self.reply(id,status:200,type:"application/json",body:self.state,head:parts[0] == "HEAD");return
                 }
-                if let reserved = self.timedTracks[url.path] {
-                    guard let renderer = reserved else { self.reply(id,status:503); return }
-                    DispatchQueue.global(qos:.utility).async {
-                        let data = try? renderer()
-                        self.queue.async {
-                            guard let data else { self.reply(id,status:503); return }
-                            self.reply(id,status:200,type:"text/vtt; charset=utf-8",body:data,head:parts[0] == "HEAD")
-                        }
-                    }
-                    return
-                }
                 guard let asset=self.assets[url.path] else {self.reply(id,status:410);return}
                 self.reply(id,status:200,type:asset.1,body:asset.0,head:parts[0] == "HEAD")
             }else if done || error != nil{self.close(id)}else{self.read(connection,id:id,buffer:buffer)}
@@ -129,7 +96,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
         connection.send(content:data,completion:.contentProcessed{_ in self.close(id)})
     }
     private func close(_ id:UUID){connections.removeValue(forKey:id)?.cancel()}
-    private func finish(){let c=opening;opening=nil;c?.resume(throwing:CaptionFailure.network);listener?.cancel();listener=nil;for id in Array(connections.keys){close(id)};assets.removeAll();timedTracks.removeAll();order.removeAll();port=0}
+    private func finish(){let c=opening;opening=nil;c?.resume(throwing:CaptionFailure.network);listener?.cancel();listener=nil;for id in Array(connections.keys){close(id)};assets.removeAll();order.removeAll();port=0}
     func stop(){queue.async{self.finish()}}
 }
 
@@ -138,25 +105,15 @@ final class CaptionHTTPServer: @unchecked Sendable {
     private var server:CaptionHTTPServer?
     private var previous:CaptionHTTPServer?
     private var revision=UUID()
-    private var timingSlots=SubtitleTimingSlots()
-    private var contents:(text:String,kind:Int,scale:Double)?
+    private var scale=1.0
     private(set) var urls:[Int:URL]=[:]
     private(set) var identity=""
     private(set) var peer=""
     private(set) var window=SubtitleWindow(center:0)
     func identifier(kind:Int,delay:Double,timeScale:Double=1)->Int?{
-        if let id=timingSlots.existing(.init(kind:kind,delay:delay,scale:timeScale)) { return id }
-        guard contents?.kind==kind,contents?.scale==timeScale,let id=window.identifier(kind:kind,delay:delay),urls[id] != nil else{return nil}
-        return id
+        guard scale==timeScale,let id=window.identifier(kind:kind,delay:delay),urls[id] != nil else{return nil};return id
     }
-    func registerTiming(kind:Int,delay:Double,timeScale:Double) -> Int? {
-        if let id = identifier(kind:kind,delay:delay,timeScale:timeScale) { return id }
-        guard let server, contents?.kind == kind, let text = contents?.text else { return nil }
-        return timingSlots.register(.init(kind:kind,delay:delay,scale:timeScale)) { id in
-            server.installTimingTrack(id) { try WebVTTTimeline.rebased(text,offset:0,delay:delay,timeScale:timeScale) }
-        }
-    }
-    func prepare(text:String,kind:Int,identity:String,delay:Double,peer:String,localIP:String,timeScale:Double=1,enableTimingSlots:Bool=false) async throws {
+    func prepare(text:String,kind:Int,identity:String,delay:Double,peer:String,localIP:String,timeScale:Double=1) async throws {
         let token=UUID();revision=token
         let candidate=CaptionHTTPServer(localIP:localIP,peer:peer)
         var installed=false;defer{if !installed{candidate.stop()}}
@@ -169,15 +126,12 @@ final class CaptionHTTPServer: @unchecked Sendable {
         }
         try Task.checkCancellation();guard revision==token else{throw CancellationError()}
         // Keep the previous URLs alive until the replacement LOAD is acknowledged.
-        if previous == nil { previous=server } else { server?.stop() }
-        server=candidate;installed=true
-        if enableTimingSlots { next.merge(candidate.reserveTimingTracks()) { old,_ in old } }
-        timingSlots = SubtitleTimingSlots(); contents=(text,kind,timeScale)
-        urls=next;window=nextWindow;self.identity=identity;self.peer=peer
+        previous?.stop();previous=server;server=candidate;installed=true
+        urls=next;window=nextWindow;scale=timeScale;self.identity=identity;self.peer=peer
     }
     func acknowledge(){previous?.stop();previous=nil}
     func cancelPreparation(){revision=UUID()}
-    func stop(){revision=UUID();server?.stop();previous?.stop();server=nil;previous=nil;urls=[:];identity="";peer="";contents=nil;timingSlots=SubtitleTimingSlots()}
+    func stop(){revision=UUID();server?.stop();previous?.stop();server=nil;previous=nil;urls=[:];identity="";peer=""}
     static func supportsDirectMedia(_ url:URL) async -> Bool {
         guard url.scheme=="https",url.user==nil,url.password==nil else{return false}
         let config=URLSessionConfiguration.ephemeral

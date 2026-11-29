@@ -51,27 +51,11 @@ enum EmbeddedMediaError: LocalizedError {
     private(set) var streamURL: URL?
     private(set) var captionURLs: [Int:URL] = [:]
     private(set) var captionWindow = SubtitleWindow(center:0)
-    private var captionSources:[Int:String] = [:]
-    private var externalCaptionScale = 1.0
-    private var timingSlots = SubtitleTimingSlots()
+    private var captionScale = 1.0
     func captionID(kind:Int,delay:Double,timeScale:Double=1) -> Int? {
-        if let id = timingSlots.existing(.init(kind:kind,delay:delay,scale:timeScale)) { return id }
-        guard timeScale == (kind == 1 ? externalCaptionScale : 1),
-              let id = captionWindow.identifier(kind:kind,delay:delay), readyCaptions.contains(id) else { return nil }
+        guard timeScale == captionScale,let id = captionWindow.identifier(kind:kind,delay:delay),
+              readyCaptions.contains(id) else { return nil }
         return id
-    }
-    func reserveTimingSlots() {
-        guard !captionURLs.isEmpty, let proxy, let url = streamURL,
-              proxy.reserveCaptions(Set(SubtitleTimingSlots.ids)) else { return }
-        publishCaptionURLs(Set(SubtitleTimingSlots.ids),at:url)
-    }
-    func registerCaptionTiming(kind:Int,delay:Double,timeScale:Double) -> Int? {
-        if let id = captionID(kind:kind,delay:delay,timeScale:timeScale) { return id }
-        guard let proxy, let text = captionSources[kind], captionURLs[SubtitleTimingSlots.ids.lowerBound] != nil else { return nil }
-        let base = offset
-        return timingSlots.register(.init(kind:kind,delay:delay,scale:timeScale)) { id in
-            proxy.installCaptionRenderers([id:{try WebVTTTimeline.rebased(text,offset:base,delay:delay,timeScale:timeScale)}],reservedOnly:true)
-        }
     }
     func setBurnedSubtitleDelay(_ delay:Double) {
         player?.currentVideoSubTitleDelay = Int((SubtitleWindow.normalized(delay)*1_000_000).rounded())
@@ -182,7 +166,7 @@ enum EmbeddedMediaError: LocalizedError {
         let port = try Self.freeLoopbackPort()
         contentType = videoMode == .softwareVP8 ? "video/webm" : "video/mp4"
         captionWindow = SubtitleWindow(center:subtitleDelay)
-        externalCaptionScale = captionTimeScale
+        captionScale = captionTimeScale
         let bridge = LocalStreamProxy(localIP:localIP,peer:selfTest ? "127.0.0.1" : deviceIP,producerPort:port,contentType:contentType,expectsHEVC:expectsHEVC)
         proxy = bridge
         let url = try await bridge.start()
@@ -349,30 +333,19 @@ enum EmbeddedMediaError: LocalizedError {
         }
         stop(); throw EmbeddedMediaError.timeout
     }
-    private(set) var reservedEmbeddedKey:String?
     private var readyCaptions = Set<Int>()
 
-    func reserveEmbeddedCaption(key:String,delay:Double) {
-        guard let proxy,let url=streamURL,captionURLs.isEmpty else { return }
-        let window = SubtitleWindow(center:delay)
-        let ids = Set(window.variants(kind:2).map(\.id))
-        guard proxy.reserveCaptions(ids) else { return }
-        reservedEmbeddedKey = key
-        captionWindow = window
-        publishCaptionURLs(ids,at:url)
-    }
-
-    func completeReservedEmbeddedCaption(key:String,text:String,delay:Double) -> Bool {
-        guard reservedEmbeddedKey == key,let url=streamURL,running,!failed,
-              captionWindow.identifier(kind:2,delay:delay) != nil else { return false }
-        return installCaptionDocuments([2:text],window:captionWindow,url:url,reservedOnly:true)
-    }
-
-    func attachCaptionsBeforeLoad(_ captions:[Int:String],delay:Double) throws -> Bool {
+    func attachCaptionsBeforeLoad(_ captions:[Int:String],delay:Double,timeScale:Double?=nil) throws -> Bool {
         guard running,!failed,let url=streamURL else { return false }
         let window = SubtitleWindow(center:delay)
-        guard captionURLs.isEmpty || captionWindow.center == window.center else { return false }
-        guard installCaptionDocuments(captions,window:window,url:url,reservedOnly:false) else { return false }
+        let scale = timeScale ?? captionScale
+        guard captionURLs.isEmpty || (captionWindow.center == window.center && captionScale == scale) else { return false }
+        let previousScale = captionScale
+        captionScale = scale
+        guard installCaptionDocuments(captions,window:window,url:url,reservedOnly:false) else {
+            captionScale = previousScale
+            return false
+        }
         captionWindow = window
         return true
     }
@@ -381,14 +354,13 @@ enum EmbeddedMediaError: LocalizedError {
         let base = offset
         var renderers:[Int:@Sendable () throws -> Data] = [:]
         for (kind,text) in captions {
-            let scale = kind == 1 ? externalCaptionScale : 1
+            let scale = captionScale
             for variant in window.variants(kind:kind) {
                 let delay = variant.delay
                 renderers[variant.id] = { try WebVTTTimeline.rebased(text,offset:base,delay:delay,timeScale:scale) }
             }
         }
         guard !renderers.isEmpty,proxy?.installCaptionRenderers(renderers,reservedOnly:reservedOnly) == true else { return false }
-        captionSources.merge(captions) { _,new in new }
         let ids = Set(renderers.keys)
         readyCaptions.formUnion(ids)
         publishCaptionURLs(ids,at:url)

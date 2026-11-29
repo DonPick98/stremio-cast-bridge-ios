@@ -171,25 +171,3 @@ enum SubtitleFrameRate {
         return SubtitleWindow.alignmentDelay(playbackTime:playbackTime,cueEnd:sourceTime*newScale)
     }
 }
-
-/// A Cast receiver can select only tracks registered with its LOAD. Keep their
-/// URLs immutable and publish new timing variants into unused reserved slots.
-struct SubtitleTimingSlots {
-    static let ids = 9001...9024
-    struct Timing:Hashable {
-        let kind:Int
-        let delay:Double
-        let scale:Double
-    }
-    private var assigned:[Timing:Int] = [:]
-
-    func existing(_ timing:Timing) -> Int? { assigned[timing] }
-    mutating func register(_ timing:Timing,install:(Int)->Bool) -> Int? {
-        if let id = assigned[timing] { return id }
-        guard assigned.count < Self.ids.count else { return nil }
-        let id = Self.ids.lowerBound+assigned.count
-        guard install(id) else { return nil }
-        assigned[timing] = id
-        return id
-    }
-}

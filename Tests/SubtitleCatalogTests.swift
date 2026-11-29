@@ -38,17 +38,6 @@ import Foundation
         precondition(SubtitleFrameRate.anchoredDelay(at:3600,delay:0,from:1,to:slow) == -3.6)
         let anchored = SubtitleFrameRate.anchoredDelay(at:400,delay:2,from:1,to:24.0/25)
         precondition(anchored == 17.9)
-        var slots = SubtitleTimingSlots()
-        let firstTiming = SubtitleTimingSlots.Timing(kind:1,delay:0.1,scale:slow)
-        precondition(slots.register(firstTiming){ _ in false } == nil)
-        precondition(slots.register(firstTiming){ _ in true } == SubtitleTimingSlots.ids.lowerBound)
-        precondition(slots.register(firstTiming){ _ in fatalError("An assigned URL must stay immutable") } == SubtitleTimingSlots.ids.lowerBound)
-        for step in 1..<SubtitleTimingSlots.ids.count {
-            let timing = SubtitleTimingSlots.Timing(kind:1,delay:Double(step),scale:slow)
-            precondition(slots.register(timing){ _ in true } == SubtitleTimingSlots.ids.lowerBound+step)
-        }
-        let overflow = SubtitleTimingSlots.Timing(kind:1,delay:299,scale:slow)
-        precondition(slots.register(overflow){ _ in fatalError("A full window must not discard an active variant") } == nil)
         let srt = "1\r\n00:00:04,250 --> 00:00:06,750\r\nCiao mondo\r\n"
         let vtt = try SubtitleDocument.normalize(Data(srt.utf8))
         precondition(vtt.contains("00:00:04.250 --> 00:00:06.750") && vtt.hasPrefix("WEBVTT"))

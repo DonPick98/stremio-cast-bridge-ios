@@ -37,6 +37,25 @@ import Foundation
         precondition(SubtitleCue.followedID(in:phrases,playbackTime:6.1,delay:0.1,timeScale:24.0/25) == phrases[1].id)
         precondition(SubtitleCue.followedID(in:phrases,playbackTime:300,delay:0) == phrases[1].id)
         precondition(SubtitleCue.followedID(in:[],playbackTime:0,delay:0) == nil)
+        let cueStarts:[Double] = [100,130,160,190,220]
+        let skewed = cueStarts.enumerated().map { i,time in
+            SubtitleCalibration.Mark(cueStart:time,playbackTime:time*1.04-2+(i == 2 ? 0.9 : 0))
+        }
+        let measured = try SubtitleCalibration.fit(skewed)
+        precondition(abs(measured.scale-1.04)<0.000001 && abs(measured.delay - (-2))<0.000001)
+        let fixed = try SubtitleCalibration.fit(cueStarts.map { .init(cueStart:$0,playbackTime:$0+1.3) })
+        precondition(fixed.scale == 1 && abs(fixed.delay-1.3)<0.000001)
+        let close = (0..<5).map { SubtitleCalibration.Mark(cueStart:Double($0),playbackTime:Double($0)+3) }
+        do {
+            _ = try SubtitleCalibration.fit(close)
+            fatalError("Calibration accepted five consecutive seconds")
+        } catch SubtitleCalibration.Failure.spacing {}
+        let mismatched:[Double] = [105,135,169,207,225]
+        let wrong = zip(cueStarts,mismatched).map { SubtitleCalibration.Mark(cueStart:$0,playbackTime:$1) }
+        do {
+            _ = try SubtitleCalibration.fit(wrong)
+            fatalError("Calibration accepted mismatched lines")
+        } catch SubtitleCalibration.Failure.inconsistent {}
         let emptyPhrases = try WebVTTTimeline.phrases("WEBVTT\n\n00:02.000 --> 00:03.000\n<i></i>\n\n")
         precondition(emptyPhrases.isEmpty)
         do { _ = try WebVTTTimeline.rebased("bad",offset:1); fatalError("Invalid subtitle accepted") } catch StreamHeaderError.invalid {}
