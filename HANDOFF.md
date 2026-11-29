@@ -4,7 +4,7 @@ FT-006 e segnalazione di regressione a partire dalla 62, candidata CB-033. Nell'
 
 Pausa e ripresa riusano i controlli Cast. Manuale in alto a destra apre una misurazione di cinque battute riconoscibili. La prima fissa l'origine della misurazione. Si tocca «Segna inizio» quando comincia ogni battuta mostrata, con campioni distanziati di almeno 12 secondi. Una stima robusta di offset e pendenza tollera un campione impreciso, scarta gruppi incoerenti e conserva la velocità se la deriva non è distinguibile dall'errore di tocco. La correzione si applica dopo il quinto segno e viene salvata per la traccia.
 
-I test Swift della timeline coprono uno scarto fisso, una deriva con un errore di tocco e coppie da rifiutare. L'API del registro GitHub è bloccata dall'ambiente. Da collaudare su iPhone e Chromecast con la traccia che risulta invisibile nella 62.
+I test Swift della timeline coprono uno scarto fisso, una deriva con un errore di tocco e coppie da rifiutare. [Build e regressioni iPhone](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/46205181023) riuscite. Nella [prova HTTP](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/46205232924) tutte le 21 tracce pubblicate hanno restituito HTTP 200 con testo e la traccia selezionata ha restituito i tempi calibrati attesi. IPA sul commit `88bcd68` verificata, 69.680.075 byte e SHA-256 `2be64a75b459716970a69feed1c8b801aac74da270ebb6d97990453c8104308e`. L'API del registro GitHub è bloccata dall'ambiente. Da collaudare su iPhone e Chromecast con la traccia che risulta invisibile nella 62.
 
 ---
 
