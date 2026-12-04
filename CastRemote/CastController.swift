@@ -345,6 +345,9 @@ import AVFAudio
     private var forceLocalPlayback = false
     private var progressiveCaptionFailed = false
     private var streamingOverlayFailures = Set<String>()
+    private var normalizedOverlayTracks = Set<String>()
+    private var overlayOriginalResult:String?
+    private var overlayNormalizedResult:String?
     private var localFallbackLevel = 0
     private var nativeEngineGeneration:UUID?
     private var commandRequest: GCKRequest?
@@ -456,6 +459,8 @@ import AVFAudio
                 format["width"]=String(video.width);format["height"]=String(video.height)
                 format["fps"]=PlaybackDiagnostics.number(video.frameRate)
             }
+            format["overlayOriginal"]=overlayOriginalResult
+            format["overlayNormalized"]=overlayNormalizedResult
             PlaybackDiagnostics.record(.metadata,format)
         }
         let device=UIDevice.current
@@ -1219,9 +1224,16 @@ import AVFAudio
                 }
                 let copyVideo = prepared.video.map(receiverProfile.canCopy) ?? !prepared.requiresVideoConversion
                 let convertVideo = !copyVideo || burnedSubtitle != "none"
-                let modes: [EmbeddedMediaEngine.VideoMode] = overlayText ? [.hardwareH264] : EmbeddedMediaEngine.modes(requiresVideo:convertVideo,fallbackLevel:self.localFallbackLevel,video:prepared.video,burn:burnedSubtitle != "none",bitmap:bitmapSubtitle)
+                let modes: [(EmbeddedMediaEngine.VideoMode,Bool)]
+                if overlayText {
+                    modes=self.normalizedOverlayTracks.contains(subtitle) ? [(.hardwareH264,true)]:[(.hardwareH264,false),(.hardwareH264,true)]
+                } else {
+                    modes=EmbeddedMediaEngine.modes(requiresVideo:convertVideo,fallbackLevel:self.localFallbackLevel,video:prepared.video,burn:burnedSubtitle != "none",bitmap:bitmapSubtitle).map{($0,false)}
+                }
                 var lastError: Error = EmbeddedMediaError.encoder
-                for mode in modes {
+                var triedNormalizedOverlay=false
+                for (mode,normalizeOverlay) in modes {
+                    if overlayText && normalizeOverlay && triedNormalizedOverlay {continue}
                     PlaybackDiagnostics.record(.prepare,["phase":"attempt","mode":String(describing:mode),"generation":String(streamToken.uuidString.prefix(8)),"offset":PlaybackDiagnostics.number(start)])
                     try self.validateStream(source:sourceToken,stream:streamToken)
                     self.message = mode == .copy ? "Adatto l’audio sull’iPhone, mantenendo il video originale…" : "Adatto il video sull’iPhone per il Chromecast…"
@@ -1236,7 +1248,7 @@ import AVFAudio
                         let repairAudio = AudioRepairPipe.required(audioTrack?.codec ?? "")
                         let audioIndex = prepared.audio.firstIndex(where:{$0.key == audio}) ?? 0
                         let subtitleIndex = prepared.subtitles.firstIndex(where:{$0.key == burnedSubtitle})
-                        let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:start,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:prepared.subtitles.first(where:{$0.key==burnedSubtitle}),expectsHEVC:expectsHEVC)
+                        let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:start,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:prepared.subtitles.first(where:{$0.key==burnedSubtitle}),expectsHEVC:expectsHEVC,normalizeOverlayInput:normalizeOverlay)
                         try self.validateStream(source:sourceToken,stream:streamToken)
                         guard self.prepared?.directURL == prepared.directURL, self.selectedAudio == audio, separateCaption ? self.captionIsIndependent:self.selectedSubtitle == subtitle,
                               separateCaption || (self.externalSubtitleURL == selection.external && self.subtitleIdentity == selection.captionIdentity),
@@ -1295,6 +1307,9 @@ import AVFAudio
                         let dimensions = format.flatMap{ $0.width > 0 && $0.height > 0 ? "\(Int(Double($0.width)*scale)/2*2)×\(Int(Double($0.height)*scale)/2*2)" : nil } ?? "risoluzione non rilevata"
                         self.processingDetail = mode == .copy ? "Video originale · \(prepared.video?.label ?? prepared.videoDescription) · \(copyAudio ? "audio originale" : "audio AAC stereo")" : "Video convertito \(mode == .softwareVP8 ? "VP8" : "H.264") · \(dimensions) · \(rate)"
                         if overlayText {
+                            if engine.usesNormalizedOverlayInput {
+                                self.normalizedOverlayTracks.insert(subtitle);self.overlayNormalizedResult="ready"
+                            } else {self.overlayOriginalResult="ready"}
                             self.processingDetail += " · sottotitoli nel video"
                             self.subtitleIssue=nil;self.subtitlePlaybackWarning=nil
                             PlaybackDiagnostics.record(.tracks,["phase":"caption_streaming_overlay_ready","subtitle":subtitle,"codec":prepared.subtitles.first(where:{$0.key==subtitle})?.codec ?? "unknown"])
@@ -1302,7 +1317,6 @@ import AVFAudio
                         engine.onFailure = { [weak self, weak engine] allowVideoConversion in
                             guard let self, let engine, self.nativeEngine === engine, self.sourceRequests.accepts(sourceToken), self.streamRequests.accepts(streamToken), !self.checkingStream else { return }
                             self.loadPending=false;self.loading=false;self.loadTimeout?.cancel();self.loadRequest=nil
-                            if overlayText {self.streamingOverlayFailures.insert(subtitle)}
                             let sameProducer=self.recovery.retrySameProducer(mode:String(describing:engine.diagnosticMode),code:engine.backendExitCode)
                             if sameProducer{PlaybackDiagnostics.record(.recovery,["phase":"retry_same_producer","mode":String(describing:engine.diagnosticMode),"attempt":String(self.recovery.attempts)])}
                             if !self.recoverPlayback(allowVideoConversion:allowVideoConversion && !sameProducer) { self.playbackIssue = "Il motore integrato ha interrotto la conversione. La posizione è conservata." }
@@ -1312,7 +1326,13 @@ import AVFAudio
                         self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady)
                         return
                     } catch {
-                        PlaybackDiagnostics.record(.error,["phase":"prepare","mode":String(describing:mode),"kind":String(describing:type(of:error)),"code":(error as? EmbeddedMediaError).map{String(describing:$0)} ?? "other"])
+                        let code=engine.startupFailureCode ?? (error as? EmbeddedMediaError).map{String(describing:$0)} ?? "other"
+                        if overlayText,!Task.isCancelled,self.streamRequests.accepts(streamToken) {
+                            if normalizeOverlay || engine.usesNormalizedOverlayInput {
+                                triedNormalizedOverlay=true;self.overlayNormalizedResult=code
+                            } else {self.overlayOriginalResult=code}
+                        }
+                        PlaybackDiagnostics.record(.error,["phase":"prepare","mode":String(describing:mode),"kind":String(describing:type(of:error)),"code":code])
                         engine.stop(); lastError = error
                         try self.validateStream(source:sourceToken,stream:streamToken)
                     }
@@ -2267,7 +2287,13 @@ import AVFAudio
     @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true) -> Bool {
         guard prepared != nil,wantsPlayback else { return false }
         if nativeEngine?.progressiveCaptions != nil {progressiveCaptionFailed=true}
-        if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle {streamingOverlayFailures.insert(selectedSubtitle)}
+        if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle,let engine=nativeEngine {
+            if engine.usesNormalizedOverlayInput {
+                overlayNormalizedResult="receiver_error";streamingOverlayFailures.insert(selectedSubtitle)
+            } else {
+                overlayOriginalResult="receiver_error";normalizedOverlayTracks.insert(selectedSubtitle)
+            }
+        }
         let alreadyPending=recovery.pending
         guard recovery.request() else {
             PlaybackDiagnostics.record(.recovery,["phase":"exhausted","attempt":String(recovery.attempts)])
@@ -2493,6 +2519,7 @@ import AVFAudio
         directCaptureTask?.cancel(); directCaptureKey = nil; CastDirectControl.clear()
         capturePosition()
         stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0; progressiveCaptionFailed=false;streamingOverlayFailures.removeAll()
+        normalizedOverlayTracks.removeAll();overlayOriginalResult=nil;overlayNormalizedResult=nil
         captionCache.removeAll(); captionFailures.removeAll()
         if let positionKey, lastGoodPosition > 0 { UserDefaults.standard.set(lastGoodPosition, forKey: positionKey) }
         positionKey = nil; lastPersistedPosition = nil; lastPositionSave = .distantPast

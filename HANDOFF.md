@@ -1,8 +1,20 @@
+# 0.8.5 (66) · Secondo percorso di sovrimpressione
+
+La prova fisica della 65 mostra un tentativo di codifica, un solo caricamento sulla TV e 122 secondi in modalità `copy`. Il percorso di sovrimpressione non è arrivato sulla TV. Il log disponibile comincia dopo il tentativo e non consente di distinguere un problema di ingresso VLC da un problema di decodifica, codifica o inizializzazione dell’uscita. Il ripiego aveva già raggiunto `caption_index_fallback code=limit` dopo 12,115 secondi e il log non mostra un documento completo.
+
+CB-005/028 e candidata CB-033. Prima della scansione integrale l’app può ora riprovare facendo leggere e rimultiplexare il file remoto a FFmpeg. VLC riceve via loopback il video, solo l’audio selezionato convertito in AAC e la traccia ASS/SRT richiesta. Se il ripiego funziona, i salti successivi riusano quella modalità. Gli esiti originali e normalizzati restano nei campioni periodici della diagnostica, anche dopo la scadenza degli eventi iniziali.
+
+---
+
 # 0.8.4 (65) · Sottotitoli visibili sui Chromecast classici
 
 La prova fisica della 64 su un ricevitore classificato `classic` ha mostrato una barra gialla con la durata dei segmenti disponibili, assenza della traccia SRT su TV e arresto dell’orologio a 10,423 s. Il recupero ha ripreso il video in copia, mentre l’estrazione del testo è ricaduta nella scansione completa. Dopo lo stallo è anche scaduto il task iOS in background. I log non identificano la causa esatta della mancata attivazione del testo nel ricevitore.
 
 CB-005/028 e candidata CB-033. Sui profili classici l’app ora usa la sovrimpressione di ASS e SRT durante la lettura del file e dichiara alla TV un flusso MP4 con la durata residua dell’episodio. Questo percorso usa la codifica H.264 sull’iPhone mentre la traccia è selezionata. Su Chromecast Ultra e Google TV resta disponibile HLS, con sovrimpressione come ripiego. Se la preparazione della sovrimpressione fallisce l’app torna al percorso WebVTT precedente. Resta la prova sulla TV dei sottotitoli, della barra e del comportamento a schermo bloccato.
+
+Su simulatore iPhone, la suite nativa è passata. Per due MKV sintetici H.264/E-AC-3 5.1, le immagini decodificate dopo un salto hanno mostrato la seconda traccia ASS o SRT durante la battuta attesa e sono rimaste senza scritte nei due punti di controllo. [Test nativi](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47342173885/job/145072462487)
+
+IPA unsigned della 65 dal commit `8c6e6f4`, 69.733.952 byte, SHA-256 `a83f04266d2e21e69d3d7fe632615bc8d70130d4ee915cc1bf92c5cfb166055b`. Verificati app ed estensione arm64, versione 0.8.4 (65) e ricevitore Google CC1AD845. [Archivio IPA](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47342169413/artifacts/15847062625)
 
 ---
 

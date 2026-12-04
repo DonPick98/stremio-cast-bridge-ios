@@ -57,7 +57,7 @@ for(const codec of ['srt','ass']){
  const filename=`caption-${codec}-seek.mkv`;
  run(['-f','lavfi','-i','color=black:size=640x360:rate=24',...tone,'-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-i',path.join(root,'wrong.srt'),'-i',path.join(root,'seek.srt'),'-t','12','-map','0:v','-map','1:a','-map','2:a','-map','3:s','-map','4:s','-c:v','libx264','-pix_fmt','yuv420p','-preset','ultrafast','-g','48','-threads','2','-c:a','aac','-ac','2','-c:s',codec,'-metadata:s:a:0','language=eng','-metadata:s:a:1','language=ita','-metadata:s:s:0','language=eng','-metadata:s:s:1','language=ita',path.join(root,filename)]);
  cases.push({name:`caption_${codec}_seek`,filename,burn:true,start:3.25,selectAlternate:true,selectLastSubtitle:true});
- run(['-i',path.join(root,filename),'-map','0','-c','copy','-c:a','eac3','-ac','6',path.join(root,`caption-streaming-${codec}.mkv`)]);
+ run(['-i',path.join(root,filename),'-map','0','-c','copy','-vf','scale=1920:1080,fps=24000/1001','-c:v','libx264','-preset','veryfast','-profile:v','high','-pix_fmt','yuv420p','-bf','2','-g','48','-threads','2','-c:a','eac3','-ac','6',path.join(root,`caption-streaming-${codec}.mkv`)]);
 }
 // Startup versus seek: HEVC 10-bit 1080p, FLAC/EAC3/AAC/AAC, 13 ASS tracks.
 // Select the second audio (440 Hz EAC3) and the first, correctly timed caption.

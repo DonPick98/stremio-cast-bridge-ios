@@ -114,7 +114,7 @@ import Foundation
 
     private static func streamingTextOverlay(root:URL,documents:URL) async -> [[String:Any]] {
         var rows:[[String:Any]]=[]
-        for codec in ["srt","ass"] {
+        for (codec,normalized) in [("srt",false),("ass",false),("srt",true),("ass",true)] {
             let input=root.appendingPathComponent("caption-streaming-\(codec).mkv")
             let engine=EmbeddedMediaEngine()
             defer {engine.stop()}
@@ -124,11 +124,12 @@ import Foundation
                 let audio=source.audio[1], subtitle=source.subtitles[1]
                 let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:3.25,videoMode:.hardwareH264,
                     audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),style:SubtitleAppearance(),
-                    audioIndex:1,subtitleIndex:1,video:source.video,selfTest:true,audioCodec:audio.codec,subtitleTrack:subtitle)
+                    audioIndex:1,subtitleIndex:1,video:source.video,selfTest:true,audioCodec:audio.codec,subtitleTrack:subtitle,normalizeOverlayInput:normalized)
                 let (body,_,eof)=try await NativeStreamCapture().read(url)
-                try body.write(to:documents.appendingPathComponent("text-overlay-streaming-\(codec).mp4"))
-                rows.append(["codec":codec,"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil])
-            } catch {rows.append(["codec":codec,"passed":false,"error":error.localizedDescription])}
+                let name=normalized ? "\(codec)-normalized":codec
+                try body.write(to:documents.appendingPathComponent("text-overlay-streaming-\(name).mp4"))
+                rows.append(["codec":codec,"normalized":normalized,"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil && engine.usesNormalizedOverlayInput==normalized])
+            } catch {rows.append(["codec":codec,"normalized":normalized,"passed":false,"error":error.localizedDescription])}
         }
         return rows
     }
