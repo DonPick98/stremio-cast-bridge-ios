@@ -34,6 +34,13 @@ import AVFAudio
         let count = strnlen(pointer,2_097_153); guard count <= 2_097_152 else { throw CaptionFailure.limit }
         return Data(bytes:pointer,count:count)
     }
+    func probeOutput() throws -> Data {
+        guard let handle,successful,let pointer=ffmpeg_kit_session_get_output(handle) else{throw CaptionFailure.probe}
+        defer {ffmpeg_kit_free(pointer)}
+        let count=strnlen(pointer,65_537)
+        guard count<=65_536 else{throw CaptionFailure.limit}
+        return Data(bytes:pointer,count:count)
+    }
     func wait(seconds:Double) async throws {
         let deadline = Date().addingTimeInterval(seconds)
         while !finished {
@@ -55,6 +62,17 @@ import AVFAudio
     private var task:Task<Void,Never>?
     private var directory:URL?
     private var generation = UUID()
+    static func overlaySeekAnchor(input:URL,position:Double) async throws -> Double {
+        var args=["-v","error","-select_streams","v:0","-read_intervals","\(position)%+#1",
+                  "-show_packets","-show_format","-show_streams","-show_entries","packet=pts_time,flags:format=start_time:stream=codec_type","-of","json"]
+        if !input.isFileURL{args += CaptionArguments.networkInputOptions}
+        args += [input.isFileURL ? input.path:input.absoluteString]
+        let probe=try CaptionProcess(args,kind:.probe)
+        defer{probe.stop()}
+        try await probe.wait(seconds:4)
+        guard let anchor=OverlaySeekAnchor.parse(try probe.probeOutput(),requested:position) else{throw CaptionFailure.probe}
+        return anchor
+    }
     static func catalog(_ input:URL) async throws -> CaptionCatalog {
         guard input.isFileURL || (input.scheme == "https" && input.user == nil && input.password == nil) else { throw CaptionFailure.input }
         // MKV track headers identify subtitle streams without decoding/probing
@@ -122,7 +140,7 @@ import AVFAudio
         var cleanupWithProcess=false
         defer{if !cleanupWithProcess{try? FileManager.default.removeItem(at:directory)}}
         let files=tracks.map{directory.appendingPathComponent("\($0.index)."+($0.isASS ? "ass":"vtt"))}
-        var args=["-hide_banner","-nostdin","-loglevel","error","-nostats","-y","-copyts"]
+        var args=["-hide_banner","-nostdin","-loglevel","error","-nostats","-y","-copyts","-start_at_zero"]
         if !input.isFileURL{args += CaptionArguments.networkInputOptions}
         args += ["-i",input.isFileURL ? input.path:input.absoluteString]
         // As in Jellyfin, preserve native ASS events during demux, then parse

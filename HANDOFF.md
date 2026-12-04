@@ -1,3 +1,13 @@
+# Candidata 0.8.7 (68) · Tracce integrate e salti
+
+CB-033/034 riaperti dalla prova fisica 67. Un file HEVC/AC-3 5.1 parte con sovrimpressione, poi un salto a 539,325 s produce un MP4 senza traccia video nella variante normalizzata. Il percorso video successivo riparte, mentre l’estrazione veloce della traccia riporta `track` e la scansione completa rimane in corso. L’utente segnala anche battute in anticipo su altre sorgenti. Il log non misura l’anticipo.
+
+La candidata conserva il GOP precedente per la sovrimpressione normalizzata e usa il timestamp del fotogramma chiave per allineare il clock Cast. Il salto può riprendere dal fotogramma chiave precedente mentre il flusso viene ricostruito. Il catalogo FFmpeg verifica l’ordinale del testo, evita le collisioni con gli ID VLC e accetta le varianti linguistiche regionali o ISO equivalenti. ASS, MOV_TEXT e altri formati testuali compatibili passano al renderer comune attraverso SubRip. L’estrazione completa usa il clock relativo all’inizio del file anche nei contenitori con origine diversa da zero.
+
+Accettazione CI: SRT/ASS, MP4 con MOV_TEXT, MKV HEVC/AC-3 con GOP lungo, traccia alternativa della stessa lingua, salto fuori keyframe e confronto prima/durante/dopo la battuta. Nessun pacchetto da proporre all’utente prima del controllo della candidata. Il caso esatto su Chromecast resta da provare.
+
+---
+
 # 0.8.6 (67) · Aspetto dei sottotitoli integrati
 
 CB-033, prova fisica positiva per la 66. Il tentativo VLC originale ha restituito `unsupported_vlc3` con header senza video. Il percorso FFmpeg seguito da VLC ha caricato il video sulla TV e l’utente conferma che i sottotitoli si vedono. La scadenza iOS in background è avvenuta dopo una pausa e resta distinta dalla resa dei sottotitoli.
@@ -7,6 +17,14 @@ CB-034 · La 66 mostra testo troppo grande e non rispetta le preferenze globali 
 Le variazioni rapide dell’aspetto si accumulano e vengono applicate dopo LOAD/seek per evitare di ricreare lo stesso flusso. Il ritardo manuale della sovrimpressione usa un unico riavvio dalla posizione corrente dopo il debounce, perché i fotogrammi già in coda contengono il vecchio ritardo. Il collaudo aggiunge un SRT con ritardo di 1,5 s dopo un salto.
 
 Stremio ricava il titolo e ordina gli episodi quando mette in coda un aggiornamento dal clock confermato. I campioni del ricevitore continuano ad alimentare il tempo di visione senza ripetere queste operazioni a ogni campione.
+
+Su Linux, l’estrazione progressiva della seconda traccia ASS dopo seek ha prodotto la battuta attesa e AAC stereo. Nel percorso FFmpeg → VLC con una sorgente H.264/E-AC-3/ASS e un salto a 3,25 s, la battuta, il segnale audio e il marcatore video sintetici sono comparsi rispettivamente a 2,753 s, 2,755 s e 2,794 s nel flusso risultante. Due stili FreeType e un ritardo SRT di 1,5 s hanno superato la verifica dei fotogrammi. La prova Linux usa l’encoder software e l’esperimento non misura tempi o prestazioni del Chromecast.
+
+Su simulatore iPhone tutte le sei prove nuove della sovrimpressione sono passate in due esecuzioni consecutive. SRT e ASS passano da 17 a 44 pixel per le impostazioni del test. I controlli confermano colore, sfondo, seconda traccia dopo un salto e ritardo SRT di 1,5 s. La prova `captionSync` del percorso separato WebVTT ha ricevuto e verificato l’intero video al secondo giro, dopo la lettura incompleta del primo. Il primo giro ha passato la prova HTTPS, che al secondo ha restituito `CB204` sulla sorgente pubblica di test. La suite completa è in ripetizione sullo stesso sorgente. [Primo test nativo](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47358551787/job/145129536978) · [Secondo test nativo](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47358551787/job/145148647632)
+
+IPA unsigned della 67 dal prodotto `3fe8b28`. Il commit di compilazione `60ffb2a` modifica solo l’etichetta del runner. L’IPA è arm64, con app ed estensione 0.8.6 (67), ricevitore Google CC1AD845 e parser Matroska verificati. 69.737.457 byte, SHA-256 `04a617659c703cd727700985d2afd8a8f2631e9245adad4cf5f0724468769726`. I test iOS di regressione Stremio, inclusa la coda offline, sono passati. [Archivio IPA](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47361563883/artifacts/15856770516)
+
+Verificata anche l’IPA arm64 prodotta dal runner ARM sullo stesso sorgente. Controlli Linux passati per indice Matroska, HLS progressivo, seek a freddo e `SubtitleService`. Le verifiche di qualità rieseguite sui file del simulatore passano in 10 casi su 10. Il confronto con la sequenza di riferimento rigenerata conferma 210 fotogrammi consecutivi dopo un salto del campione HEVC/E-AC-3. Il terzo job nativo ARM è stato annullato senza runner disponibile. La ripetizione Intel si è fermata al linker del simulatore: il pacchetto FFmpegKit contiene `ios-arm64` e `ios-arm64-simulator`, senza slice `x86_64`. Il pacchetto per iPhone include il framework arm64. Resta il collaudo della 67 sul Chromecast dell’utente. [Build ARM dell’IPA](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47358550840/artifacts/15856079871) · [Test nativo Intel](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47371148848/job/145174076124)
 
 ---
 

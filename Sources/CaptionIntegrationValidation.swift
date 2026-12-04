@@ -117,22 +117,26 @@ import Foundation
         let small=SubtitleAppearance(scale:0.6,color:"yellow",background:0,outline:false,font:"sans")
         let large=SubtitleAppearance(scale:1.75,color:"cyan",background:0.85,outline:true,font:"mono")
         let cases:[(String,Bool,SubtitleAppearance,Double)]=[("srt",false,small,0),("srt",true,small,0),("srt",true,large,0),
-            ("ass",true,small,0),("ass",true,large,0),("srt",true,small,1.5)]
+            ("ass",true,small,0),("ass",true,large,0),("srt",true,small,1.5),("hevc",true,small,0),("mov-text",true,small,0)]
         for (codec,normalized,appearance,delay) in cases {
-            let input=root.appendingPathComponent("caption-streaming-\(codec).mkv")
+            let input=root.appendingPathComponent("caption-streaming-\(codec).\(codec=="mov-text" ? "mp4":"mkv")")
+            let requested=codec=="hevc" ? 5.75:3.25
             let engine=EmbeddedMediaEngine()
             defer {engine.stop()}
             do {
                 let source=try await EmbeddedMediaEngine.inspect(input)
                 guard source.audio.count==2,source.subtitles.count==2 else {throw CaptionFailure.probe}
                 let audio=source.audio[1], subtitle=source.subtitles[1]
-                let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:3.25,videoMode:.hardwareH264,
+                let catalog=try await CaptionExtractor.catalog(input)
+                let resolved=try catalog.selected(ordinal:1,vlcID:Int(subtitle.key.dropFirst(4)),language:subtitle.language,codec:subtitle.codec)
+                let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:requested,videoMode:.hardwareH264,
                     audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),style:appearance,
-                    audioIndex:1,subtitleIndex:1,subtitleDelay:delay,video:source.video,selfTest:true,audioCodec:audio.codec,subtitleTrack:subtitle,normalizeOverlayInput:normalized)
+                    audioIndex:1,subtitleIndex:1,subtitleDelay:delay,video:source.video,selfTest:true,audioCodec:audio.codec,subtitleTrack:subtitle,normalizeOverlayInput:normalized,resolvedCaption:resolved)
                 let (body,_,eof)=try await NativeStreamCapture().read(url)
                 let name="\(codec)-\(normalized ? "normalized":"original")-\(appearance.color)\(delay == 0 ? "":"-delayed")"
                 try body.write(to:documents.appendingPathComponent("text-overlay-streaming-\(name).mp4"))
-                rows.append(["codec":codec,"normalized":normalized,"color":appearance.color,"delay":delay,"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil && engine.usesNormalizedOverlayInput==normalized])
+                let expectedAnchor=normalized ? (codec=="hevc" ? 5.005:2.002):requested
+                rows.append(["codec":codec,"normalized":normalized,"color":appearance.color,"delay":delay,"offset":engine.offset,"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil && engine.usesNormalizedOverlayInput==normalized && abs(engine.offset-expectedAnchor)<0.15])
             } catch {rows.append(["codec":codec,"normalized":normalized,"color":appearance.color,"delay":delay,"passed":false,"error":error.localizedDescription])}
         }
         return rows

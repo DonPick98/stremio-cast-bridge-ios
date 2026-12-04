@@ -90,8 +90,15 @@ struct CaptionTrack:Equatable {
     let codec:String
     let language:String
     let title:String
-    var isText:Bool { ["subrip","srt","ass","ssa","webvtt","mov_text","text","ttml"].contains(codec) }
+    var isText:Bool { Self.isTextCodec(codec) }
     var isASS:Bool { ["ass","ssa"].contains(codec) }
+    static func canonicalCodec(_ value:String)->String {
+        let codec=value.lowercased()
+        return ["subt":"subrip","srt":"subrip","ssa":"ass","utf8":"subrip","tx3g":"mov_text","wvtt":"webvtt","stpp":"ttml"][codec] ?? codec
+    }
+    static func isTextCodec(_ value:String)->Bool {
+        ["subrip","ass","webvtt","mov_text","text","ttml"].contains(canonicalCodec(value))
+    }
 }
 struct CaptionFont:Equatable { let index:Int; let kind:String }
 struct CaptionFontData {let data:Data;let kind:String}
@@ -116,16 +123,41 @@ struct CaptionCatalog {
         return Self(tracks:tracks,fonts:fonts)
     }
     func selected(ordinal:Int,vlcID:Int?,language:String,codec:String) throws -> CaptionTrack {
-        // Stream indices and subtitle ordinals are different namespaces. Check
-        // a VLC/global ID only when its codec and language agree with the probe.
-        let expected = ["subt":"subrip","srt":"subrip","ssa":"ass","utf8":"subrip","tx3g":"mov_text","wvtt":"webvtt","stpp":"ttml"][codec.lowercased()] ?? codec.lowercased()
+        // A VLC ID can collide with an unrelated FFmpeg stream index.
+        // The subtitle ordinal disambiguates same-language tracks in order.
+        let expected = CaptionTrack.canonicalCodec(codec)
+        let wantedLanguage = PlaybackPreferences.language(language)
         func matches(_ t:CaptionTrack) -> Bool {
-            let sameLanguage = PlaybackPreferences.language(t.language) == PlaybackPreferences.language(language) || language == "und" || t.language == "und"
-            return sameLanguage && (t.codec == expected || (t.isASS && expected == "ass"))
+            let actualLanguage=PlaybackPreferences.language(t.language)
+            let sameLanguage=actualLanguage==wantedLanguage || wantedLanguage=="und" || actualLanguage=="und"
+            return sameLanguage && CaptionTrack.canonicalCodec(t.codec)==expected
         }
-        if let vlcID, let exact = tracks.first(where:{$0.index == vlcID && matches($0)}) { return exact }
-        guard tracks.indices.contains(ordinal), matches(tracks[ordinal]) else { throw CaptionFailure.track }
-        return tracks[ordinal]
+        if tracks.indices.contains(ordinal),matches(tracks[ordinal]) {return tracks[ordinal]}
+        if tracks.indices.contains(ordinal),tracks[ordinal].index==vlcID {throw CaptionFailure.track}
+        let candidates=tracks.filter(matches)
+        guard candidates.count==1,let track=candidates.first else {throw CaptionFailure.track}
+        if wantedLanguage=="und" || PlaybackPreferences.language(track.language)=="und" {
+            guard track.index==vlcID else{throw CaptionFailure.track}
+        }
+        return track
+    }
+}
+
+enum OverlaySeekAnchor {
+    static func parse(_ data:Data,requested:Double)->Double? {
+        struct Probe: Decodable {
+            struct Packet: Decodable {let pts_time:String?;let flags:String?}
+            struct Format: Decodable {let start_time:String?}
+            let packets:[Packet]
+            let format:Format?
+        }
+        guard requested.isFinite,requested>=0,let probe=try? JSONDecoder().decode(Probe.self,from:data),
+              let packet=probe.packets.first,packet.flags?.hasPrefix("K")==true,
+              let timestamp=packet.pts_time.flatMap(Double.init),timestamp.isFinite else{return nil}
+        let origin=probe.format?.start_time.flatMap(Double.init) ?? 0
+        let result=timestamp-origin
+        guard result.isFinite,result>=(-0.25),result<=requested+0.25,requested-result<=30 else{return nil}
+        return max(0,result)
     }
 }
 struct CaptionWindow:Equatable {

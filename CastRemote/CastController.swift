@@ -1168,7 +1168,7 @@ import AVFAudio
                 if let hlsTrack,let video=prepared.video {
                     let engine=EmbeddedMediaEngine()
                     do {
-                        let catalog=try await CaptionExtractor.catalog(prepared.directURL)
+                        let catalog=try await self.captionCatalog(for:prepared.directURL,sourceToken:sourceToken)
                         try self.validateStream(source:sourceToken,stream:streamToken)
                         let track=try catalog.selected(ordinal:hlsTrack.ordinal,vlcID:Int(subtitle.dropFirst(4)),language:hlsTrack.track.language,codec:hlsTrack.track.codec)
                         let audioIndex=prepared.audio.firstIndex(where:{$0.key==audio}) ?? 0
@@ -1252,7 +1252,14 @@ import AVFAudio
                         let repairAudio = AudioRepairPipe.required(audioTrack?.codec ?? "")
                         let audioIndex = prepared.audio.firstIndex(where:{$0.key == audio}) ?? 0
                         let subtitleIndex = prepared.subtitles.firstIndex(where:{$0.key == burnedSubtitle})
-                        let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:start,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:prepared.subtitles.first(where:{$0.key==burnedSubtitle}),expectsHEVC:expectsHEVC,normalizeOverlayInput:normalizeOverlay)
+                        let sourceSubtitle=subtitleIndex.map{prepared.subtitles[$0]}
+                        var resolvedCaption:CaptionTrack?
+                        if overlayText,let subtitleIndex,let sourceSubtitle {
+                            let catalog=try await self.captionCatalog(for:prepared.directURL,sourceToken:sourceToken)
+                            resolvedCaption=try catalog.selected(ordinal:subtitleIndex,vlcID:subtitleID,language:sourceSubtitle.language,codec:sourceSubtitle.codec)
+                            try self.validateStream(source:sourceToken,stream:streamToken)
+                        }
+                        let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:start,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:sourceSubtitle,expectsHEVC:expectsHEVC,normalizeOverlayInput:normalizeOverlay,resolvedCaption:resolvedCaption)
                         try self.validateStream(source:sourceToken,stream:streamToken)
                         guard self.prepared?.directURL == prepared.directURL, self.selectedAudio == audio, separateCaption ? self.captionIsIndependent:self.selectedSubtitle == subtitle,
                               separateCaption || (self.externalSubtitleURL == selection.external && self.subtitleIdentity == selection.captionIdentity),
@@ -1326,7 +1333,11 @@ import AVFAudio
                             if sameProducer{PlaybackDiagnostics.record(.recovery,["phase":"retry_same_producer","mode":String(describing:engine.diagnosticMode),"attempt":String(self.recovery.attempts)])}
                             if !self.recoverPlayback(allowVideoConversion:allowVideoConversion && !sameProducer) { self.playbackIssue = "Il motore integrato ha interrotto la conversione. La posizione è conservata." }
                         }
-                        self.lastGoodPosition = max(0,start); self.position = self.lastGoodPosition
+                        if engine.offset != start {
+                            self.timeline.begin(at:engine.offset)
+                            self.backgroundProcessing.rebase(duration:prepared.duration,position:engine.offset)
+                        }
+                        self.lastGoodPosition = engine.offset; self.position = engine.offset
                         self.checkingStream = false; self.loading = false
                         self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady)
                         return
@@ -2046,13 +2057,12 @@ import AVFAudio
     }
     private var usesStreamingTextOverlay:Bool {
         guard !captionIsIndependent, selectedEmbeddedText, !streamingOverlayFailures.contains(selectedSubtitle),
-              let track=prepared?.subtitles.first(where:{$0.key==selectedSubtitle}),
-              ["subt","srt","subrip","ssa","ass","utf8"].contains(track.codec.lowercased()) else {return false}
+              let track=prepared?.subtitles.first(where:{$0.key==selectedSubtitle}),CaptionTrack.isTextCodec(track.codec) else {return false}
         return progressiveCaptionFailed || !CastReceiverVideoProfile(modelName:castSession?.device.modelName).supportsProgressiveCaptions
     }
     private var selectedEmbeddedText:Bool{
         guard selectedSubtitle.hasPrefix("vlc_"),let track=prepared?.subtitles.first(where:{$0.key==selectedSubtitle}) else{return false}
-        return ["subt","srt","subrip","ssa","ass","text","utf8","wvtt","webvtt","tx3g","mov_text","stpp","ttml"].contains(track.codec.lowercased())
+        return CaptionTrack.isTextCodec(track.codec)
     }
     private func promoteReadyEmbeddedText(){
         guard selectedEmbeddedText,extractedCaptionKey==selectedSubtitle,extractedCaptionText != nil else{return}
@@ -2132,6 +2142,13 @@ import AVFAudio
         promoteReadyEmbeddedText()
         load(preservePosition:true)
     }
+    private func captionCatalog(for input:URL,sourceToken:UUID) async throws -> CaptionCatalog {
+        if let cached=cachedCaptionCatalog,cached.0==input{return cached.1}
+        let catalog=try await CaptionExtractor.catalog(input)
+        try validateSource(sourceToken)
+        cachedCaptionCatalog=(input,catalog)
+        return catalog
+    }
     private func extractSelectedTextTrack() async {
         guard let prepared,let ordinal=prepared.subtitles.firstIndex(where:{$0.key==selectedSubtitle}) else{return}
         let track=prepared.subtitles[ordinal],selected=selectedSubtitle,token=sourceRequests.generation,choice=subtitleChoices.generation
@@ -2148,9 +2165,7 @@ import AVFAudio
             else{
                 subtitlePreparation="Leggo i sottotitoli dal file. Il video può continuare…"
                 PlaybackDiagnostics.record(.tracks,["phase":"full_caption_request","subtitle":selected,"codec":track.codec])
-                let catalog:CaptionCatalog
-                if let cached=cachedCaptionCatalog,cached.0==prepared.directURL{catalog=cached.1}
-                else{catalog=try await CaptionExtractor.catalog(prepared.directURL);try validateSource(token);cachedCaptionCatalog=(prepared.directURL,catalog)}
+                let catalog=try await captionCatalog(for:prepared.directURL,sourceToken:token)
                 let actual=try catalog.selected(ordinal:ordinal,vlcID:Int(selected.dropFirst(4)),language:track.language,codec:track.codec)
                 // The selected document owns this request. Speculative alternate
                 // languages must not delay or invalidate the chosen subtitle.

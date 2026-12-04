@@ -20,12 +20,13 @@ const result={passed,timeline,pictures,audio,cleanup:state?.cleanup};
 return {...result,kind:key,audioEncoder:state?.audioEncoder};
 }
 const rows=[check('textOverlay','mp4'),check('textOverlayVP8','webm')];
-const cases=[['srt',false,'yellow',0],['srt',true,'yellow',0],['srt',true,'cyan',0],['ass',true,'yellow',0],['ass',true,'cyan',0],['srt',true,'yellow',1.5]];
+const cases=[['srt',false,'yellow',0],['srt',true,'yellow',0],['srt',true,'cyan',0],['ass',true,'yellow',0],['ass',true,'cyan',0],['srt',true,'yellow',1.5],['hevc',true,'yellow',0],['mov-text',true,'yellow',0]];
 const streaming=cases.map(([codec,normalized,color,delay])=>{
  const name=`${codec}-${normalized?'normalized':'original'}-${color}${delay?'-delayed':''}`;
  const file=path.join(root,`text-overlay-streaming-${name}.mp4`);
  const state=report.independentCaptions?.streamingTextOverlay?.find(row=>row.codec===codec&&row.normalized===normalized&&row.color===color&&row.delay===delay);
- const times=delay?[3.5,5.5,7.7]:[1,4,7];
+ const expectedStart=6-(state?.offset??0)+delay;
+ const times=[Math.max(0.1,expectedStart-0.60),expectedStart+1.35,expectedStart+3.45];
  const pictures=times.map((time,index)=>{
   const width=1920,height=540;
   const r=spawnSync('ffmpeg',['-v','error','-ss',String(time),'-i',file,'-frames:v','1','-vf','crop=iw:ih/2:0:ih/2,format=rgb24','-f','rawvideo','pipe:1'],{maxBuffer:4*1024*1024});

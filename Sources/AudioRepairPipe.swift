@@ -66,7 +66,7 @@ struct CaptionBurnDocument {
     }
 #endif
 
-    func start(input:URL,position:Double,audioIndex:Int,subtitleIndex:Int?,plainTextSubtitle:Bool = false,outputFD:Int32? = nil,copyAudio:Bool = false,transcodeVideo:VideoFormat? = nil,bitmapSubtitleIndex:Int? = nil,subtitleDelay:Double = 0,textCaption:CaptionBurnDocument? = nil,softwareVideo:Bool=false,copyHEVC:Bool=false) async throws -> URL {
+    func start(input:URL,position:Double,audioIndex:Int,subtitleIndex:Int?,plainTextSubtitle:Bool = false,preserveSeekPreroll:Bool = false,outputFD:Int32? = nil,copyAudio:Bool = false,transcodeVideo:VideoFormat? = nil,bitmapSubtitleIndex:Int? = nil,subtitleDelay:Double = 0,textCaption:CaptionBurnDocument? = nil,softwareVideo:Bool=false,copyHEVC:Bool=false) async throws -> URL {
         _ = Self.initialized
         diagnosticPhase=outputFD==nil ? "normalize":transcodeVideo==nil ? "remux":"encode"
         guard input.isFileURL || (input.scheme == "https" && input.user == nil && input.password == nil),
@@ -115,6 +115,7 @@ struct CaptionBurnDocument {
         args[3] = "error"
 #endif
         if position > 0 { args += ["-ss",String(position)] }
+        if preserveSeekPreroll {args += ["-noaccurate_seek"]}
         if !input.isFileURL { args += ["-rw_timeout","15000000","-tls_verify","1"] }
 #if CAST_ENGINE_TESTING
         // Controlled experiment only. Shipping builds keep the validated
@@ -130,7 +131,7 @@ struct CaptionBurnDocument {
         // Input seeking retains video packets from the preceding keyframe.
         // Discard negative preroll before rebasing, or an audio change can
         // replay seconds before the requested point and shift its timeline.
-        if position > 0 { args += ["-ss","0"] }
+        if position > 0 && !preserveSeekPreroll { args += ["-ss","0"] }
         let scale="scale=w=min(1920\\,iw):h=min(1080\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2"
         if let bitmapSubtitleIndex {
             guard bitmapSubtitleIndex>=0,transcodeVideo != nil,subtitleDelay.isFinite,abs(subtitleDelay)<=300 else { throw EmbeddedMediaError.encoder }

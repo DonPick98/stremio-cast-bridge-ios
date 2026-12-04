@@ -59,6 +59,12 @@ for(const codec of ['srt','ass']){
  cases.push({name:`caption_${codec}_seek`,filename,burn:true,start:3.25,selectAlternate:true,selectLastSubtitle:true});
  run(['-i',path.join(root,filename),'-map','0','-c','copy','-vf','scale=1920:1080,fps=24000/1001,lutyuv=y=80','-c:v','libx264','-preset','veryfast','-profile:v','high','-pix_fmt','yuv420p','-bf','2','-g','48','-threads','2','-c:a','eac3','-ac','6',path.join(root,`caption-streaming-${codec}.mkv`)]);
 }
+// Reproduce a seek after a long HEVC GOP with AC-3 and distinguish the
+// selected dialogue from a same-language subtitle track.
+run(['-i',path.join(root,'caption-srt-seek.mkv'),'-map','0','-c','copy','-vf','scale=1920:1080,fps=24000/1001,lutyuv=y=80',
+ '-c:v','libx265','-pix_fmt','yuv420p10le','-preset','ultrafast','-x265-params','pools=2:frame-threads=2:log-level=error:keyint=120:min-keyint=120:scenecut=0:open-gop=0',
+ '-c:a','ac3','-ac','6','-metadata:s:s:0','language=ita',path.join(root,'caption-streaming-hevc.mkv')]);
+run(['-i',path.join(root,'caption-streaming-srt.mkv'),'-map','0','-c','copy','-c:a','aac','-ac','2','-c:s','mov_text',path.join(root,'caption-streaming-mov-text.mp4')]);
 // Startup versus seek: HEVC 10-bit 1080p, FLAC/EAC3/AAC/AAC, 13 ASS tracks.
 // Select the second audio (440 Hz EAC3) and the first, correctly timed caption.
 const animeMaps=['-map','0:v',...Array.from({length:4},(_,i)=>['-map',`${i+1}:a`]).flat(),'-map','5:s',...Array.from({length:12},()=>['-map','6:s']).flat()];

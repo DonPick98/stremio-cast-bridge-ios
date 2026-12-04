@@ -26,6 +26,8 @@ const start=performance.now(),result=await CastMKV.indexedASS('native',0,'eng');
 assert.equal(result.frames,2);assert.match(result.text,/EARLY CAPTION/);assert.match(result.text,/LATE CAPTION/);assert.match(result.text,/0:00:09.00,0:00:11.00/);assert(bytes<current.length/8);
 const report={passed:true,fileBytes:current.length,readBytes:bytes,requests,milliseconds:Math.round(performance.now()-start)};
 if(process.argv[2]){fs.mkdirSync(process.argv[2],{recursive:true});fs.writeFileSync(path.join(process.argv[2],'indexed-caption.mkv'),current);}
+assert.equal((await CastMKV.indexedASS('native',0,'en-US')).frames,2);
+await assert.rejects(()=>CastMKV.indexedASS('native',0,'fr-FR'),/track/);
 current=fixture(3);await assert.rejects(()=>CastMKV.indexedASS('native',0,'eng'));
 current=fixture(2,true);await assert.rejects(()=>CastMKV.indexedASS('native',0,'eng'));
 current=fixture(2,false,null,2000);

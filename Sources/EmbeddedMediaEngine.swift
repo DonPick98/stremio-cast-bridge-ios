@@ -176,7 +176,7 @@ enum EmbeddedMediaError: LocalizedError {
             return url
         } catch {stop();throw error}
     }
-    func start(input:URL, deviceIP:String, start:Double, videoMode:VideoMode, audioID:Int?, subtitleID:Int?, style:SubtitleAppearance, copyAudio:Bool = false, repairAudio:Bool = false, audioIndex:Int = 0, subtitleIndex:Int? = nil, captions:[Int:String] = [:], subtitleDelay:Double = 0, captionTimeScale:Double = 1, video:VideoFormat? = nil, selfTest:Bool = false,bitmapSubtitle:Bool = false,audioCodec:String = "",subtitleTrack:RDTrack? = nil, expectsHEVC:Bool = false, normalizeOverlayInput:Bool = false) async throws -> URL {
+    func start(input:URL, deviceIP:String, start:Double, videoMode:VideoMode, audioID:Int?, subtitleID:Int?, style:SubtitleAppearance, copyAudio:Bool = false, repairAudio:Bool = false, audioIndex:Int = 0, subtitleIndex:Int? = nil, captions:[Int:String] = [:], subtitleDelay:Double = 0, captionTimeScale:Double = 1, video:VideoFormat? = nil, selfTest:Bool = false,bitmapSubtitle:Bool = false,audioCodec:String = "",subtitleTrack:RDTrack? = nil, expectsHEVC:Bool = false, normalizeOverlayInput:Bool = false,resolvedCaption:CaptionTrack? = nil) async throws -> URL {
         guard selfTest || CastWire.localIPv4(deviceIP) else { throw EmbeddedMediaError.address }
         diagnosticMode = videoMode
         offset = start.isFinite ? max(0,start) : 0
@@ -243,23 +243,29 @@ enum EmbeddedMediaError: LocalizedError {
             return url
         }
         var producerInput = input
-        // ASS is rendered to pictures by VLC's libass decoder and bypasses
-        // the text renderer. Convert its dialogue as it is demuxed so the
-        // same global style can be applied without a full caption scan.
-        let plainTextSubtitle = subtitleID != nil && subtitleIndex != nil && ["ass","ssa"].contains(subtitleTrack?.codec.lowercased() ?? "")
+        // Use SUBRIP in the live normalized container so source formatting
+        // and container-specific text codecs reach the same renderer.
+        let codec=CaptionTrack.canonicalCodec(resolvedCaption?.codec ?? subtitleTrack?.codec ?? "")
+        let plainTextSubtitle=subtitleID != nil && subtitleIndex != nil && CaptionTrack.isTextCodec(codec) && codec != "subrip"
         // Decode overlays on the original GOP for the validated audio families.
         // Cast-incompatible audio (e.g. EAC3) still needs output conversion, but
         // does not itself require packet-copy normalization before decoding.
-        // That normalization discards video preroll after a seek and delays the
-        // first decodable picture until the next keyframe (e.g. +0.79 s).
         // Codecs that explicitly require repair (e.g. TrueHD) retain that path.
         let originalOverlay = subtitleID != nil && !normalizeOverlayInput && !plainTextSubtitle && !repairAudio && (copyAudio || ["eac3","ec-3"].contains(audioCodec.lowercased()))
         let repairInput = !originalOverlay && (repairAudio || offset > 0 || subtitleID != nil)
         usesNormalizedOverlayInput = repairInput && subtitleID != nil
         PlaybackDiagnostics.record(.producer,["phase":"input","kind":repairInput ? "normalized" : "original","audio":String(audioIndex),"subtitle":subtitleIndex.map{String($0)} ?? "none"])
         if repairInput {
+            let requested=offset
+            let anchorSeek=usesNormalizedOverlayInput && !bitmapSubtitle && captions.isEmpty && requested>0
+            if anchorSeek {
+                do {offset=try await CaptionExtractor.overlaySeekAnchor(input:input,position:requested)}
+                catch is CancellationError {throw CancellationError()}
+                catch {startupFailureCode="caption_seek_anchor";throw EmbeddedMediaError.output}
+                PlaybackDiagnostics.record(.seek,["phase":"caption_keyframe","target":PlaybackDiagnostics.number(requested),"offset":PlaybackDiagnostics.number(offset)])
+            }
             let repair = AudioRepairPipe(); audioRepair = repair
-            producerInput = try await repair.start(input:input,position:offset,audioIndex:audioIndex,subtitleIndex:subtitleIndex,plainTextSubtitle:plainTextSubtitle)
+            producerInput = try await repair.start(input:input,position:requested,audioIndex:audioIndex,subtitleIndex:resolvedCaption?.ordinal ?? subtitleIndex,plainTextSubtitle:plainTextSubtitle,preserveSeekPreroll:anchorSeek)
         }
         let media:VLCMedia
         if repairInput && subtitleID != nil {

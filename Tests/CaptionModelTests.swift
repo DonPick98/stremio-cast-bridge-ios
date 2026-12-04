@@ -44,6 +44,13 @@ import Foundation
         precondition(all.tracks.count==16 && all.tracks.allSatisfy(\.isText))
         let exactASS=try all.selected(ordinal:1,vlcID:1,language:"ita",codec:"ssa")
         precondition(exactASS.index==1)
+        let collision=try all.selected(ordinal:7,vlcID:6,language:"en-US",codec:"ssa")
+        precondition(collision.index==7)
+        let anchorData=Data(#"{"packets":[{"pts_time":"536.500","flags":"K__"}],"format":{"start_time":"-0.005"}}"#.utf8)
+        precondition(abs((OverlaySeekAnchor.parse(anchorData,requested:539.325) ?? -1)-536.505)<0.00001)
+        precondition(OverlaySeekAnchor.parse(anchorData,requested:530)==nil)
+        precondition(OverlaySeekAnchor.parse(anchorData,requested:580)==nil)
+        precondition(OverlaySeekAnchor.parse(Data(#"{"packets":[{"pts_time":"536.500","flags":"___"}]}"#.utf8),requested:539.325)==nil)
         do{_=try catalog.selected(ordinal:0,vlcID:4,language:"ita",codec:"ssa");preconditionFailure("Wrong track accepted")}catch{}
         let window=CaptionWindow(position:100,duration:150)
         precondition(window.start==85&&window.end==150)

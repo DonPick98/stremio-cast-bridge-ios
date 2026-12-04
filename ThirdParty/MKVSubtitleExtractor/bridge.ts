@@ -29,8 +29,12 @@ export async function indexedText(url:string,ordinal:number,language:string,form
   const chosen=all[ordinal];
   const codecs=format==='ass'?['S_TEXT/ASS','S_TEXT/SSA']:['S_TEXT/UTF8'];
   if(!chosen||!codecs.includes(chosen.codecId))throw Error('codec');
-  const lang=(s:string)=>({eng:'en',ita:'it'}[s.toLowerCase()]||s.toLowerCase());
-  if(language!=='und'&&chosen.language&&lang(chosen.language)!==lang(language))throw Error('track');
+  const lang=(s:string)=>{
+    const primary=s.toLowerCase().split(/[-_]/)[0];
+    const aliases:Record<string,string>={eng:'en',ita:'it',fra:'fr',fre:'fr',deu:'de',ger:'de',spa:'es',jpn:'ja',kor:'ko',por:'pt',zho:'zh',chi:'zh',rus:'ru',ukr:'uk',ara:'ar',heb:'he',hin:'hi',pol:'pl',nld:'nl',dut:'nl',tur:'tr'};
+    return aliases[primary]||primary;
+  };
+  if(lang(language)!=='und'&&chosen.language&&lang(chosen.language)!==lang(language))throw Error('track');
   const {data:tracks,h:th}=await element(seek(0x1654AE6B));
   const hex=(data:Uint8Array,o:number,n:number)=>Array.from(data.subarray(o,o+n)).map(x=>x.toString(16).padStart(2,'0')).join('').replace(/^0+/,'');
   let uid='';
