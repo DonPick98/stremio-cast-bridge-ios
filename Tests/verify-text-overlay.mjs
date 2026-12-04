@@ -20,17 +20,36 @@ const result={passed,timeline,pictures,audio,cleanup:state?.cleanup};
 return {...result,kind:key,audioEncoder:state?.audioEncoder};
 }
 const rows=[check('textOverlay','mp4'),check('textOverlayVP8','webm')];
-const streaming=['srt','ass'].flatMap(codec=>[false,true].map(normalized=>{
- const name=normalized?`${codec}-normalized`:codec;
+const cases=[['srt',false,'yellow'],['srt',true,'yellow'],['srt',true,'cyan'],['ass',true,'yellow'],['ass',true,'cyan']];
+const streaming=cases.map(([codec,normalized,color])=>{
+ const name=`${codec}-${normalized?'normalized':'original'}-${color}`;
  const file=path.join(root,`text-overlay-streaming-${name}.mp4`);
- const state=report.independentCaptions?.streamingTextOverlay?.find(row=>row.codec===codec&&row.normalized===normalized);
+ const state=report.independentCaptions?.streamingTextOverlay?.find(row=>row.codec===codec&&row.normalized===normalized&&row.color===color);
  const pictures=[1,4,7].map(time=>{
-  const r=spawnSync('ffmpeg',['-v','error','-ss',String(time),'-i',file,'-frames:v','1','-vf','crop=iw:ih/2:0:ih/2,format=gray','-f','rawvideo','pipe:1'],{maxBuffer:4*1024*1024});
-  const bright=r.stdout?.reduce((count,value)=>count+(value>160?1:0),0)??0;
-  return {time,bright,passed:r.status===0&&r.stdout.length>10000&&(time===4?bright>60:bright<10)};
+  const width=1920,height=540;
+  const r=spawnSync('ffmpeg',['-v','error','-ss',String(time),'-i',file,'-frames:v','1','-vf','crop=iw:ih/2:0:ih/2,format=rgb24','-f','rawvideo','pipe:1'],{maxBuffer:4*1024*1024});
+  let firstRow=height,lastRow=-1,colored=0,bright=0,dark=0;
+  for(let i=0;i+2<(r.stdout?.length??0);i+=3){
+   const [red,green,blue]=[r.stdout[i],r.stdout[i+1],r.stdout[i+2]];
+   if(Math.max(red,green,blue)<35)dark++;
+   if(Math.max(red,green,blue)>150)bright++;
+   if(green<145 || (color==='yellow' ? red<145||blue>105 : blue<145||red>105))continue;
+   const row=Math.floor(i/(3*width));
+   firstRow=Math.min(firstRow,row);
+   lastRow=Math.max(lastRow,row);
+   colored++;
+  }
+  const glyphHeight=colored ? lastRow-firstRow+1 : 0;
+  const visible=time===4 ? colored>60&&colored>bright*0.5&&(color==='cyan'?dark>1000:dark<50) : bright<10&&dark<50;
+  return {time,colored,bright,dark,glyphHeight,passed:r.status===0&&r.stdout?.length===width*height*3&&visible};
  });
- return {codec,normalized,pictures,passed:state?.passed===true&&pictures.every(picture=>picture.passed)};
-}));
-const result={passed:rows.every(r=>r.passed)&&streaming.every(r=>r.passed),rows,streaming};
+ return {codec,normalized,color,pictures,passed:state?.passed===true&&pictures.every(picture=>picture.passed)};
+});
+const sizeChecks=['srt','ass'].map(codec=>{
+ const size=color=>streaming.find(row=>row.codec===codec&&row.normalized&&row.color===color).pictures[1].glyphHeight;
+ const small=size('yellow'),large=size('cyan');
+ return {codec,small,large,passed:small>0&&large>small*1.6};
+});
+const result={passed:rows.every(r=>r.passed)&&streaming.every(r=>r.passed)&&sizeChecks.every(r=>r.passed),rows,streaming,sizeChecks};
 fs.writeFileSync(path.join(root,'text-overlay-check.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
 if(!result.passed)process.exitCode=1;

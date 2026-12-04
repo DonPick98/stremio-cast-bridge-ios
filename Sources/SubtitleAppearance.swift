@@ -7,6 +7,9 @@ struct SubtitleAppearance: Codable, Equatable {
     var outline: Bool = true
     var font: String = "sans"
     static let key = "cast.subtitle.appearance"
+    var fontFamily: String {
+        switch font { case "serif": return "Georgia"; case "mono": return "Courier New"; default: return "Arial" }
+    }
     var normalized: Self {
         var copy = self
         copy.scale = scale.isFinite ? min(2,max(0.6,scale)) : 1.1

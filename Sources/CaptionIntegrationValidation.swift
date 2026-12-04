@@ -114,7 +114,9 @@ import Foundation
 
     private static func streamingTextOverlay(root:URL,documents:URL) async -> [[String:Any]] {
         var rows:[[String:Any]]=[]
-        for (codec,normalized) in [("srt",false),("ass",false),("srt",true),("ass",true)] {
+        let small=SubtitleAppearance(scale:0.6,color:"yellow",background:0,outline:false,font:"sans")
+        let large=SubtitleAppearance(scale:1.75,color:"cyan",background:0.85,outline:true,font:"mono")
+        for (codec,normalized,appearance) in [("srt",false,small),("srt",true,small),("srt",true,large),("ass",true,small),("ass",true,large)] {
             let input=root.appendingPathComponent("caption-streaming-\(codec).mkv")
             let engine=EmbeddedMediaEngine()
             defer {engine.stop()}
@@ -123,13 +125,13 @@ import Foundation
                 guard source.audio.count==2,source.subtitles.count==2 else {throw CaptionFailure.probe}
                 let audio=source.audio[1], subtitle=source.subtitles[1]
                 let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:3.25,videoMode:.hardwareH264,
-                    audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),style:SubtitleAppearance(),
+                    audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),style:appearance,
                     audioIndex:1,subtitleIndex:1,video:source.video,selfTest:true,audioCodec:audio.codec,subtitleTrack:subtitle,normalizeOverlayInput:normalized)
                 let (body,_,eof)=try await NativeStreamCapture().read(url)
-                let name=normalized ? "\(codec)-normalized":codec
+                let name="\(codec)-\(normalized ? "normalized":"original")-\(appearance.color)"
                 try body.write(to:documents.appendingPathComponent("text-overlay-streaming-\(name).mp4"))
-                rows.append(["codec":codec,"normalized":normalized,"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil && engine.usesNormalizedOverlayInput==normalized])
-            } catch {rows.append(["codec":codec,"normalized":normalized,"passed":false,"error":error.localizedDescription])}
+                rows.append(["codec":codec,"normalized":normalized,"color":appearance.color,"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil && engine.usesNormalizedOverlayInput==normalized])
+            } catch {rows.append(["codec":codec,"normalized":normalized,"color":appearance.color,"passed":false,"error":error.localizedDescription])}
         }
         return rows
     }

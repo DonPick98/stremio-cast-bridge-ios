@@ -12,7 +12,7 @@ extension SubtitleAppearance {
         style.backgroundColor = GCKColor(red:0,green:0,blue:0,alpha:CGFloat(background))
         style.edgeType = outline ? .outline : .none
         style.edgeColor = GCKColor(red:0,green:0,blue:0,alpha:1)
-        style.fontFamily = font == "serif" ? "Georgia" : font == "mono" ? "Courier New" : "Arial"
+        style.fontFamily = fontFamily
         return style
     }
 }

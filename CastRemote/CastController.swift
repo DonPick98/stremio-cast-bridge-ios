@@ -2174,7 +2174,9 @@ import AVFAudio
         subtitleStyleWork = Task {
             try? await Task.sleep(nanoseconds:400_000_000)
             guard !Task.isCancelled, ownsCurrentMedia, let client else { return }
-            if selectedSubtitle.hasPrefix("vlc_") { load(preservePosition:true); return }
+            if nativeSelection?.subtitle == selectedSubtitle, usesStreamingTextOverlay {
+                load(preservePosition:true); return
+            }
             client.setTextTrackStyle(SubtitleAppearance.load().castStyle)
         }
     }

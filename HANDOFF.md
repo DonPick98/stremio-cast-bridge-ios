@@ -1,8 +1,20 @@
+# 0.8.6 (67) · Aspetto dei sottotitoli integrati
+
+CB-033, prova fisica positiva per la 66. Il tentativo VLC originale ha restituito `unsupported_vlc3` con header senza video. Il percorso FFmpeg seguito da VLC ha caricato il video sulla TV con sottotitoli sincronizzati durante la visione. La scadenza iOS in background è avvenuta dopo una pausa e resta distinta dalla resa dei sottotitoli.
+
+CB-034 · La 66 mostra testo troppo grande e non rispetta le preferenze globali nella sovrimpressione sulla TV. La 67 imposta le preferenze sul renderer VLC e applica dimensione, colore, sfondo, contorno e carattere. ASS/SSA usa la traccia testuale convertita durante la lettura per applicare lo stile globale. Verifica prevista con SRT/ASS selezionati su MKV 1080p/E-AC-3 5.1, due stili e controllo prima, durante e dopo la battuta su simulatore. Resta la prova su Chromecast reale.
+
+---
+
 # 0.8.5 (66) · Secondo percorso di sovrimpressione
 
 La prova fisica della 65 mostra un tentativo di codifica, un solo caricamento sulla TV e 122 secondi in modalità `copy`. Il percorso di sovrimpressione non è arrivato sulla TV. Il log disponibile comincia dopo il tentativo e non consente di distinguere un problema di ingresso VLC da un problema di decodifica, codifica o inizializzazione dell’uscita. Il ripiego aveva già raggiunto `caption_index_fallback code=limit` dopo 12,115 secondi e il log non mostra un documento completo.
 
 CB-005/028 e candidata CB-033. Prima della scansione integrale l’app può ora riprovare facendo leggere e rimultiplexare il file remoto a FFmpeg. VLC riceve via loopback il video, solo l’audio selezionato convertito in AAC e la traccia ASS/SRT richiesta. Se il ripiego funziona, i salti successivi riusano quella modalità. Gli esiti originali e normalizzati restano nei campioni periodici della diagnostica, anche dopo la scadenza degli eventi iniziali.
+
+La suite nativa sul simulatore iPhone è passata sul commit `4f23b66`. Con due MKV sintetici H.264 1080p a 23,976 fps ed E-AC-3 5.1, l’ispezione dei fotogrammi dopo un salto ha confermato la battuta attesa della seconda traccia ASS o SRT e l’assenza di testo nei due punti di controllo. Sono passati entrambi i percorsi, con lettura VLC diretta e con preparazione FFmpeg. Resta il collaudo con il file e il Chromecast dell’utente. [Test nativi](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47350745656/job/145102207757)
+
+IPA unsigned della 66 dal commit `4f23b66`, 69.737.590 byte, SHA-256 `33c29f078225e3dc5601bac62dfc16d3716d9724cd9714b9aaf6883f2cda454f`. Verificati app ed estensione arm64, versione 0.8.5 (66), ricevitore Google CC1AD845 e risorsa del parser Matroska. [Archivio IPA](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47350740311/artifacts/15849959386)
 
 ---
 

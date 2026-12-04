@@ -243,19 +243,23 @@ enum EmbeddedMediaError: LocalizedError {
             return url
         }
         var producerInput = input
+        // ASS is rendered to pictures by VLC's libass decoder and bypasses
+        // the text renderer. Convert its dialogue as it is demuxed so the
+        // same global style can be applied without a full caption scan.
+        let plainTextSubtitle = subtitleID != nil && subtitleIndex != nil && ["ass","ssa"].contains(subtitleTrack?.codec.lowercased() ?? "")
         // Decode overlays on the original GOP for the validated audio families.
         // Cast-incompatible audio (e.g. EAC3) still needs output conversion, but
         // does not itself require packet-copy normalization before decoding.
         // That normalization discards video preroll after a seek and delays the
         // first decodable picture until the next keyframe (e.g. +0.79 s).
         // Codecs that explicitly require repair (e.g. TrueHD) retain that path.
-        let originalOverlay = subtitleID != nil && !normalizeOverlayInput && !repairAudio && (copyAudio || ["eac3","ec-3"].contains(audioCodec.lowercased()))
+        let originalOverlay = subtitleID != nil && !normalizeOverlayInput && !plainTextSubtitle && !repairAudio && (copyAudio || ["eac3","ec-3"].contains(audioCodec.lowercased()))
         let repairInput = !originalOverlay && (repairAudio || offset > 0 || subtitleID != nil)
         usesNormalizedOverlayInput = repairInput && subtitleID != nil
         PlaybackDiagnostics.record(.producer,["phase":"input","kind":repairInput ? "normalized" : "original","audio":String(audioIndex),"subtitle":subtitleIndex.map{String($0)} ?? "none"])
         if repairInput {
             let repair = AudioRepairPipe(); audioRepair = repair
-            producerInput = try await repair.start(input:input,position:offset,audioIndex:audioIndex,subtitleIndex:subtitleIndex)
+            producerInput = try await repair.start(input:input,position:offset,audioIndex:audioIndex,subtitleIndex:subtitleIndex,plainTextSubtitle:plainTextSubtitle)
         }
         let media:VLCMedia
         if repairInput && subtitleID != nil {
@@ -292,18 +296,24 @@ enum EmbeddedMediaError: LocalizedError {
         if !repairInput { media.addOption(":start-time=\(offset)"); media.addOption(":no-input-fast-seek") }
         media.addOption(":network-caching=1500")
         if let audioID, !repairInput { media.addOption(":audio-track-id=\(audioID)") }
+        var playerOptions = ["--quiet","--no-video-title-show"]
         if let subtitleID {
             media.addOption(":sub-delay=\(Int((SubtitleWindow.normalized(subtitleDelay)*10).rounded()))")
             media.addOption(repairInput ? ":sub-track=0" : ":sub-track-id=\(subtitleID)")
-            let font = style.font == "serif" ? "Georgia" : style.font == "mono" ? "Courier New" : "Arial"
-            media.addOption(":freetype-font=\(font)")
-            media.addOption(":freetype-rel-fontsize=\(Int(18/style.scale))")
-            let color = ["white":0xffffff,"yellow":0xffff00,"cyan":0x00ffff,"green":0x00ff00][style.color] ?? 0xffffff
-            media.addOption(":freetype-color=\(color)")
-            media.addOption(":freetype-background-opacity=\(Int(style.background*255))")
-            media.addOption(":freetype-outline-thickness=\(style.outline ? 2 : 0)")
+            if !bitmapSubtitle {
+                let style = style.normalized
+                let color = ["white":0xffffff,"yellow":0xffff00,"cyan":0x00ffff,"green":0x00ff00][style.color] ?? 0xffffff
+                // The transcode SPU renderer reads VLC instance options. Set
+                // a base glyph size of 4% of video height at 100% scale.
+                playerOptions += ["--freetype-font=\(style.fontFamily)",
+                                  "--freetype-rel-fontsize=\(Int((25/style.scale).rounded()))",
+                                  "--freetype-color=\(color)",
+                                  "--freetype-background-opacity=\(Int((style.background*255).rounded()))",
+                                  "--freetype-outline-thickness=\(style.outline ? 3 : 0)",
+                                  "--freetype-outline-opacity=\(style.outline ? 255 : 0)","--freetype-shadow-opacity=0"]
+            }
         } else { media.addOption(":no-spu"); media.addOption(":no-sout-spu") }
-        let player = VLCMediaPlayer(options:["--quiet","--no-video-title-show"])
+        let player = VLCMediaPlayer(options:playerOptions)
 #if CAST_ENGINE_TESTING
         if selfTest {
             let folder = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]

@@ -66,7 +66,7 @@ struct CaptionBurnDocument {
     }
 #endif
 
-    func start(input:URL,position:Double,audioIndex:Int,subtitleIndex:Int?,outputFD:Int32? = nil,copyAudio:Bool = false,transcodeVideo:VideoFormat? = nil,bitmapSubtitleIndex:Int? = nil,subtitleDelay:Double = 0,textCaption:CaptionBurnDocument? = nil,softwareVideo:Bool=false,copyHEVC:Bool=false) async throws -> URL {
+    func start(input:URL,position:Double,audioIndex:Int,subtitleIndex:Int?,plainTextSubtitle:Bool = false,outputFD:Int32? = nil,copyAudio:Bool = false,transcodeVideo:VideoFormat? = nil,bitmapSubtitleIndex:Int? = nil,subtitleDelay:Double = 0,textCaption:CaptionBurnDocument? = nil,softwareVideo:Bool=false,copyHEVC:Bool=false) async throws -> URL {
         _ = Self.initialized
         diagnosticPhase=outputFD==nil ? "normalize":transcodeVideo==nil ? "remux":"encode"
         guard input.isFileURL || (input.scheme == "https" && input.user == nil && input.password == nil),
@@ -104,7 +104,7 @@ struct CaptionBurnDocument {
             // Both paths are generated inside the sandbox, not provider input.
             guard file.path.range(of:"^[A-Za-z0-9/_. -]+$",options:.regularExpression) != nil else{throw EmbeddedMediaError.encoder}
             let style=caption.appearance.normalized
-            let font=style.font=="serif" ? "Georgia":style.font=="mono" ? "Courier New":"Arial"
+            let font=style.fontFamily
             let color=["white":"FFFFFF","yellow":"00FFFF","cyan":"FFFF00","green":"00FF00"][style.color] ?? "FFFFFF"
             let background=String(format:"%02X000000",Int((1-style.background)*255))
             let settings="FontName=\(font),FontSize=\(18*style.scale),PrimaryColour=&H00\(color),BackColour=&H\(background),BorderStyle=\(style.background>0 ? 3:1),Outline=\(style.outline ? 1.5:0),Shadow=0"
@@ -136,7 +136,7 @@ struct CaptionBurnDocument {
             guard bitmapSubtitleIndex>=0,transcodeVideo != nil,subtitleDelay.isFinite,abs(subtitleDelay)<=300 else { throw EmbeddedMediaError.encoder }
             args += ["-filter_complex","[0:s:\(bitmapSubtitleIndex)]setpts=PTS+\(subtitleDelay)/TB[caption];[0:v:0][caption]overlay=eof_action=pass:repeatlast=0,\(scale)[picture]","-map","[picture]","-map","0:a:\(audioIndex)"]
         } else { args += ["-map","0:v:0","-map","0:a:\(audioIndex)"] }
-        if let subtitleIndex { args += ["-map","0:s:\(subtitleIndex)","-c:s","copy"] }
+        if let subtitleIndex { args += ["-map","0:s:\(subtitleIndex)","-c:s",plainTextSubtitle ? "srt" : "copy"] }
         else { args += ["-sn"] }
         args += ["-dn"]
 #if CAST_ENGINE_TESTING
