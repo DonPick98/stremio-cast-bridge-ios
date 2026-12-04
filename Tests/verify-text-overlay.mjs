@@ -52,6 +52,34 @@ const sizeChecks=['srt','ass'].map(codec=>{
  const small=size('yellow'),large=size('cyan');
  return {codec,small,large,passed:small>0&&large>small*1.6};
 });
-const result={passed:rows.every(r=>r.passed)&&streaming.every(r=>r.passed)&&sizeChecks.every(r=>r.passed),rows,streaming,sizeChecks};
+function hevcSync() {
+ const width=480,height=270,frameSize=width*height*3,fps=24000/1001;
+ const file=path.join(root,'text-overlay-streaming-hevc-normalized-yellow.mp4');
+ const expected=6-(report.independentCaptions?.streamingTextOverlay?.find(row=>row.codec==='hevc')?.offset??0);
+ const args=['-v','error','-i',file,'-t','2'];
+ const video=spawnSync('ffmpeg',[...args,'-an','-vf',`scale=${width}:${height},format=rgb24`,'-fps_mode','passthrough','-f','rawvideo','pipe:1'],{maxBuffer:24*1024*1024});
+ const audio=spawnSync('ffmpeg',[...args,'-vn','-ac','1','-ar','8000','-f','s16le','pipe:1'],{maxBuffer:65536});
+ if(video.status!==0||audio.status!==0)return {passed:false};
+ let picture,caption,sound;
+ for(let i=0;i+1<audio.stdout.length;i+=2){
+  if(Math.abs(audio.stdout.readInt16LE(i))>300){sound=i/16000;break;}
+ }
+ for(let start=0;start+frameSize<=video.stdout.length;start+=frameSize){
+  const time=start/(frameSize*fps);
+  const marker=start+3*(10*width+10);
+  if(picture===undefined&&Math.min(video.stdout[marker],video.stdout[marker+1],video.stdout[marker+2])>200)picture=time;
+  if(caption!==undefined)continue;
+  let yellow=0;
+  for(let i=start+frameSize/2;i<start+frameSize;i+=3){
+   if(video.stdout[i]>120&&video.stdout[i+1]>120&&video.stdout[i+2]<100)yellow++;
+  }
+  if(yellow>12)caption=time;
+ }
+ const times=[picture,sound,caption];
+ const spread=Math.max(...times)-Math.min(...times);
+ return {expected,picture,sound,caption,spread,passed:times.every(time=>Math.abs(time-expected)<0.20)&&spread<0.125};
+}
+const sync=hevcSync();
+const result={passed:rows.every(r=>r.passed)&&streaming.every(r=>r.passed)&&sizeChecks.every(r=>r.passed)&&sync.passed,rows,streaming,sizeChecks,sync};
 fs.writeFileSync(path.join(root,'text-overlay-check.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
 if(!result.passed)process.exitCode=1;
