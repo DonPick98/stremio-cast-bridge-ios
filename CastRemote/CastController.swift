@@ -432,9 +432,11 @@ import AVFAudio
     private func syncStremioProgress(completed:Bool=false,force:Bool=false) {
         guard let handoff,let confirmed=lastConfirmedPosition,confirmed.isFinite,confirmed>=0,duration.isFinite,duration>0 else{return}
         let ended=completed && confirmed>=duration-max(2,min(30,duration*0.02))
-        let ids=SeriesNavigation.seriesID(handoff.id).map{SeriesNavigation.ordered(episodes,series:$0,includeSpecials:true).map(\.id)} ?? []
-        let title=handoff.type=="series" ? displayTitle.components(separatedBy:" · S").first ?? displayTitle:displayTitle
-        StremioSync.shared.observe(type:handoff.type,videoID:handoff.id,title:title,position:ended ? duration:confirmed,duration:duration,completed:ended,force:force,episodes:ids,playing:playing && !loadPending && !checkingStream && !loading && timeline.target==nil && timeline.queuedTarget==nil)
+        StremioSync.shared.observe(type:handoff.type,videoID:handoff.id,
+            title:handoff.type=="series" ? displayTitle.components(separatedBy:" · S").first ?? displayTitle:displayTitle,
+            position:ended ? duration:confirmed,duration:duration,completed:ended,force:force,
+            episodes:SeriesNavigation.seriesID(handoff.id).map{SeriesNavigation.ordered(episodes,series:$0,includeSpecials:true).map(\.id)} ?? [],
+            playing:playing && !loadPending && !checkingStream && !loading && timeline.target==nil && timeline.queuedTarget==nil)
     }
     private var playbackEnergy = PlaybackEnergySummary()
     private func samplePlaybackEnergy() {

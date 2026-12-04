@@ -6,6 +6,8 @@ CB-034 · La 66 mostra testo troppo grande e non rispetta le preferenze globali 
 
 Le variazioni rapide dell’aspetto si accumulano e vengono applicate dopo LOAD/seek per evitare di ricreare lo stesso flusso. Il ritardo manuale della sovrimpressione usa un unico riavvio dalla posizione corrente dopo il debounce, perché i fotogrammi già in coda contengono il vecchio ritardo. Il collaudo aggiunge un SRT con ritardo di 1,5 s dopo un salto.
 
+Stremio ricava il titolo e ordina gli episodi quando mette in coda un aggiornamento dal clock confermato. I campioni del ricevitore continuano ad alimentare il tempo di visione senza ripetere queste operazioni a ogni campione.
+
 ---
 
 # 0.8.5 (66) · Secondo percorso di sovrimpressione

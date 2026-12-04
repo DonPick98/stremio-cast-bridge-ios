@@ -112,7 +112,7 @@ private enum StremioAccountStore {
         message="Stremio disconnesso. La libreria remota non è stata cancellata."
     }
     func suspendWatchSampling(type:String,videoID:String){watchTrackers[type+"|"+videoID]?.suspend()}
-    func observe(type:String,videoID:String,title:String,position:Double,duration:Double,completed:Bool=false,force:Bool=false,episodes:[String]=[],playing:Bool=false) {
+    func observe(type:String,videoID:String,title:@autoclosure ()->String,position:Double,duration:Double,completed:Bool=false,force:Bool=false,episodes:@autoclosure ()->[String],playing:Bool=false) {
         guard enabled,connected else{return}
         let now=Date(),key=type+"|"+videoID
         var tracker=watchTrackers[key] ?? StremioWatchTracker()
@@ -123,11 +123,11 @@ private enum StremioAccountStore {
         if !force,!completed,let queued=lastQueued[key],abs(queued.position-position)<0.25,abs(queued.watched-watched)<0.25{return}
         if force,!completed,let previous=lastObservation[key],now.timeIntervalSince(previous)<1{return}
         if !force,!completed,let previous=lastObservation[key],now.timeIntervalSince(previous)<60{return}
-        let event=StremioProgressEvent(type:type,videoID:videoID,title:String(title.prefix(500)),position:position,duration:duration,observedAt:now,completed:completed,watched:watched,sessionID:tracker.sessionID)
+        let event=StremioProgressEvent(type:type,videoID:videoID,title:String(title().prefix(500)),position:position,duration:duration,observedAt:now,completed:completed,watched:watched,sessionID:tracker.sessionID)
         guard event.valid else{return}
         let previous=outbox
         do {
-            try outbox.enqueue(event,episodes:episodes);try save();lastObservation[key]=now;lastQueued[key]=(position,watched)
+            try outbox.enqueue(event,episodes:episodes());try save();lastObservation[key]=now;lastQueued[key]=(position,watched)
             if lastObservation.count>64{lastObservation=[:];lastQueued=[:];lastObservation[key]=now;lastQueued[key]=(position,watched)}
             flush()
         }catch{outbox=previous;counts();message="Non riesco a salvare la coda Stremio. I progressi locali restano disponibili."}
