@@ -259,7 +259,7 @@ enum EmbeddedMediaError: LocalizedError {
             let requested=offset
             let anchorSeek=usesNormalizedOverlayInput && !bitmapSubtitle && captions.isEmpty && requested>0
             if anchorSeek {
-                do {offset=try await CaptionExtractor.overlaySeekAnchor(input:input,position:requested)}
+                do {offset=try await CaptionExtractor.overlaySeekAnchor(input:input,position:requested,sourceStartTime:resolvedCaption?.sourceStartTime)}
                 catch is CancellationError {throw CancellationError()}
                 catch {startupFailureCode="caption_seek_anchor";throw EmbeddedMediaError.output}
                 PlaybackDiagnostics.record(.seek,["phase":"caption_keyframe","target":PlaybackDiagnostics.number(requested),"offset":PlaybackDiagnostics.number(offset)])

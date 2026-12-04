@@ -30,6 +30,8 @@ import Foundation
         let data=Data(#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc"},{"index":4,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"eng"}},{"index":7,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"ita"}},{"index":12,"codec_type":"attachment","tags":{"filename":"../untrusted/font.ttf"}}]}"#.utf8)
         let catalog=try CaptionCatalog.parse(data)
         precondition(catalog.tracks.count==2&&catalog.fonts.first?.index==12)
+        let shifted=try CaptionCatalog.parse(Data(#"{"format":{"start_time":"8.000"},"streams":[{"index":2,"codec_type":"subtitle","codec_name":"mov_text"}]}"#.utf8))
+        precondition(shifted.tracks.first?.sourceStartTime==8)
         let selected=try catalog.selected(ordinal:1,vlcID:7,language:"it",codec:"ssa")
         precondition(selected.index==7)
         let header=CaptionArguments.catalog(input:URL(fileURLWithPath:"/tmp/synthetic.mkv"),headerOnly:true)

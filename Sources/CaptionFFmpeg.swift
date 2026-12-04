@@ -62,8 +62,12 @@ import AVFAudio
     private var task:Task<Void,Never>?
     private var directory:URL?
     private var generation = UUID()
-    static func overlaySeekAnchor(input:URL,position:Double) async throws -> Double {
-        var args=["-v","error","-select_streams","v:0","-read_intervals","\(position)%+#1",
+    static func overlaySeekAnchor(input:URL,position:Double,sourceStartTime:Double?) async throws -> Double {
+        // FFmpeg -ss is relative to the beginning of the file. FFprobe's
+        // absolute interval must include the container's original start PTS.
+        let absolutePosition=position+(sourceStartTime ?? 0)
+        guard absolutePosition.isFinite else{throw CaptionFailure.probe}
+        var args=["-v","error","-select_streams","v:0","-read_intervals","\(absolutePosition)%+#1",
                   "-show_packets","-show_format","-show_streams","-show_entries","packet=pts_time,flags:format=start_time:stream=codec_type","-of","json"]
         if !input.isFileURL{args += CaptionArguments.networkInputOptions}
         args += [input.isFileURL ? input.path:input.absoluteString]
@@ -110,7 +114,9 @@ import AVFAudio
     /// A standard Cast text track must be a complete document. Never serve a
     /// ninety-second extraction window as if it covered the whole movie.
     static func fullDocument(input:URL,track:CaptionTrack,progress:((Double)->Void)?=nil) async throws -> String {
-        if !input.isFileURL, track.isASS || track.codec == "subrip" {
+        // Matroska's indexed output uses container time. Read by FFmpeg when
+        // a nonzero origin requires the relative-clock conversion below.
+        if !input.isFileURL,abs(track.sourceStartTime ?? 0)<0.05,track.isASS || track.codec == "subrip" {
             let started = Date()
             do {
                 let output = try await IndexedCaptionExtraction.extract(input:input,ordinal:track.ordinal,language:track.language,format:track.isASS ? "ass" : "vtt")

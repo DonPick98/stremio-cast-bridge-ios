@@ -14,7 +14,7 @@ final class CaptionDocumentCache {
         prune()
     }
     static func key(input:URL,track:String)->String{
-        SHA256.hash(data:Data(("v2\n"+input.absoluteString+"\n"+track).utf8)).map{String(format:"%02x",$0)}.joined()
+        SHA256.hash(data:Data(("v3\n"+input.absoluteString+"\n"+track).utf8)).map{String(format:"%02x",$0)}.joined()
     }
     private func file(_ key:String)->URL?{
         guard key.count==64,key.allSatisfy({$0.isHexDigit}) else{return nil}
@@ -90,6 +90,7 @@ struct CaptionTrack:Equatable {
     let codec:String
     let language:String
     let title:String
+    let sourceStartTime:Double?
     var isText:Bool { Self.isTextCodec(codec) }
     var isASS:Bool { ["ass","ssa"].contains(codec) }
     static func canonicalCodec(_ value:String)->String {
@@ -108,13 +109,15 @@ struct CaptionCatalog {
     static func parse(_ data:Data) throws -> Self {
         guard data.count <= 2_097_152, let doc = try JSONSerialization.jsonObject(with:data) as? [String:Any],
               let streams = doc["streams"] as? [[String:Any]], streams.count <= 256 else { throw CaptionFailure.probe }
+        let reference=(doc["format"] as? [String:Any])?["start_time"] as? String
+        let sourceStart=reference.flatMap(Double.init).flatMap{$0.isFinite ? $0:nil}
         var tracks:[CaptionTrack] = [], fonts:[CaptionFont] = []
         for stream in streams {
             guard let index = stream["index"] as? Int, index >= 0 else { continue }
             let codec = (stream["codec_name"] as? String ?? "unknown").lowercased()
             let tags = stream["tags"] as? [String:String] ?? [:]
             if stream["codec_type"] as? String == "subtitle" {
-                tracks.append(CaptionTrack(index:index,ordinal:tracks.count,codec:codec,language:tags["language"] ?? "und",title:String((tags["title"] ?? "").prefix(160))))
+                tracks.append(CaptionTrack(index:index,ordinal:tracks.count,codec:codec,language:tags["language"] ?? "und",title:String((tags["title"] ?? "").prefix(160)),sourceStartTime:sourceStart))
             } else if stream["codec_type"] as? String == "attachment", fonts.count < 8 {
                 let ext = ((tags["filename"] ?? "") as NSString).pathExtension.lowercased()
                 if ["ttf","otf","woff","woff2"].contains(ext) { fonts.append(CaptionFont(index:index,kind:ext)) }
@@ -213,8 +216,8 @@ enum CaptionArguments {
     static func extraction(input:String,track:Int,format:CaptionFormat,window:CaptionWindow,file:String) -> [String] {
         var args = ["-hide_banner","-nostdin","-loglevel","error","-nostats","-y"]
         if window.start > 0 { args += ["-ss",String(window.start)] }
-        // With copyts every output limit uses the original absolute clock.
-        args += ["-copyts"]
+        // Keep source-relative timestamps even when the input demuxer seeks.
+        args += ["-copyts","-start_at_zero"]
         if input.hasPrefix("https:") { args += ["-rw_timeout","5000000","-tls_verify","1"] }
         args += ["-i",input,"-map","0:\(track)","-an","-vn","-dn","-c:s",format == .ass ? "ass" : "webvtt","-t",String(window.end),"-flush_packets","1","-f",format == .ass ? "ass" : "webvtt",file]
         // A bounded copy/discard output walks sparse subtitle intervals to their
