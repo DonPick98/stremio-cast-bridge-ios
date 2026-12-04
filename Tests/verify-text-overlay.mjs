@@ -20,6 +20,16 @@ const result={passed,timeline,pictures,audio,cleanup:state?.cleanup};
 return {...result,kind:key,audioEncoder:state?.audioEncoder};
 }
 const rows=[check('textOverlay','mp4'),check('textOverlayVP8','webm')];
-const result={passed:rows.every(r=>r.passed),rows};
+const streaming=['srt','ass'].map(codec=>{
+ const file=path.join(root,`text-overlay-streaming-${codec}.mp4`);
+ const state=report.independentCaptions?.streamingTextOverlay?.find(row=>row.codec===codec);
+ const pictures=[1,4,7].map(time=>{
+  const r=spawnSync('ffmpeg',['-v','error','-ss',String(time),'-i',file,'-frames:v','1','-vf','crop=iw:ih/2:0:ih/2,format=gray','-f','rawvideo','pipe:1'],{maxBuffer:4*1024*1024});
+  const bright=r.stdout?.reduce((count,value)=>count+(value>160?1:0),0)??0;
+  return {time,bright,passed:r.status===0&&r.stdout.length>10000&&(time===4?bright>60:bright<10)};
+ });
+ return {codec,pictures,passed:state?.passed===true&&pictures.every(picture=>picture.passed)};
+});
+const result={passed:rows.every(r=>r.passed)&&streaming.every(r=>r.passed),rows,streaming};
 fs.writeFileSync(path.join(root,'text-overlay-check.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
 if(!result.passed)process.exitCode=1;

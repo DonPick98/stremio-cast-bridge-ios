@@ -1,8 +1,18 @@
+# 0.8.4 (65) · Sottotitoli visibili sui Chromecast classici
+
+La prova fisica della 64 su un ricevitore classificato `classic` ha mostrato una barra gialla con la durata dei segmenti disponibili, assenza della traccia SRT su TV e arresto dell’orologio a 10,423 s. Il recupero ha ripreso il video in copia, mentre l’estrazione del testo è ricaduta nella scansione completa. Dopo lo stallo è anche scaduto il task iOS in background. I log non identificano la causa esatta della mancata attivazione del testo nel ricevitore.
+
+CB-005/028 e candidata CB-033. Sui profili classici l’app ora usa la sovrimpressione di ASS e SRT durante la lettura del file e dichiara alla TV un flusso MP4 con la durata residua dell’episodio. Questo percorso usa la codifica H.264 sull’iPhone mentre la traccia è selezionata. Su Chromecast Ultra e Google TV resta disponibile HLS, con sovrimpressione come ripiego. Se la preparazione della sovrimpressione fallisce l’app torna al percorso WebVTT precedente. Resta la prova sulla TV dei sottotitoli, della barra e del comportamento a schermo bloccato.
+
+---
+
 # 0.8.3 (64) · Sottotitoli progressivi integrati
 
 La build 64 prova HLS con il ricevitore Google CC1AD845 per le tracce Matroska ASS/SSA e SRT compatibili. Il video resta in copia quando il profilo Chromecast lo consente. Il muxer FFmpeg produce i frammenti multimediali e un registro sottotitoli durante una singola lettura. Il server iOS pubblica solo intervalli completi, con WebVTT anche per le finestre senza battute. Le tracce già in cache, le altre combinazioni e gli errori HLS seguono il percorso precedente. Un salto riavvia l’elaborazione dalla posizione richiesta e la correzione manuale resta disponibile sulle battute già lette.
 
-La validazione iOS della build 64 avvia il produttore HLS usato dall’app e legge playlist e frammenti dal suo server HTTP locale. Per CB-005/028 e la candidata CB-033 resta il collaudo con Chromecast fisico.
+La validazione iOS della build 64 ha avviato il produttore HLS usato dall’app e ha letto la prima battuta dal server HTTP locale nella finestra pronta dopo 4,59 secondi. Passati anche il segmento silenzioso, il controllo dei tempi della battuta successiva, i 35 scenari dei codec, i 10 controlli della qualità, i cinque scenari del proxy e 65,7 secondi in background. Per CB-005/028 e la candidata CB-033 resta il collaudo con Chromecast fisico. [Simulatore iPhone](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47317727810/job/144988952565)
+
+IPA unsigned della build 64 dal commit `dfbb3fc`, 69.728.290 byte, SHA-256 `da8a74a9f589ae9e068fc156ece4a67ad6ec8ae911963758dca9c2c24d1bd039`. Verificati app ed estensione arm64, versione 0.8.3 (64), ricevitore Google CC1AD845 e bundle JavaScript corrispondente al sorgente. [Build per iPhone](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47317722879)
 
 ---
 

@@ -63,6 +63,7 @@ import Foundation
         let(delayedData,delayedResponse)=try await URLSession.shared.data(from:delayedURL)
         let standardPassed=String(decoding:normalData,as:UTF8.self).contains("00:01:40.") && String(decoding:delayedData,as:UTF8.self).contains("00:01:42.") && standard.urls==standardURLs && (delayedResponse as? HTTPURLResponse)?.value(forHTTPHeaderField:"Access-Control-Allow-Origin")=="*"
         let progressive=try await progressiveHLS(input:input)
+        let streamingOverlay=await streamingTextOverlay(root:root,documents:documents)
         var results:[[String:Any]]=[]
         let cases:[(String,URL,Int,CaptionFormat,Double,Double)]=[
             ("ass-zero",input,0,.ass,0,12.05),("ass-seek",input,0,.ass,7,12.05),
@@ -103,12 +104,33 @@ import Foundation
         let extractionPassed = fontPassed && fullPassed && batchPassed && multiPassed && degeneratePassed && (indexedPassed || degenerateUsedFallback)
         let progressiveResult: [String:Any] = ["passed":progressive.passed,"firstSegmentSeconds":progressive.firstSegmentSeconds]
         return [
-            "passed":windowsPassed && callbacks == 0 && gateway && standardPassed && extractionPassed && progressive.passed,
+            "passed":windowsPassed && callbacks == 0 && gateway && standardPassed && extractionPassed && progressive.passed && streamingOverlay.allSatisfy{$0["passed"] as? Bool == true},
             "windows":results,"cancelledCleanly":callbacks == 0,"gateway":gateway,"fontPreserved":fontPassed,
             "fullDocuments":fullPassed,"batchDocuments":batchPassed,"standardDirectText":standardPassed,
             "sixteenSSA":multiPassed,"degenerateASS":degeneratePassed,"indexedASS":indexedPassed,
-            "degenerateUsedFallback":degenerateUsedFallback,"progressiveHLS":progressiveResult
+            "degenerateUsedFallback":degenerateUsedFallback,"progressiveHLS":progressiveResult,"streamingTextOverlay":streamingOverlay
         ]
+    }
+
+    private static func streamingTextOverlay(root:URL,documents:URL) async -> [[String:Any]] {
+        var rows:[[String:Any]]=[]
+        for codec in ["srt","ass"] {
+            let input=root.appendingPathComponent("caption-streaming-\(codec).mkv")
+            let engine=EmbeddedMediaEngine()
+            defer {engine.stop()}
+            do {
+                let source=try await EmbeddedMediaEngine.inspect(input)
+                guard source.audio.count==2,source.subtitles.count==2 else {throw CaptionFailure.probe}
+                let audio=source.audio[1], subtitle=source.subtitles[1]
+                let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:3.25,videoMode:.hardwareH264,
+                    audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),style:SubtitleAppearance(),
+                    audioIndex:1,subtitleIndex:1,video:source.video,selfTest:true,audioCodec:audio.codec,subtitleTrack:subtitle)
+                let (body,_,eof)=try await NativeStreamCapture().read(url)
+                try body.write(to:documents.appendingPathComponent("text-overlay-streaming-\(codec).mp4"))
+                rows.append(["codec":codec,"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil])
+            } catch {rows.append(["codec":codec,"passed":false,"error":error.localizedDescription])}
+        }
+        return rows
     }
 
     /// Fetches the actual production playlists and subtitle fragments from the

@@ -135,6 +135,7 @@ enum CastReceiverVideoProfile: String {
     }
 
     var allowsHEVC:Bool { self == .ultra || self == .googleTV }
+    var supportsProgressiveCaptions:Bool {self == .ultra || self == .googleTV}
 
     func canCopy(_ video:VideoFormat) -> Bool {
         if video.isHEVC {

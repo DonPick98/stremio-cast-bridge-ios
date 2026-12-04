@@ -344,6 +344,7 @@ import AVFAudio
     private var streamOffset: Double { receiverClock.offset }
     private var forceLocalPlayback = false
     private var progressiveCaptionFailed = false
+    private var streamingOverlayFailures = Set<String>()
     private var localFallbackLevel = 0
     private var nativeEngineGeneration:UUID?
     private var commandRequest: GCKRequest?
@@ -1068,23 +1069,24 @@ import AVFAudio
         guard !loading, !loadPending, subtitleRequest == nil else { return }
         guard embeddedCaptionTask == nil || selectedEmbeddedText else { return }
         if let handoff {StremioSync.shared.suspendWatchSampling(type:handoff.type,videoID:handoff.id)}
-        if !captionIsIndependent{promoteReadyEmbeddedText()}
+        let overlayText = usesStreamingTextOverlay
+        if !captionIsIndependent && !overlayText {promoteReadyEmbeddedText()}
         if captionIsIndependent, requestedPosition == nil, timeline.target == nil, timeline.queuedTarget == nil,
            hasLoaded, ownsCurrentMedia, loadedSourceInput == prepared.directURL, loadedAudioKey == selectedAudio,
            nativeSelection?.subtitle == nil || nativeSelection?.subtitle == "none" {
             syncIndependentCaptions();return
         }
         if requestedPosition == nil, timeline.target == nil, timeline.queuedTarget == nil, applyLoadedSubtitleTrack() { return }
-        // Prepare standard WebVTT independently. A pending or failed text
-        // extraction must never force a video conversion or delay its start.
+        // A classic receiver needs the text in the picture. VLC reads the
+        // selected track alongside the video without waiting for a full scan.
         let hlsTrack = progressiveCaptionTrack(in:prepared)
-        if hlsTrack==nil,!captionIsIndependent,selectedEmbeddedText,!attemptedEmbeddedCaptions.contains(selectedSubtitle){beginEmbeddedTextPreparation()}
+        if hlsTrack==nil,!overlayText,!captionIsIndependent,selectedEmbeddedText,!attemptedEmbeddedCaptions.contains(selectedSubtitle){beginEmbeddedTextPreparation()}
         capturePosition()
         let requested = timeline.consumeQueued() ?? requestedPosition
         let audio = selectedAudio, subtitle = selectedSubtitle
         PlaybackDiagnostics.record(.prepare,["phase":"request","audio":audio,"subtitle":subtitle,"position":PlaybackDiagnostics.number(requested ?? lastGoodPosition)])
         let separateCaption=captionIsIndependent
-        let burnedSubtitle = !separateCaption && !selectedEmbeddedText && subtitle.hasPrefix("vlc_") ? subtitle : "none"
+        let burnedSubtitle = !separateCaption && (overlayText || (!selectedEmbeddedText && subtitle.hasPrefix("vlc_"))) ? subtitle : "none"
         let textSelected = !separateCaption && ["external","embedded"].contains(subtitle)
         playbackEnergy.begin()
         let receiverProfile = CastReceiverVideoProfile(modelName:castSession?.device.modelName)
@@ -1193,6 +1195,10 @@ import AVFAudio
                         }
                         self.progressiveCaptionFailed=true
                         PlaybackDiagnostics.record(.tracks,["phase":"caption_hls_fallback"])
+                        if self.usesStreamingTextOverlay {
+                            self.checkingStream=false;self.loading=false;self.timeline.cancelActive()
+                            self.startPlayback(requestedPosition:start,autoplay:self.playWhenReady);return
+                        }
                         if !self.attemptedEmbeddedCaptions.contains(subtitle) {self.beginEmbeddedTextPreparation()}
                     }
                 }
@@ -1213,7 +1219,7 @@ import AVFAudio
                 }
                 let copyVideo = prepared.video.map(receiverProfile.canCopy) ?? !prepared.requiresVideoConversion
                 let convertVideo = !copyVideo || burnedSubtitle != "none"
-                let modes = EmbeddedMediaEngine.modes(requiresVideo:convertVideo,fallbackLevel:self.localFallbackLevel,video:prepared.video,burn:burnedSubtitle != "none",bitmap:bitmapSubtitle)
+                let modes: [EmbeddedMediaEngine.VideoMode] = overlayText ? [.hardwareH264] : EmbeddedMediaEngine.modes(requiresVideo:convertVideo,fallbackLevel:self.localFallbackLevel,video:prepared.video,burn:burnedSubtitle != "none",bitmap:bitmapSubtitle)
                 var lastError: Error = EmbeddedMediaError.encoder
                 for mode in modes {
                     PlaybackDiagnostics.record(.prepare,["phase":"attempt","mode":String(describing:mode),"generation":String(streamToken.uuidString.prefix(8)),"offset":PlaybackDiagnostics.number(start)])
@@ -1252,7 +1258,7 @@ import AVFAudio
                         // Extraction can finish while engine.start is suspended.
                         // Attach it before this candidate's first LOAD instead of
                         // starting a second encoder after the video begins.
-                        if !separateCaption, self.selectedEmbeddedText,
+                        if !separateCaption, !overlayText, self.selectedEmbeddedText,
                            self.extractedCaptionKey == subtitle, let text=self.extractedCaptionText {
                             let previousDelay=self.subtitleDelay
                             let previousScale=self.subtitleMeasuredScale
@@ -1288,9 +1294,15 @@ import AVFAudio
                         let scale = format.map{ min(1,min(1920 / Double(max(1,$0.width)),1080 / Double(max(1,$0.height)))) } ?? 1
                         let dimensions = format.flatMap{ $0.width > 0 && $0.height > 0 ? "\(Int(Double($0.width)*scale)/2*2)×\(Int(Double($0.height)*scale)/2*2)" : nil } ?? "risoluzione non rilevata"
                         self.processingDetail = mode == .copy ? "Video originale · \(prepared.video?.label ?? prepared.videoDescription) · \(copyAudio ? "audio originale" : "audio AAC stereo")" : "Video convertito \(mode == .softwareVP8 ? "VP8" : "H.264") · \(dimensions) · \(rate)"
+                        if overlayText {
+                            self.processingDetail += " · sottotitoli nel video"
+                            self.subtitleIssue=nil;self.subtitlePlaybackWarning=nil
+                            PlaybackDiagnostics.record(.tracks,["phase":"caption_streaming_overlay_ready","subtitle":subtitle,"codec":prepared.subtitles.first(where:{$0.key==subtitle})?.codec ?? "unknown"])
+                        }
                         engine.onFailure = { [weak self, weak engine] allowVideoConversion in
                             guard let self, let engine, self.nativeEngine === engine, self.sourceRequests.accepts(sourceToken), self.streamRequests.accepts(streamToken), !self.checkingStream else { return }
                             self.loadPending=false;self.loading=false;self.loadTimeout?.cancel();self.loadRequest=nil
+                            if overlayText {self.streamingOverlayFailures.insert(subtitle)}
                             let sameProducer=self.recovery.retrySameProducer(mode:String(describing:engine.diagnosticMode),code:engine.backendExitCode)
                             if sameProducer{PlaybackDiagnostics.record(.recovery,["phase":"retry_same_producer","mode":String(describing:engine.diagnosticMode),"attempt":String(self.recovery.attempts)])}
                             if !self.recoverPlayback(allowVideoConversion:allowVideoConversion && !sameProducer) { self.playbackIssue = "Il motore integrato ha interrotto la conversione. La posizione è conservata." }
@@ -1309,6 +1321,13 @@ import AVFAudio
             } catch {
                 guard !Task.isCancelled, let self, self.sourceRequests.accepts(sourceToken), self.streamRequests.accepts(streamToken) else { return }
                 self.checkingStream = false; self.loading = false
+                if overlayText,self.selectedSubtitle==subtitle,self.selectedAudio==audio {
+                    self.streamingOverlayFailures.insert(subtitle)
+                    PlaybackDiagnostics.record(.tracks,["phase":"caption_streaming_overlay_fallback","subtitle":subtitle])
+                    self.timeline.cancelActive()
+                    self.startPlayback(requestedPosition:start,autoplay:self.playWhenReady)
+                    return
+                }
                 // A failed candidate never owns the current receiver session.
                 // Restore the generation and timeline as well as the UI, or
                 // old receiver updates and the next selection remain blocked.
@@ -1346,7 +1365,7 @@ import AVFAudio
         guard streamRequests.accepts(stream) else { throw CancellationError() }
     }
     private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true) {
-        PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay)])
+        PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay),"mode":urlOverride == nil ? "direct":nativeEngine?.progressiveCaptions != nil ? "hls":"buffered"])
         guard let prepared else { return }
         guard let client, GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
             castConnectionLost()
@@ -1775,6 +1794,12 @@ import AVFAudio
     }
     private func applySubtitleTiming(rebuildWindow:Bool = false) {
         if captionIsIndependent{syncIndependentCaptions();return}
+        if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle,loadedSubtitle==selectedSubtitle,let engine=nativeEngine {
+            guard hasLoaded,!loading,!checkingStream,lastAppliedSubtitleDelay != subtitleDelay else{return}
+            engine.setBurnedSubtitleDelay(subtitleDelay)
+            lastAppliedSubtitleDelay=subtitleDelay
+            return
+        }
         if nativeEngine?.progressiveCaptions != nil,loadedSubtitle==selectedSubtitle {
             guard hasLoaded,!loading,!checkingStream,lastAppliedSubtitleDelay != subtitleDelay else{return}
             if rebuildWindow {
@@ -1916,7 +1941,8 @@ import AVFAudio
         return true
     }
     func selectSubtitle(_ key:String) {
-        let selected = key == extractedCaptionKey && extractedCaptionText != nil ? "embedded" : key
+        let preferInPicture = progressiveCaptionFailed || !CastReceiverVideoProfile(modelName:castSession?.device.modelName).supportsProgressiveCaptions
+        let selected = !preferInPicture && key == extractedCaptionKey && extractedCaptionText != nil ? "embedded" : key
         guard selected != selectedSubtitle else { return }
         selectedSubtitle = selected
         subtitlePlaybackWarning = nil
@@ -1971,7 +1997,7 @@ import AVFAudio
             syncIndependentCaptions(); return
         }
         if !captionIsIndependent, selectedEmbeddedText {
-            if let prepared,progressiveCaptionTrack(in:prepared) != nil {load(preservePosition:true)}
+            if usesStreamingTextOverlay || prepared.map({progressiveCaptionTrack(in:$0) != nil}) == true {load(preservePosition:true)}
             else {beginEmbeddedTextPreparation()}
             return
         }
@@ -1979,6 +2005,7 @@ import AVFAudio
     }
     private func progressiveCaptionTrack(in media:RDPreparedMedia) -> (ordinal:Int,track:RDTrack)? {
         guard !progressiveCaptionFailed,!captionIsIndependent,selectedEmbeddedText,
+              CastReceiverVideoProfile(modelName:castSession?.device.modelName).supportsProgressiveCaptions,
               abs(subtitleDelay)<=3,
               let video=media.video,
               CastReceiverVideoProfile(modelName:castSession?.device.modelName).canCopy(video),
@@ -1988,6 +2015,12 @@ import AVFAudio
         guard ["subt","srt","subrip","ssa","ass","utf8"].contains(track.codec.lowercased()),
               completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:track.key))==nil else{return nil}
         return (ordinal,track)
+    }
+    private var usesStreamingTextOverlay:Bool {
+        guard !captionIsIndependent, selectedEmbeddedText, !streamingOverlayFailures.contains(selectedSubtitle),
+              let track=prepared?.subtitles.first(where:{$0.key==selectedSubtitle}),
+              ["subt","srt","subrip","ssa","ass","utf8"].contains(track.codec.lowercased()) else {return false}
+        return progressiveCaptionFailed || !CastReceiverVideoProfile(modelName:castSession?.device.modelName).supportsProgressiveCaptions
     }
     private var selectedEmbeddedText:Bool{
         guard selectedSubtitle.hasPrefix("vlc_"),let track=prepared?.subtitles.first(where:{$0.key==selectedSubtitle}) else{return false}
@@ -2234,6 +2267,7 @@ import AVFAudio
     @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true) -> Bool {
         guard prepared != nil,wantsPlayback else { return false }
         if nativeEngine?.progressiveCaptions != nil {progressiveCaptionFailed=true}
+        if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle {streamingOverlayFailures.insert(selectedSubtitle)}
         let alreadyPending=recovery.pending
         guard recovery.request() else {
             PlaybackDiagnostics.record(.recovery,["phase":"exhausted","attempt":String(recovery.attempts)])
@@ -2458,7 +2492,7 @@ import AVFAudio
         subtitleStyleWork?.cancel()
         directCaptureTask?.cancel(); directCaptureKey = nil; CastDirectControl.clear()
         capturePosition()
-        stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0; progressiveCaptionFailed=false
+        stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0; progressiveCaptionFailed=false;streamingOverlayFailures.removeAll()
         captionCache.removeAll(); captionFailures.removeAll()
         if let positionKey, lastGoodPosition > 0 { UserDefaults.standard.set(lastGoodPosition, forKey: positionKey) }
         positionKey = nil; lastPersistedPosition = nil; lastPositionSave = .distantPast
