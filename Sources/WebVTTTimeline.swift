@@ -96,6 +96,25 @@ enum SubtitleCalibration {
 enum WebVTTTimeline {
     private static let timing = #"^(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})\s+-->\s+(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})(.*)$"#
 
+    struct SegmentCue {
+        let start:Double
+        let end:Double
+        let block:String
+    }
+
+    static func segmentCues(_ source:String, delay:Double) throws -> [SegmentCue] {
+        let adjusted = try rebased(source,offset:0,delay:delay,droppingEmptyCues:true)
+        let stamp = try NSRegularExpression(pattern:timing)
+        return String(decoding:adjusted,as:UTF8.self).components(separatedBy:"\n\n").compactMap { block in
+            guard let line = block.split(separator:"\n").prefix(2).first(where:{$0.contains(" --> ")}) else { return nil }
+            let text = String(line) as NSString
+            guard let match = stamp.firstMatch(in:text as String,range:NSRange(location:0,length:text.length)),
+                  let start = seconds(text.substring(with:match.range(at:1))),
+                  let end = seconds(text.substring(with:match.range(at:2))) else { return nil }
+            return SegmentCue(start:start,end:end,block:block)
+        }
+    }
+
     /// Read the unshifted source cues. A previously applied delay must never
     /// be included in the timestamps used to calculate a new delay.
     static func phrases(_ source:String) throws -> [SubtitleCue] {

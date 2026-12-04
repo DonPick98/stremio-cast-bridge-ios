@@ -1,3 +1,37 @@
+# 0.8.3 (64) · Sottotitoli progressivi integrati
+
+La build 64 prova HLS con il ricevitore Google CC1AD845 per le tracce Matroska ASS/SSA e SRT compatibili. Il video resta in copia quando il profilo Chromecast lo consente. Il muxer FFmpeg produce i frammenti multimediali e un registro sottotitoli durante una singola lettura. Il server iOS pubblica solo intervalli completi, con WebVTT anche per le finestre senza battute. Le tracce già in cache, le altre combinazioni e gli errori HLS seguono il percorso precedente. Un salto riavvia l’elaborazione dalla posizione richiesta e la correzione manuale resta disponibile sulle battute già lette.
+
+La validazione iOS della build 64 avvia il produttore HLS usato dall’app e legge playlist e frammenti dal suo server HTTP locale. Per CB-005/028 e la candidata CB-033 resta il collaudo con Chromecast fisico.
+
+---
+
+# 2026-12-04 · Sottotitoli progressivi HLS e indice Matroska
+
+Lavoro su CB-005/028 e sulla candidata CB-033 da `3e6cf27`. Il parser indicizzato scarta oggi gli eventi di durata esplicitamente zero dopo aver verificato tutti i blocchi. Una durata assente o incoerente richiede ancora il ripiego FFmpeg. Alcuni muxer omettono la durata di una battuta di lunghezza zero. Il test iOS controlla in quel caso il documento recuperato da FFmpeg, senza attribuire il risultato al parser indicizzato.
+
+Il prototipo `Tests/ProgressiveHLSCaptionTests.mjs` usa un singolo processo FFmpeg e copia video e audio. Pubblica i segmenti WebVTT seguendo l’avanzamento della playlist video, comprese le finestre senza battute. In Chromium con hls.js, ASS e SRT senza `NUMBER_OF_FRAMES` hanno mostrato la prima battuta durante la lettura del file e la battuta corretta dopo un salto. Il test verifica anche che una ripartenza a 7,25 secondi conservi il fotogramma chiave a 7,00 secondi e una battuta al timestamp originale di 9,00 secondi. Il prototipo usa un input sintetico di 12 secondi con H.264, AAC e fotogrammi B e include una variante con fotogrammi chiave distanti cinque secondi. In un secondo campione di 130 secondi, il primo testo WebVTT e i primi due segmenti video erano disponibili dopo 1,86 secondi di lettura in tempo reale.
+
+Google Cast considera dinamiche le playlist senza `EXT-X-ENDLIST` e limita i salti durante lo streaming al materiale disponibile fino a tre durate di segmento dalla fine. Nella prova in Chromium il primo segmento WebVTT era pronto in 1,84–1,95 secondi, la prima battuta compariva in 2,68–2,75 secondi e la finestra iniziale di quattro segmenti era pronta in 3,86–3,95 secondi. I tempi osservati in Chromium non misurano il Chromecast. [Profilo HLS di Google Cast](https://developers.google.com/cast/docs/media/streaming_protocols)
+
+Su Apple Silicon, la build e l’avvio dell’app nel simulatore sono riusciti. Il FFmpeg incluso nell’app ha generato il primo segmento video HLS e la prima battuta WebVTT a 1,68 secondi, prima della fine della lettura. Passati il ripiego ASS, le sei prove delle finestre sottotitoli, la sincronizzazione, 35 scenari codec su 35, 10 controlli qualità su 10 e 65 secondi in background. Esito complessivo della suite negativo per un `CB204` nel quinto scenario esistente del proxy con una sorgente di prova HTTPS. Gli altri quattro scenari del proxy sono riusciti. La stessa sorgente ha restituito HTTP 206 da Linux. Il runner Intel ha usato un SDK precedente all’API `BGContinuedProcessingTask` già richiesta dall’app e si è fermato in compilazione. [Log Apple Silicon](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47307067271/job/144952698977)
+
+Il collaudo con il ricevitore Google CC1AD845 deve ancora confermare avvio, cambio traccia, salti oltre il materiale già pronto e continuità con iPhone bloccato. Il percorso HLS rimane nel collaudo e non è attivo nella riproduzione normale della build.
+
+---
+
+# 2026-12-04 · Collaudo dei sottotitoli integrati nella build 63
+
+Baseline `feat/subtitle-phrase-sync` a `3e6cf27`, Cast Bridge 0.8.2 (63). Rispetto al commit `88bcd68` dell’IPA cambia solo la documentazione. Lavoro collegato a CB-005 e CB-028 per estrazione e latenza, e alla candidata CB-033 per la visibilità sulla TV.
+
+- Su Linux il bundle JavaScript dell’app ha estratto due battute ASS e due SRT da un MKV con indice e conteggi coerenti. La prova di latenza del repository ha letto 328.074 byte su 8.389.226 e ha recuperato entrambe le battute ASS. Passati anche i 14 test del ricevitore sperimentale, separato dal ricevitore Google usato dalla build 63.
+- Lo stesso contenuto rimultiplexato senza `NUMBER_OF_FRAMES` ha riprodotto il rifiuto `count` su entrambe le tracce. Il demux FFmpeg locale ha recuperato testo e tempi originali. Una traccia ASS con una battuta di durata nulla ha riprodotto il rifiuto `coverage`. Il codice iOS assegna 120 secondi a FFmpeg. Il ripiego SRT via HTTP su Linux ha impiegato 0,10 secondi senza limite di banda e ha superato la soglia dei 120 secondi a 8 KiB/s con un file sintetico di 2.502.741 byte.
+- Il filtro FFmpeg usato per i sottotitoli grafici PGS ha impresso la seconda traccia nel video sintetico solo durante la battuta attesa, sia dall’inizio sia con un salto a 3,25 secondi. Controllo eseguito sui fotogrammi prodotti da FFmpeg su Linux.
+- Ripetuta con successo la [prova HTTP del server WebVTT](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/46205232924/attempts/2) per tutte le 21 varianti annunciate e i tempi calibrati. Se le frasi compaiono già in «Allinea da una frase», l’estrazione ha prodotto un documento. Per la candidata CB-033 rimane da verificare che il ricevitore Google attivi e mostri la traccia sulla TV, anche dopo un salto di posizione.
+- L’[app compilata e avviata nel simulatore iPhone](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/47297018314/job/144918961924) ha superato la verifica delle 42 varianti WebVTT prima del primo caricamento Cast e le prove di sovrimpressione testuale su H.264 e VP8. Il test di integrazione si è fermato con `Indexed captions: coverage` sul campione ASS con un evento a durata nulla. In quel punto il test chiama direttamente l’estrattore indicizzato e non percorre il ripiego FFmpeg usato dall’app. La matrice dei codec e il background previsti successivamente non sono stati completati in questa esecuzione. Il `TypeError` del verificatore video è successivo all’interruzione del test nativo, con la matrice assente dal resoconto.
+
+---
+
 # 0.8.2 (63) · Visibilità dei sottotitoli e calibrazione manuale
 
 FT-006 e segnalazione di regressione a partire dalla 62, candidata CB-033. Nell'interfaccia si legge il testo ma sulla TV non compare. Possibile incompatibilità del ricevitore standard con le tracce dichiarate prima che la risorsa esista. Si torna a registrare soltanto tracce testuali con un file o renderer pronto. I ritardi già registrati restano attivabili senza LOAD. Gli altri vengono preparati prima di ricaricare dalla posizione corrente. L'icona di ricarica nella schermata ripropone i sottotitoli alla TV. La causa precisa e la resa visiva richiedono una verifica sul Chromecast utilizzato.

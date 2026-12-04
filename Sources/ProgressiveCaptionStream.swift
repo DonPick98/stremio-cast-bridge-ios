@@ -1,0 +1,200 @@
+import Foundation
+
+/// Packages a selected Matroska text track alongside a single media reader.
+/// Only finished video fragments with a corresponding immutable WebVTT segment
+/// are advertised to the receiver.
+@MainActor final class ProgressiveCaptionStream {
+    private struct Segment {
+        let name:String
+        let duration:Double
+        let start:Double
+        var end:Double { start + duration }
+    }
+    private struct Published {
+        let segment:Segment
+        let text:String
+        let bytes:Int
+    }
+
+    private let directory:URL
+    private let server:CaptionHTTPServer
+    private let track:CaptionTrack
+    private let delay:Double
+    private let offset:Double
+    private var process:CaptionProcess?
+    private var monitor:Task<Void,Never>?
+    private var published:[Published] = []
+    private var firstSequence = 0
+    private var position = 0.0
+    private var document = "WEBVTT\n\n"
+    private var journalData = Data()
+    private var cues:[WebVTTTimeline.SegmentCue] = []
+    private var lastPlaylist = ""
+    private var retainedBytes = 0
+    private var tracksPublished = false
+    var onFailure:(() -> Void)?
+
+    init(localIP:String,peer:String,track:CaptionTrack,delay:Double,offset:Double) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CastHLS-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        self.directory=directory; self.track=track; self.delay=delay; self.offset=offset
+        server=CaptionHTTPServer(localIP:localIP,peer:peer,hlsDirectory:directory)
+    }
+
+    func start(input:URL,audioIndex:Int,copyAudio:Bool,hevc:Bool,bandwidth:Int) async throws -> URL {
+        guard input.isFileURL || (input.scheme == "https" && input.user == nil && input.password == nil) else { throw CaptionFailure.input }
+        let endpoint=try await server.start()
+        let codec = track.isASS ? "ass":"webvtt"
+        let journal = directory.appendingPathComponent("captions." + (track.isASS ? "ass":"vtt"))
+        let video = directory.appendingPathComponent("video.m3u8")
+        let outputs = "[select='v,a':f=hls:hls_time=1:hls_segment_type=fmp4:hls_playlist_type=event:hls_flags=temp_file+split_by_time]"+video.path
+            + "|[select=s:f=\(codec):flush_packets=1]"+journal.path
+        var args=["-hide_banner","-nostdin","-loglevel","error","-y","-re"]
+        if offset>0 {args += ["-ss",String(offset)]}
+        if !input.isFileURL {args += CaptionArguments.networkInputOptions}
+        args += ["-i",input.isFileURL ? input.path:input.absoluteString]
+        if offset>0 {args += ["-ss","0"]}
+        args += ["-map","0:v:0","-map","0:a:\(audioIndex)","-map","0:\(track.index)","-c:v","copy"]
+        if hevc {args += ["-tag:v","hvc1"]}
+        args += copyAudio ? ["-c:a","copy"]:["-c:a","aac","-ac","2","-b:a","192k"]
+        args += ["-c:s",track.isASS ? "copy":"webvtt","-max_interleave_delta","250000","-flush_packets","1","-f","tee",outputs]
+        let producer=try CaptionProcess(args)
+        process=producer
+        let started=ProcessInfo.processInfo.systemUptime
+        while true {
+            try Task.checkCancellation()
+            guard ProcessInfo.processInfo.systemUptime-started < 14 else { throw CaptionFailure.timeout }
+            let finished=producer.finished
+            if finished && !producer.successful {producer.recordFailure("caption_hls_start");throw CaptionFailure.process}
+            if try refresh(video:video,journal:journal,finished:finished) {break}
+            guard !finished else {throw CaptionFailure.empty}
+            try await Task.sleep(nanoseconds:150_000_000)
+        }
+        let language=SubtitleLanguage.code(track.language).filter {$0.isASCII && ($0.isLetter || $0 == "-")}
+        let master="""
+        #EXTM3U
+        #EXT-X-VERSION:7
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",NAME="Sottotitoli integrati",LANGUAGE="\(language.isEmpty ? "und":language)",AUTOSELECT=YES,DEFAULT=YES,URI="text.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=\(max(1_000_000,bandwidth)),SUBTITLES="text"
+        media.m3u8
+
+        """
+        try write(master,as:"master.m3u8")
+        monitor=Task { [weak self] in
+            do {
+                while !Task.isCancelled {
+                    try await Task.sleep(nanoseconds:250_000_000)
+                    guard let self,let process=self.process else {return}
+                    let finished=process.finished
+                    if finished && !process.successful {process.recordFailure("caption_hls_run");throw CaptionFailure.process}
+                    _ = try self.refresh(video:video,journal:journal,finished:finished)
+                    if finished {return}
+                }
+            } catch is CancellationError {} catch {
+                guard let self else {return}
+                self.onFailure?()
+            }
+        }
+        return endpoint.deletingLastPathComponent().appendingPathComponent("master.m3u8")
+    }
+
+    func update(position:Double) { if position.isFinite,position>=0 {self.position=max(self.position,position)} }
+
+    func phrases() throws -> [SubtitleCue] {
+        try WebVTTTimeline.phrases(document).map { SubtitleCue(id:$0.id,start:$0.start+offset,end:$0.end+offset,text:$0.text) }
+    }
+
+    func stop() {
+        monitor?.cancel();monitor=nil;server.stop();onFailure=nil
+        let directory=self.directory
+        if let process {process.stop(afterRelease:{try? FileManager.default.removeItem(at:directory)})}
+        else {try? FileManager.default.removeItem(at:directory)}
+        process=nil
+    }
+
+    private func refresh(video:URL,journal:URL,finished:Bool) throws -> Bool {
+        let journalLimit=1_048_576
+        if let size=try? journal.resourceValues(forKeys:[.fileSizeKey]).fileSize {
+            guard size<=journalLimit else {throw CaptionFailure.limit}
+            let bytes=try Data(contentsOf:journal)
+            if bytes != journalData {
+                let complete=bytes.lastIndex(of:10).map {Data(bytes[...$0])} ?? Data()
+                if track.isASS {
+                    if String(decoding:complete,as:UTF8.self).contains("\nDialogue:"),let normalized=try? SubtitleDocument.embeddedASS(complete) {
+                        document=normalized.text
+                    }
+                } else if complete.starts(with:Data("WEBVTT".utf8)) {
+                    document=String(decoding:complete,as:UTF8.self)
+                }
+                cues=try WebVTTTimeline.segmentCues(document,delay:delay)
+                journalData=bytes
+                for item in published where render(item.segment) != item.text {throw CaptionFailure.document}
+            }
+        }
+        guard let playlist=try? String(contentsOf:video,encoding:.utf8) else {return false}
+        guard playlist.utf8.count<=1_048_576 else {throw CaptionFailure.limit}
+        let lines=playlist.components(separatedBy:"\n")
+        guard let durationLine=lines.first(where:{$0.hasPrefix("#EXT-X-TARGETDURATION:")}),
+              let target=Int(durationLine.dropFirst("#EXT-X-TARGETDURATION:".count)), target>0 else {throw CaptionFailure.document}
+        var segments:[Segment]=[]
+        var start=0.0
+        for index in lines.indices.dropLast() where lines[index].hasPrefix("#EXTINF:") {
+            let name=lines[index+1]
+            guard name.range(of:#"^video[0-9]+\.m4s$"#,options:.regularExpression) != nil,
+                  let field=lines[index].dropFirst(8).split(separator:",",maxSplits:1).first,
+                  let duration=Double(field),duration.isFinite,duration>0 else {throw CaptionFailure.document}
+            segments.append(Segment(name:name,duration:duration,start:start));start += duration
+        }
+        // Keep a complete fragment ahead of the published caption track. A
+        // negative adjustment also needs to read future cues before publishing.
+        let ready=finished ? segments.count:segments.dropLast().prefix(while:{$0.end + max(0,-delay) <= start}).count
+        let next=firstSequence+published.count
+        guard next<=ready else {throw CaptionFailure.document}
+        if ready>next {
+            for index in next..<ready {
+                let segment=segments[index]
+                let text=render(segment)
+                let size=try directory.appendingPathComponent(segment.name).resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+                guard (1...32*1024*1024).contains(size) else {throw CaptionFailure.limit}
+                try write(text,as:"cue\(index).vtt")
+                published.append(Published(segment:segment,text:text,bytes:size));retainedBytes += size
+            }
+        }
+        // App seeks rebuild from the original source. Leave older fragments
+        // available long enough for a receiver request already in flight.
+        let remove=published.prefix(while:{$0.segment.end < position-30}).count
+        if remove>0 {
+            for (index,item) in published.prefix(remove).enumerated() {
+                retainedBytes -= item.bytes
+                try? FileManager.default.removeItem(at:directory.appendingPathComponent(item.segment.name))
+                try? FileManager.default.removeItem(at:directory.appendingPathComponent("cue\(firstSequence+index).vtt"))
+            }
+            published.removeFirst(remove);firstSequence += remove
+        }
+        guard retainedBytes <= 256*1024*1024 else {throw CaptionFailure.limit}
+        guard !published.isEmpty else {return false}
+        let span=(published.last?.segment.end ?? 0)-(published.first?.segment.start ?? 0)
+        tracksPublished = tracksPublished || finished || span >= Double(4*target)-0.02
+        guard tracksPublished else {return false}
+        let key="\(firstSequence):\(published.count):\(target):\(finished)"
+        if key != lastPlaylist {
+            let prefix="#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:\(target)\n#EXT-X-MEDIA-SEQUENCE:\(firstSequence)\n"
+            let suffix=finished ? "#EXT-X-ENDLIST\n":""
+            let media=published.map {"#EXTINF:\($0.segment.duration),\n\($0.segment.name)\n"}.joined()
+            let text=published.enumerated().map {"#EXTINF:\($0.element.segment.duration),\ncue\(firstSequence+$0.offset).vtt\n"}.joined()
+            try write(prefix+text+suffix,as:"text.m3u8")
+            try write(prefix+"#EXT-X-MAP:URI=\"init.mp4\"\n"+media+suffix,as:"media.m3u8")
+            lastPlaylist=key
+        }
+        return true
+    }
+
+    private func render(_ segment:Segment) -> String {
+        let text=cues.filter {$0.start<segment.end && $0.end>segment.start}.map(\.block).joined(separator:"\n\n")
+        return "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n"+text+"\n\n"
+    }
+
+    private func write(_ value:String,as name:String) throws {
+        try Data(value.utf8).write(to:directory.appendingPathComponent(name),options:.atomic)
+    }
+}

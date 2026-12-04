@@ -343,6 +343,7 @@ import AVFAudio
     private var receiverClock=ReceiverPlaybackClock()
     private var streamOffset: Double { receiverClock.offset }
     private var forceLocalPlayback = false
+    private var progressiveCaptionFailed = false
     private var localFallbackLevel = 0
     private var nativeEngineGeneration:UUID?
     private var commandRequest: GCKRequest?
@@ -675,6 +676,7 @@ import AVFAudio
             if loadPending && loadAccepted && !playWhenReady && status.playerState == .playing { _ = client.pause() }
             if status.playerState != .buffering { bufferingSince = nil }
             let observed = client.approximateStreamPosition() + streamOffset
+            nativeEngine?.progressiveCaptions?.update(position:status.streamPosition)
             let ready = (status.playerState == .playing && (!loadPending || playWhenReady)) || (status.playerState == .paused && (!loadPending || !playWhenReady))
             // A transient PLAYING acknowledgement at time zero is not proof
             // that video has started. Keep the timeout armed until real media
@@ -733,6 +735,7 @@ import AVFAudio
             } else if status.playerState == .idle && currentLoad && status.idleReason == .error {
                 loadPending = false; loading = false; loadTimeout?.cancel(); loadRequest = nil
                 hasLoaded=false
+                if nativeEngine?.progressiveCaptions != nil, recoverPlayback(allowVideoConversion:false) {return}
                 if advanceAutoplaySource(){return}
                 if recoverPlayback(allowVideoConversion:false) { return }
                 message = "La riproduzione si è interrotta. Riprova: la posizione è conservata."
@@ -1074,7 +1077,8 @@ import AVFAudio
         if requestedPosition == nil, timeline.target == nil, timeline.queuedTarget == nil, applyLoadedSubtitleTrack() { return }
         // Prepare standard WebVTT independently. A pending or failed text
         // extraction must never force a video conversion or delay its start.
-        if !captionIsIndependent,selectedEmbeddedText,!attemptedEmbeddedCaptions.contains(selectedSubtitle){beginEmbeddedTextPreparation()}
+        let hlsTrack = progressiveCaptionTrack(in:prepared)
+        if hlsTrack==nil,!captionIsIndependent,selectedEmbeddedText,!attemptedEmbeddedCaptions.contains(selectedSubtitle){beginEmbeddedTextPreparation()}
         capturePosition()
         let requested = timeline.consumeQueued() ?? requestedPosition
         let audio = selectedAudio, subtitle = selectedSubtitle
@@ -1088,7 +1092,7 @@ import AVFAudio
         PlaybackDiagnostics.record(.prepare,["phase":"route_plan","kind":receiverProfile.rawValue,
                                             "copyAudio":String(prepared.audio.first(where:{$0.key==audio})?.canCopyForCast == true),
                                             "codec":prepared.video?.codec ?? "unknown"])
-        let needsLocal = DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:mediaCORS[prepared.directURL])
+        let needsLocal = hlsTrack != nil || DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:mediaCORS[prepared.directURL])
         if !needsLocal {
             if textSelected { prepareDirectCaption() }
             // Preparing text must not reload an already playing direct movie.
@@ -1114,7 +1118,7 @@ import AVFAudio
         let requiredCaption = separateCaption ? nil:subtitle == "external" ? 1 : subtitle == "embedded" ? 2 : nil
         let delay = subtitleDelay
         let timeScale = subtitleTimeScale
-        if requested == nil, hasLoaded, ownsCurrentMedia, selection == nativeSelection, let engine = nativeEngine, engine.running, let url = engine.streamURL, requiredCaption == nil || engine.captionURLs[requiredCaption!] != nil {
+        if requested == nil, hasLoaded, ownsCurrentMedia, selection == nativeSelection, let engine = nativeEngine, engine.running, engine.progressiveCaptions == nil, let url = engine.streamURL, requiredCaption == nil || engine.captionURLs[requiredCaption!] != nil {
             sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:playWhenReady)
             return
         }
@@ -1150,6 +1154,48 @@ import AVFAudio
             defer {background.end()}
             do {
                 guard let self else { return }
+                if let hlsTrack,let video=prepared.video {
+                    let engine=EmbeddedMediaEngine()
+                    do {
+                        let catalog=try await CaptionExtractor.catalog(prepared.directURL)
+                        try self.validateStream(source:sourceToken,stream:streamToken)
+                        let track=try catalog.selected(ordinal:hlsTrack.ordinal,vlcID:Int(subtitle.dropFirst(4)),language:hlsTrack.track.language,codec:hlsTrack.track.codec)
+                        let audioIndex=prepared.audio.firstIndex(where:{$0.key==audio}) ?? 0
+                        let audioTrack=prepared.audio.first(where:{$0.key==audio})
+                        let copyAudio=audioTrack?.codec.lowercased()=="aac" && audioTrack?.canCopyForCast==true
+                        let url=try await engine.startProgressiveCaptions(input:prepared.directURL,deviceIP:host,start:start,video:video,audioIndex:audioIndex,copyAudio:copyAudio,track:track,delay:delay)
+                        try self.validateStream(source:sourceToken,stream:streamToken)
+                        guard self.selectedAudio==audio,self.selectedSubtitle==subtitle,self.subtitleDelay==delay else {throw CaptionFailure.cancelled}
+                        if let latest=self.timeline.queuedTarget,abs(latest-start)>0.001 {
+                            engine.stop();self.checkingStream=false;self.loading=false
+                            self.timeline.cancelActive();self.seekRebuildPending=true;self.flushQueuedSeek();return
+                        }
+                        self.nativeEngine?.stop();self.nativeEngine=engine
+                        self.nativeEngineGeneration=streamToken;self.nativeSelection=selection
+                        self.localProcessing=true;self.compatibilityMode=true;CastActivityCommands.usesLocalStream=true
+                        self.processingDetail="Video originale · sottotitoli progressivi"
+                        self.subtitleIssue=nil;self.subtitlePlaybackWarning=nil
+                        engine.onFailure={ [weak self,weak engine] _ in
+                            guard let self,let engine,self.nativeEngine===engine,!self.checkingStream else{return}
+                            self.clearLoadRequest()
+                            if !self.recoverPlayback(allowVideoConversion:false) {self.playbackIssue="Il flusso HLS si è interrotto. La posizione è conservata."}
+                        }
+                        self.lastGoodPosition=start;self.position=start
+                        self.checkingStream=false;self.loading=false
+                        self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady)
+                        return
+                    } catch {
+                        engine.stop()
+                        try self.validateStream(source:sourceToken,stream:streamToken)
+                        if self.selectedAudio != audio || self.selectedSubtitle != subtitle || self.subtitleDelay != delay {
+                            self.checkingStream=false;self.loading=false
+                            self.startPlayback(requestedPosition:start,autoplay:self.playWhenReady);return
+                        }
+                        self.progressiveCaptionFailed=true
+                        PlaybackDiagnostics.record(.tracks,["phase":"caption_hls_fallback"])
+                        if !self.attemptedEmbeddedCaptions.contains(subtitle) {self.beginEmbeddedTextPreparation()}
+                    }
+                }
                 var captions: [Int:String] = [:]
                 for (id,url) in [(1,selection.external),(2,selection.extracted)] {
                     if id == requiredCaption {
@@ -1312,6 +1358,7 @@ import AVFAudio
         // the old engine. Reading it again here would lose the old stream offset.
         do {
             let url = urlOverride ?? prepared.directURL
+            let hls = urlOverride != nil && nativeEngine?.progressiveCaptions != nil
             let loadOffset=urlOverride == nil ? 0:(nativeEngine?.offset ?? 0)
             let directURLs = directCaptionReady || selectedSubtitle == "none" ? standardCaptions.urls : [:]
             let captions:[Int:URL] = captionIsIndependent ? [:]:urlOverride != nil ? (nativeEngine?.captionURLs ?? [:]) : directURLs
@@ -1335,8 +1382,12 @@ import AVFAudio
             if hasLoaded && ownsCurrentMedia && loadedSignature == signature && loadedSubtitle == selectedSubtitle { return }
             let info = GCKMediaInformationBuilder(contentURL:url)
             info.contentID = url.absoluteString
-            if prepared.duration > 0 { info.streamDuration = max(1,prepared.duration-loadOffset) }
-            info.streamType = .buffered
+            if !hls && prepared.duration > 0 { info.streamDuration = max(1,prepared.duration-loadOffset) }
+            info.streamType = hls ? .live:.buffered
+            if hls {
+                if let format=GCKHLSVideoSegmentFormat(rawValue:2){info.hlsVideoSegmentFormat=format}
+                if let format=GCKHLSSegmentFormat(rawValue:7){info.hlsSegmentFormat=format}
+            }
             info.contentType = contentTypeOverride ?? prepared.directContentType
             let metadata = GCKMediaMetadata(metadataType:.movie)
             metadata.setString(displayTitle, forKey:kGCKMetadataKeyTitle)
@@ -1365,8 +1416,10 @@ import AVFAudio
                 }
             }
             let registeredActiveID = activeID.flatMap { registeredCaptions[$0] == nil ? nil : $0 }
-            info.mediaTracks = textTracks
-            load.activeTrackIDs = registeredActiveID.map{[NSNumber(value:$0)]} ?? []
+            if !hls {
+                info.mediaTracks = textTracks
+                load.activeTrackIDs = registeredActiveID.map{[NSNumber(value:$0)]} ?? []
+            }
             load.mediaInformation = info.build()
             if urlOverride != nil { load.startTime = 0 }
             else if preservePosition || lastGoodPosition > 0 { load.startTime = max(0, lastGoodPosition) }
@@ -1412,6 +1465,7 @@ import AVFAudio
                 self.castConnectionLost(); return
             }
             self.clearLoadRequest()
+            if self.nativeEngine?.progressiveCaptions != nil,self.recoverPlayback(allowVideoConversion:false){return}
             if self.advanceAutoplaySource() || self.recoverPlayback(allowVideoConversion:false) { return }
             self.message = "La TV non ha avviato il video dopo l’adattamento automatico. La posizione è conservata."
             self.playbackIssue = "La TV non ha avviato il flusso dopo l’adattamento automatico. La posizione è conservata."
@@ -1668,6 +1722,11 @@ import AVFAudio
             else { throw SubtitleFetchError.format }
         } else if selectedEmbeddedText, let prepared,
                   let ordinal = prepared.subtitles.firstIndex(where:{$0.key == selectedSubtitle}) {
+            if loadedSubtitle == selectedSubtitle, let stream=nativeEngine?.progressiveCaptions {
+                let available=try stream.phrases()
+                if !available.isEmpty {return available}
+                throw SubtitleFetchError.format
+            }
             let track = prepared.subtitles[ordinal]
             if let embeddedCaptionTask { await embeddedCaptionTask.value }
             try Task.checkCancellation()
@@ -1716,6 +1775,13 @@ import AVFAudio
     }
     private func applySubtitleTiming(rebuildWindow:Bool = false) {
         if captionIsIndependent{syncIndependentCaptions();return}
+        if nativeEngine?.progressiveCaptions != nil,loadedSubtitle==selectedSubtitle {
+            guard hasLoaded,!loading,!checkingStream,lastAppliedSubtitleDelay != subtitleDelay else{return}
+            if rebuildWindow {
+                capturePosition();startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
+            } else {scheduleSubtitleWindowUpdate()}
+            return
+        }
         if selectedEmbeddedText{
             guard hasLoaded,!loading,!checkingStream,embeddedCaptionTask == nil,extractedCaptionKey == selectedSubtitle,extractedCaptionText != nil else{return}
             applyReadyEmbeddedCaption();return
@@ -1806,6 +1872,9 @@ import AVFAudio
     /// its URL, issue LOAD or touch the timeline for a text caption toggle.
     private func applyLoadedSubtitleTrack() -> Bool {
         guard subtitleRequest == nil else { return false }
+        if nativeEngine?.progressiveCaptions != nil {
+            return hasLoaded && ownsCurrentMedia && loadedAudioKey==selectedAudio && loadedSubtitle==selectedSubtitle && lastAppliedSubtitleDelay==subtitleDelay
+        }
         if hasLoaded,ownsCurrentMedia,!localProcessing,!forceLocalPlayback,let client,let prepared,loadedSourceInput==prepared.directURL,loadedAudioKey==selectedAudio,mediaCORS[prepared.directURL] != false || selectedSubtitle=="none"{
             let ids:[NSNumber]
             if selectedSubtitle=="none"{ids=[]}
@@ -1901,8 +1970,24 @@ import AVFAudio
         if captionIsIndependent, nativeSelection?.subtitle == nil || nativeSelection?.subtitle == "none" {
             syncIndependentCaptions(); return
         }
-        if !captionIsIndependent, selectedEmbeddedText { beginEmbeddedTextPreparation(); return }
+        if !captionIsIndependent, selectedEmbeddedText {
+            if let prepared,progressiveCaptionTrack(in:prepared) != nil {load(preservePosition:true)}
+            else {beginEmbeddedTextPreparation()}
+            return
+        }
         load(preservePosition:true)
+    }
+    private func progressiveCaptionTrack(in media:RDPreparedMedia) -> (ordinal:Int,track:RDTrack)? {
+        guard !progressiveCaptionFailed,!captionIsIndependent,selectedEmbeddedText,
+              abs(subtitleDelay)<=3,
+              let video=media.video,
+              CastReceiverVideoProfile(modelName:castSession?.device.modelName).canCopy(video),
+              video.isH264 || video.isHEVC,
+              let ordinal=media.subtitles.firstIndex(where:{$0.key==selectedSubtitle}) else{return nil}
+        let track=media.subtitles[ordinal]
+        guard ["subt","srt","subrip","ssa","ass","utf8"].contains(track.codec.lowercased()),
+              completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:track.key))==nil else{return nil}
+        return (ordinal,track)
     }
     private var selectedEmbeddedText:Bool{
         guard selectedSubtitle.hasPrefix("vlc_"),let track=prepared?.subtitles.first(where:{$0.key==selectedSubtitle}) else{return false}
@@ -2148,6 +2233,7 @@ import AVFAudio
     }
     @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true) -> Bool {
         guard prepared != nil,wantsPlayback else { return false }
+        if nativeEngine?.progressiveCaptions != nil {progressiveCaptionFailed=true}
         let alreadyPending=recovery.pending
         guard recovery.request() else {
             PlaybackDiagnostics.record(.recovery,["phase":"exhausted","attempt":String(recovery.attempts)])
@@ -2209,6 +2295,7 @@ import AVFAudio
                 loadRequest = nil; castConnectionLost(); return
             }
             clearLoadRequest()
+            if nativeEngine?.progressiveCaptions != nil,recoverPlayback(allowVideoConversion:false){return}
             if advanceAutoplaySource() || recoverPlayback(allowVideoConversion:false) { return }
             message = "Errore Cast \(error.code): il formato non è stato riprodotto dopo l’adattamento automatico."
             playbackIssue = message; updateActivity(status:"Apri l’app per riprovare")
@@ -2371,7 +2458,7 @@ import AVFAudio
         subtitleStyleWork?.cancel()
         directCaptureTask?.cancel(); directCaptureKey = nil; CastDirectControl.clear()
         capturePosition()
-        stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0
+        stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0; progressiveCaptionFailed=false
         captionCache.removeAll(); captionFailures.removeAll()
         if let positionKey, lastGoodPosition > 0 { UserDefaults.standard.set(lastGoodPosition, forKey: positionKey) }
         positionKey = nil; lastPersistedPosition = nil; lastPositionSave = .distantPast

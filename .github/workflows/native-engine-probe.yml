@@ -43,6 +43,7 @@ jobs:
           command -v ffmpeg || brew install ffmpeg
           node Tests/DecoderTrialVerifierTests.mjs
           node Tests/FrameIdentityTests.mjs
+          node Tests/ProgressiveHLSCaptionTests.mjs
           node Tests/make-codec-matrix.mjs "$RUNNER_TEMP/codec-matrix"
           cp Tests/Fixtures/captions-degenerate.ass "$RUNNER_TEMP/codec-matrix/caption-degenerate.ass"
           node Tests/VideoQualityAuditTests.mjs

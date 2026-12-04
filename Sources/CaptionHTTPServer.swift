@@ -6,6 +6,7 @@ import Network
 final class CaptionHTTPServer: @unchecked Sendable {
     private let queue = DispatchQueue(label:"app.castbridge.caption-http")
     private let localIP:String, peer:String
+    private let hlsDirectory:URL?
     private let token = UUID().uuidString.replacingOccurrences(of:"-",with:"")
     private var listener:NWListener?
     private var opening:CheckedContinuation<URL,Error>?
@@ -16,7 +17,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
     private var stateEpoch = ""
     private var port:UInt16 = 0
     var onPosition:(@Sendable (String,Double,Bool)->Void)?
-    init(localIP:String,peer:String){self.localIP=localIP;self.peer=peer}
+    init(localIP:String,peer:String,hlsDirectory:URL?=nil){self.localIP=localIP;self.peer=peer;self.hlsDirectory=hlsDirectory}
     var prefix:String { "/captions/\(token)/" }
     func start() async throws -> URL {
         guard (CastWire.localIPv4(localIP) && CastWire.localIPv4(peer)) || (localIP == "127.0.0.1" && peer == "127.0.0.1") else { throw CaptionFailure.network }
@@ -76,6 +77,10 @@ final class CaptionHTTPServer: @unchecked Sendable {
                 let parts=line.split(separator:" ");guard parts.count == 3, ["GET","HEAD","OPTIONS"].contains(String(parts[0])),parts[1].hasPrefix(self.prefix),
                     let url=URLComponents(string:"http://local"+parts[1]) else {self.reply(id,status:404);return}
                 if parts[0] == "OPTIONS" {self.reply(id,status:204);return}
+                if let directory=self.hlsDirectory {
+                    let name=String(url.path.dropFirst(self.prefix.count))
+                    self.serveHLS(id,directory:directory,name:name,head:parts[0] == "HEAD");return
+                }
                 if url.path == self.prefix+"state" {
                     let values=Dictionary(url.queryItems?.map{($0.name,$0.value ?? "")} ?? [],uniquingKeysWith:{_,last in last})
                     guard values["epoch"] == self.stateEpoch else {self.reply(id,status:410);return}
@@ -88,6 +93,16 @@ final class CaptionHTTPServer: @unchecked Sendable {
                 self.reply(id,status:200,type:asset.1,body:asset.0,head:parts[0] == "HEAD")
             }else if done || error != nil{self.close(id)}else{self.read(connection,id:id,buffer:buffer)}
         }
+    }
+    private func serveHLS(_ id:UUID,directory:URL,name:String,head:Bool) {
+        guard name.range(of:#"^(master|media|text)\.m3u8$|^init\.mp4$|^video[0-9]+\.m4s$|^cue[0-9]+\.vtt$"#,options:.regularExpression) != nil else {
+            reply(id,status:404);return
+        }
+        let url=directory.appendingPathComponent(name)
+        guard let size=try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=32*1024*1024,
+              let data=try? Data(contentsOf:url,options:.mappedIfSafe) else {reply(id,status:404);return}
+        let type=name.hasSuffix(".m3u8") ? "application/vnd.apple.mpegurl":name.hasSuffix(".vtt") ? "text/vtt; charset=utf-8":"video/mp4"
+        reply(id,status:200,type:type,body:data,head:head)
     }
     private func reply(_ id:UUID,status:Int,type:String="text/plain",body:Data=Data(),head:Bool=false){
         guard let connection=connections[id] else{return}

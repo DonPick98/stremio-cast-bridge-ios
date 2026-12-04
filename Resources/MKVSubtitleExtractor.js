@@ -1714,7 +1714,7 @@ exports.assembleVtt=assembleVtt;
 },
 "bridge.ts":function(require,exports){
 // Cast Bridge adapter for mkv-subtitle-extractor, MIT (Shy), pinned in UPSTREAM.md.
-// Only complete, frame-count-verified indexed ASS/SSA tracks are accepted.
+// Only complete, frame-count-verified indexed text tracks are accepted.
 const {RangeReader}=require("src/io/range-reader.ts");
 const {parseSegment}=require("src/mkv/segment.ts");
 const {parseTracks}=require("src/mkv/tracks.ts");
@@ -1792,13 +1792,15 @@ async function indexedText(url       ,ordinal       ,language       ,format     
   await Promise.all(Array.from({length:Math.min(4,positions.length)},verifyHeaders));
   const blocks=await readTargetedBlocks(reader,seg.segmentDataOffset,cues,new Set([chosen.trackNumber]),seg.info.timestampScale,4,undefined,headerSizes);
   if(blocks.length!==expected||blocks.some(b=>!Number.isFinite(b.timestampMs)||b.timestampMs<0))throw Error('blocks_'+expected+'_'+blocks.length);
-  // A count match does not prove that the last cue is readable. An unknown
-  // end must fall back to FFmpeg instead of returning a partial document.
-  if(blocks.some(b=>!Number.isFinite(b.durationMs)||b.durationMs <=0))throw Error('coverage');
-  const output=format==='ass'?assembleAss(chosen,blocks):assembleVtt(chosen,blocks);
+  // An unspecified end still requires FFmpeg. An explicit zero duration is
+  // an empty interval and can be discarded after every indexed block is verified.
+  if(blocks.some(b=>b.durationMs===undefined||!Number.isFinite(b.durationMs)||b.durationMs<0))throw Error('coverage');
+  const visible=blocks.filter(b=>b.durationMs!==0);
+  if(!visible.length)throw Error('coverage');
+  const output=format==='ass'?assembleAss(chosen,visible):assembleVtt(chosen,visible);
   if(output.length>1048576)throw Error('limit');
   const text=new TextDecoder().decode(output);
-  if(format==='ass'&&text.split(/\r?\n/).filter(line=>line.startsWith('Dialogue:')).length!==expected)throw Error('coverage');
+  if(format==='ass'&&text.split(/\r?\n/).filter(line=>line.startsWith('Dialogue:')).length!==visible.length)throw Error('coverage');
   return {text,frames:expected,bytes:reader.bytesDownloaded,requests:reader.requestCount};
 }
 

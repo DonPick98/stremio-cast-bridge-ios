@@ -46,6 +46,7 @@ enum EmbeddedMediaError: LocalizedError {
     private var audioRepair: AudioRepairPipe?
     private var rewindInput:RewindableInputStream?
     private var proxy: LocalStreamProxy?
+    private(set) var progressiveCaptions:ProgressiveCaptionStream?
     private let audioOwner = "engine-" + UUID().uuidString
     private var observers: [NSObjectProtocol] = []
     private(set) var streamURL: URL?
@@ -156,6 +157,22 @@ enum EmbeddedMediaError: LocalizedError {
         let mux = webm ? "avformat{mux=webm,options={live=1},reset-ts}" : "avformat{mux=mp4,options={movflags=frag_keyframe+empty_moov+default_base_moof},reset-ts}"
         let processing = conversion.isEmpty ? "" : "transcode{\(conversion)}:"
         return "#\(processing)std{access=\(access),mux=\(mux),dst=\(target)}"
+    }
+    func startProgressiveCaptions(input:URL,deviceIP:String,start:Double,video:VideoFormat,audioIndex:Int,copyAudio:Bool,track:CaptionTrack,delay:Double,selfTest:Bool=false) async throws -> URL {
+        guard selfTest || CastWire.localIPv4(deviceIP) else {throw EmbeddedMediaError.address}
+        let address=selfTest ? "127.0.0.1":try Self.localAddress(to:deviceIP)
+        offset=max(0,start)
+        let stream=try ProgressiveCaptionStream(localIP:address,peer:deviceIP,track:track,delay:delay,offset:offset)
+        progressiveCaptions=stream
+        contentType="application/x-mpegURL"
+        running=true;updateBackground()
+        do {
+            let url=try await stream.start(input:input,audioIndex:audioIndex,copyAudio:copyAudio,hevc:video.isHEVC,bandwidth:max(5_000_000,video.bitrate+384_000))
+            try Task.checkCancellation()
+            stream.onFailure={ [weak self] in self?.failProducer(allowVideoConversion:false) }
+            streamURL=url;startedStream=true
+            return url
+        } catch {stop();throw error}
     }
     func start(input:URL, deviceIP:String, start:Double, videoMode:VideoMode, audioID:Int?, subtitleID:Int?, style:SubtitleAppearance, copyAudio:Bool = false, repairAudio:Bool = false, audioIndex:Int = 0, subtitleIndex:Int? = nil, captions:[Int:String] = [:], subtitleDelay:Double = 0, captionTimeScale:Double = 1, video:VideoFormat? = nil, selfTest:Bool = false,bitmapSubtitle:Bool = false,audioCodec:String = "",subtitleTrack:RDTrack? = nil, expectsHEVC:Bool = false) async throws -> URL {
         guard selfTest || CastWire.localIPv4(deviceIP) else { throw EmbeddedMediaError.address }
@@ -380,6 +397,7 @@ enum EmbeddedMediaError: LocalizedError {
         CastAudioSession.shared.release(audioOwner)
         for observer in observers { NotificationCenter.default.removeObserver(observer) }; observers = []
         proxy?.stop(); proxy = nil; streamURL = nil
+        progressiveCaptions?.stop(); progressiveCaptions=nil
         rewindInput?.close(); rewindInput = nil
 #if CAST_ENGINE_TESTING
         testingStoppedRepair = audioRepair
