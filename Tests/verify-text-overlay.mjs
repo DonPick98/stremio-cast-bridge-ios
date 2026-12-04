@@ -20,12 +20,13 @@ const result={passed,timeline,pictures,audio,cleanup:state?.cleanup};
 return {...result,kind:key,audioEncoder:state?.audioEncoder};
 }
 const rows=[check('textOverlay','mp4'),check('textOverlayVP8','webm')];
-const cases=[['srt',false,'yellow'],['srt',true,'yellow'],['srt',true,'cyan'],['ass',true,'yellow'],['ass',true,'cyan']];
-const streaming=cases.map(([codec,normalized,color])=>{
- const name=`${codec}-${normalized?'normalized':'original'}-${color}`;
+const cases=[['srt',false,'yellow',0],['srt',true,'yellow',0],['srt',true,'cyan',0],['ass',true,'yellow',0],['ass',true,'cyan',0],['srt',true,'yellow',1.5]];
+const streaming=cases.map(([codec,normalized,color,delay])=>{
+ const name=`${codec}-${normalized?'normalized':'original'}-${color}${delay?'-delayed':''}`;
  const file=path.join(root,`text-overlay-streaming-${name}.mp4`);
- const state=report.independentCaptions?.streamingTextOverlay?.find(row=>row.codec===codec&&row.normalized===normalized&&row.color===color);
- const pictures=[1,4,7].map(time=>{
+ const state=report.independentCaptions?.streamingTextOverlay?.find(row=>row.codec===codec&&row.normalized===normalized&&row.color===color&&row.delay===delay);
+ const times=delay?[3.5,5.5,7.7]:[1,4,7];
+ const pictures=times.map((time,index)=>{
   const width=1920,height=540;
   const r=spawnSync('ffmpeg',['-v','error','-ss',String(time),'-i',file,'-frames:v','1','-vf','crop=iw:ih/2:0:ih/2,format=rgb24','-f','rawvideo','pipe:1'],{maxBuffer:4*1024*1024});
   let firstRow=height,lastRow=-1,colored=0,bright=0,dark=0;
@@ -40,13 +41,13 @@ const streaming=cases.map(([codec,normalized,color])=>{
    colored++;
   }
   const glyphHeight=colored ? lastRow-firstRow+1 : 0;
-  const visible=time===4 ? colored>60&&colored>bright*0.5&&(color==='cyan'?dark>1000:dark<50) : bright<10&&dark<50;
+  const visible=index===1 ? colored>60&&colored>bright*0.5&&(color==='cyan'?dark>1000:dark<50) : bright<10&&dark<50;
   return {time,colored,bright,dark,glyphHeight,passed:r.status===0&&r.stdout?.length===width*height*3&&visible};
  });
- return {codec,normalized,color,pictures,passed:state?.passed===true&&pictures.every(picture=>picture.passed)};
+ return {codec,normalized,color,delay,pictures,passed:state?.passed===true&&pictures.every(picture=>picture.passed)};
 });
 const sizeChecks=['srt','ass'].map(codec=>{
- const size=color=>streaming.find(row=>row.codec===codec&&row.normalized&&row.color===color).pictures[1].glyphHeight;
+ const size=color=>streaming.find(row=>row.codec===codec&&row.normalized&&row.color===color&&row.delay===0).pictures[1].glyphHeight;
  const small=size('yellow'),large=size('cyan');
  return {codec,small,large,passed:small>0&&large>small*1.6};
 });

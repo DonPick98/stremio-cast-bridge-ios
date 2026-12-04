@@ -1,8 +1,10 @@
 # 0.8.6 (67) · Aspetto dei sottotitoli integrati
 
-CB-033, prova fisica positiva per la 66. Il tentativo VLC originale ha restituito `unsupported_vlc3` con header senza video. Il percorso FFmpeg seguito da VLC ha caricato il video sulla TV con sottotitoli sincronizzati durante la visione. La scadenza iOS in background è avvenuta dopo una pausa e resta distinta dalla resa dei sottotitoli.
+CB-033, prova fisica positiva per la 66. Il tentativo VLC originale ha restituito `unsupported_vlc3` con header senza video. Il percorso FFmpeg seguito da VLC ha caricato il video sulla TV e l’utente conferma che i sottotitoli si vedono. La scadenza iOS in background è avvenuta dopo una pausa e resta distinta dalla resa dei sottotitoli.
 
 CB-034 · La 66 mostra testo troppo grande e non rispetta le preferenze globali nella sovrimpressione sulla TV. La 67 imposta le preferenze sul renderer VLC e applica dimensione, colore, sfondo, contorno e carattere. ASS/SSA usa la traccia testuale convertita durante la lettura per applicare lo stile globale. Verifica prevista con SRT/ASS selezionati su MKV 1080p/E-AC-3 5.1, due stili e controllo prima, durante e dopo la battuta su simulatore. Resta la prova su Chromecast reale.
+
+Le variazioni rapide dell’aspetto si accumulano e vengono applicate dopo LOAD/seek per evitare di ricreare lo stesso flusso. Il ritardo manuale della sovrimpressione usa un unico riavvio dalla posizione corrente dopo il debounce, perché i fotogrammi già in coda contengono il vecchio ritardo. Il collaudo aggiunge un SRT con ritardo di 1,5 s dopo un salto.
 
 ---
 

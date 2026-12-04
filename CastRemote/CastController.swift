@@ -324,6 +324,7 @@ import AVFAudio
     private var directCaptureAttempt = Date.distantPast
     private var directCaptureAttemptKey: String?
     private var subtitleStyleWork: Task<Void,Never>?
+    private var subtitleStylePending = false
     private var streamCheckTask: Task<Void,Never>?
     private var checkingStream = false
     private var nativeEngine: EmbeddedMediaEngine?
@@ -727,6 +728,7 @@ import AVFAudio
                 prepareDirectControls()
                 flushQueuedSeek()
                 applyPendingTrackChange()
+                applyPendingSubtitleAppearance()
                 applySubtitleTiming()
             } else if status.playerState == .buffering {
                 if bufferingSince == nil { bufferingSince = Date() }
@@ -1253,6 +1255,7 @@ import AVFAudio
                         guard self.prepared?.directURL == prepared.directURL, self.selectedAudio == audio, separateCaption ? self.captionIsIndependent:self.selectedSubtitle == subtitle,
                               separateCaption || (self.externalSubtitleURL == selection.external && self.subtitleIdentity == selection.captionIdentity),
                               requiredCaption.map({engine.captionID(kind:$0,delay:self.subtitleDelay,timeScale:self.subtitleTimeScale) != nil}) ?? true,
+                              !overlayText || self.subtitleDelay == delay,
                               burnedSubtitle == "none" || SubtitleAppearance.load() == appearance else {
                             engine.stop()
                             self.checkingStream = false; self.loading = false
@@ -1814,10 +1817,13 @@ import AVFAudio
     }
     private func applySubtitleTiming(rebuildWindow:Bool = false) {
         if captionIsIndependent{syncIndependentCaptions();return}
-        if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle,loadedSubtitle==selectedSubtitle,let engine=nativeEngine {
-            guard hasLoaded,!loading,!checkingStream,lastAppliedSubtitleDelay != subtitleDelay else{return}
-            engine.setBurnedSubtitleDelay(subtitleDelay)
-            lastAppliedSubtitleDelay=subtitleDelay
+        if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle,loadedSubtitle==selectedSubtitle {
+            guard hasLoaded,!loading,!checkingStream,ownsCurrentMedia,timeline.target==nil,timeline.queuedTarget==nil,
+                  lastAppliedSubtitleDelay != subtitleDelay else{return}
+            // Frames already sent to the receiver contain the old captions.
+            // Rebuild at the current clock so the new delay applies immediately.
+            if rebuildWindow { load(preservePosition:true) }
+            else { scheduleSubtitleWindowUpdate() }
             return
         }
         if nativeEngine?.progressiveCaptions != nil,loadedSubtitle==selectedSubtitle {
@@ -2170,14 +2176,25 @@ import AVFAudio
     }
     func applySubtitleAppearance() {
         if captionIsIndependent{syncIndependentCaptions();return}
+        subtitleStylePending = true
         subtitleStyleWork?.cancel()
         subtitleStyleWork = Task {
             try? await Task.sleep(nanoseconds:400_000_000)
-            guard !Task.isCancelled, ownsCurrentMedia, let client else { return }
-            if nativeSelection?.subtitle == selectedSubtitle, usesStreamingTextOverlay {
-                load(preservePosition:true); return
-            }
-            client.setTextTrackStyle(SubtitleAppearance.load().castStyle)
+            guard !Task.isCancelled else{return}
+            subtitleStyleWork = nil
+            applyPendingSubtitleAppearance()
+        }
+    }
+    private func applyPendingSubtitleAppearance() {
+        guard subtitleStylePending,subtitleStyleWork==nil,ownsCurrentMedia,let client,hasLoaded,
+              !loading,!loadPending,!checkingStream,subtitleRequest==nil,
+              timeline.target==nil,timeline.queuedTarget==nil else{return}
+        subtitleStylePending = false
+        let appearance=SubtitleAppearance.load()
+        if let nativeSelection,nativeSelection.subtitle==selectedSubtitle,usesStreamingTextOverlay {
+            if nativeSelection.appearance != appearance { load(preservePosition:true) }
+        } else {
+            client.setTextTrackStyle(appearance.castStyle)
         }
     }
     func seek(to value: Double) {
@@ -2517,7 +2534,7 @@ import AVFAudio
         seekDispatchTask?.cancel(); seekDispatchTask = nil
         seekIntent.cancel();seekRebuildPending=false
         streamCheckTask?.cancel(); streamCheckTask = nil; checkingStream = false; playbackIssue = nil
-        subtitleStyleWork?.cancel()
+        subtitleStyleWork?.cancel();subtitleStyleWork=nil;subtitleStylePending=false
         directCaptureTask?.cancel(); directCaptureKey = nil; CastDirectControl.clear()
         capturePosition()
         stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0; progressiveCaptionFailed=false;streamingOverlayFailures.removeAll()
