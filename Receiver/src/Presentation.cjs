@@ -11,7 +11,12 @@ class Presentation{
     if(format==='vtt'){
       const cues=text.trim()==='WEBVTT'?{times:[]}:await parser.parse(text);
       if(signal.aborted||serial!==this.serial)return;
-      if(this.ass){await this.ass.destroy();this.ass=null;}
+      if(this.ass){
+        // Detach before awaiting teardown so a newer selection owns its renderer.
+        const old=this.ass;this.ass=null;
+        await old.destroy();
+        if(signal.aborted||serial!==this.serial)return;
+      }
       this.cues=cues;this.format='vtt';this.index=null;this.track=track;return;
     }
     if(updating&&this.ass&&this.format==='ass'){
