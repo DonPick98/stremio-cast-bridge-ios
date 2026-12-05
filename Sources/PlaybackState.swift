@@ -102,6 +102,15 @@ struct PlaybackRecoveryState {
     mutating func reset() { pending = false; attempts = 0 }
 }
 
+/// Reconnecting without media is not evidence that the caption transport failed.
+enum CaptionRouteRecovery: Equatable {
+    case preserve, tryNormalized, trySeparateText
+    static func forInterruption(transportOnly:Bool, normalized:Bool)->Self {
+        if transportOnly { return .preserve }
+        return normalized ? .trySeparateText : .tryNormalized
+    }
+}
+
 struct CastReconnectSchedule {
     private var nextAttempt = 0
     private static let initialDelays: [TimeInterval] = [1, 2, 4, 8, 12]

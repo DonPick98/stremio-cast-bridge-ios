@@ -240,6 +240,13 @@ import Foundation
         precondition(rejoin.shouldRequest(now:136))
         precondition(rejoin.observe(now:142,fresh:false,matches:false,hasMedia:false,idle:true,stopped:false) == .wait)
 
+        // An empty status after a Cast reconnect must preserve both caption
+        // overlay paths. A later real media failure can still fall back.
+        precondition(CaptionRouteRecovery.forInterruption(transportOnly:true,normalized:false) == .preserve)
+        precondition(CaptionRouteRecovery.forInterruption(transportOnly:true,normalized:true) == .preserve)
+        precondition(CaptionRouteRecovery.forInterruption(transportOnly:false,normalized:false) == .tryNormalized)
+        precondition(CaptionRouteRecovery.forInterruption(transportOnly:false,normalized:true) == .trySeparateText)
+
         var reconnect = CastReconnectSchedule()
         let initialDelays = (0..<5).map { _ in reconnect.delay(foreground:false) }
         precondition(initialDelays == [1,2,4,8,12])

@@ -1,7 +1,7 @@
 name: Validate embedded iOS media engine
 on:
   push:
-    branches: [fix/background-battery-20261127, fix/cast-energy-background, native/embedded-media-engine, fix/playback-recovery-20261103, test/background-processing-20261104, fix/captions-background-20261105]
+    branches: [fix/castbridge-rejoin-captions-dec05, fix/background-battery-20261127, fix/cast-energy-background, native/embedded-media-engine, fix/playback-recovery-20261103, test/background-processing-20261104, fix/captions-background-20261105]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,10 +11,15 @@ concurrency:
   cancel-in-progress: false
 jobs:
   probe:
-    runs-on: macos-26
-    timeout-minutes: 30
+    runs-on: ${{ github.ref_name == 'fix/castbridge-rejoin-captions-dec05' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
+      - name: Select validated simulator toolchain
+        if: github.ref_name == 'fix/castbridge-rejoin-captions-dec05'
+        run: |
+          test -d /Applications/Xcode_26.3.app/Contents/Developer
+          echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
       - name: Test independent caption model and receiver
         run: |
           node Tests/IndexedCaptionTests.mjs "$RUNNER_TEMP/indexed-fixtures"
@@ -66,7 +71,7 @@ jobs:
           "$RUNNER_TEMP/resolver-tests"
           swiftc -parse-as-library Sources/PlayableStreamHeader.swift Sources/WebVTTTimeline.swift Sources/SubtitleDocument.swift Tests/WebVTTTimelineTests.swift -o "$RUNNER_TEMP/caption-timeline-tests"
           "$RUNNER_TEMP/caption-timeline-tests"
-      - name: Exercise native AC3 to AAC conversion
+      - name: Exercise native playback and capture media evidence
         run: |
           set -euo pipefail
           device=$(xcrun simctl list devices available -j | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=Object.values(JSON.parse(s).devices).flat().find(d=>d.name.startsWith("iPhone"));if(!a)process.exit(1);process.stdout.write(a.udid)})')
@@ -113,13 +118,7 @@ jobs:
               find "$data/Documents" -name 'caption-window-*' -exec cp '{}' native-engine-report/ \;
               collect_evidence
               cat native-engine-report/engine-validation.json
-              node Tests/verify-text-overlay.mjs native-engine-report "$RUNNER_TEMP/codec-matrix/caption-hevc-eac3.mkv"
-              node Tests/verify-decoder-trial.mjs native-engine-report "$RUNNER_TEMP/codec-matrix/caption-hevc-eac3.mkv"
               tail -n 50 "$data/Documents/stdio.log"
-              node Tests/verify-decoded-media.mjs native-engine-report Tests/CodecSamples/h264-ac3.mkv
-              node Tests/verify-overlay-seek.mjs native-engine-report "$RUNNER_TEMP/codec-matrix/caption-hevc-eac3.mkv"
-              node Tests/verify-video-quality.mjs native-engine-report
-              node -e 'const r=require("./native-engine-report/engine-validation.json");console.log(JSON.stringify(r));if(!r.passed)process.exit(1)'
               exit 0
             fi
             sleep 1
@@ -131,6 +130,19 @@ jobs:
           test ! -f "$data/Documents/stdio.log" || tail -n 80 "$data/Documents/stdio.log"
           xcrun simctl spawn "$device" log show --last 2m --style compact --predicate 'process == "CastRemote"' | tail -n 100
           exit 1
+      - name: Verify native decoded media independently
+        if: ${{ !cancelled() && hashFiles('native-engine-report/engine-validation.json') != '' }}
+        timeout-minutes: 18
+        run: |
+          status=0
+          reference="$RUNNER_TEMP/codec-matrix/caption-hevc-eac3.mkv"
+          node Tests/verify-text-overlay.mjs native-engine-report "$reference" || status=1
+          node Tests/verify-decoder-trial.mjs native-engine-report "$reference" || status=1
+          node Tests/verify-decoded-media.mjs native-engine-report Tests/CodecSamples/h264-ac3.mkv || status=1
+          node Tests/verify-overlay-seek.mjs native-engine-report "$reference" || status=1
+          node Tests/verify-video-quality.mjs native-engine-report || status=1
+          node -e 'const r=require("./native-engine-report/engine-validation.json");if(!r.passed)process.exit(1)' || status=1
+          exit "$status"
       - name: Upload native engine evidence
         if: always()
         uses: actions/upload-artifact@v7

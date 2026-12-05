@@ -624,7 +624,7 @@ import AVFAudio
                 }
                 if !checkingStream {
                     clearLoadRequest()
-                    if !recoverPlayback(allowVideoConversion:false,forceLocalOnDirectFailure:false) {
+                    if !recoverPlayback(allowVideoConversion:false,forceLocalOnDirectFailure:false,transportOnly:true) {
                         abandonDelivery()
                         message = "Il recupero automatico non è riuscito. Puoi riprovare dal punto conservato."
                         playbackIssue = message
@@ -1405,7 +1405,7 @@ import AVFAudio
         guard let prepared else { return }
         guard let client, GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
             castConnectionLost()
-            _ = recoverPlayback(allowVideoConversion:false,forceLocalOnDirectFailure:false)
+            _ = recoverPlayback(allowVideoConversion:false,forceLocalOnDirectFailure:false,transportOnly:true)
             return
         }
         guard !loadPending, subtitleRequest == nil else { return }
@@ -2320,13 +2320,15 @@ import AVFAudio
         standardCaptions.stop();loadedDirectCaptionURLs=[:];loadedDirectCaptionIdentity=""
         subtitleDownloadBusy=false
     }
-    @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true) -> Bool {
+    @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true, transportOnly:Bool = false) -> Bool {
         guard prepared != nil,wantsPlayback else { return false }
-        if nativeEngine?.progressiveCaptions != nil {progressiveCaptionFailed=true}
+        if !transportOnly,nativeEngine?.progressiveCaptions != nil {progressiveCaptionFailed=true}
         if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle,let engine=nativeEngine {
-            if engine.usesNormalizedOverlayInput {
+            switch CaptionRouteRecovery.forInterruption(transportOnly:transportOnly,normalized:engine.usesNormalizedOverlayInput) {
+            case .preserve: break
+            case .trySeparateText:
                 overlayNormalizedResult="receiver_error";streamingOverlayFailures.insert(selectedSubtitle)
-            } else {
+            case .tryNormalized:
                 overlayOriginalResult="receiver_error";normalizedOverlayTracks.insert(selectedSubtitle)
             }
         }
