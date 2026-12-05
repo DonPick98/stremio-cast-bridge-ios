@@ -17,8 +17,38 @@ import ObjectiveC
         let logger = VLCFileLogger(fileHandle:handle); logger.level = .debug
         player.libraryInstance.loggers = [logger]
     }
+    private static func rangeRecovery(documents:URL,port:UInt16) async {
+        var rows:[[String:Any]]=[]
+        for name in ["clean","fault"] {
+            let repair=AudioRepairPipe()
+            repair.testingAllowLoopbackSource=true
+            defer { repair.stop() }
+            do {
+                guard let url=URL(string:"http://127.0.0.1:\(port)/native-\(name).mkv") else {throw EmbeddedMediaError.encoder}
+                let output=try await repair.start(input:url,position:0,audioIndex:0,subtitleIndex:0,copyAudio:true)
+                let config=URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest=20;config.timeoutIntervalForResource=40
+                let session=URLSession(configuration:config)
+                defer {session.invalidateAndCancel()}
+                let (body,response)=try await session.data(from:output)
+                try body.write(to:documents.appendingPathComponent("repair-range-\(name).mkv"),options:.atomic)
+                let until=ProcessInfo.processInfo.systemUptime+3
+                while !repair.finished && ProcessInfo.processInfo.systemUptime<until {try await Task.sleep(nanoseconds:50_000_000)}
+                let ok=(response as? HTTPURLResponse)?.statusCode==200 && body.count>10_000_000 && repair.exitCode==0 && !repair.failed
+                rows.append(["name":name,"passed":ok,"bytes":body.count,"exit":Int(repair.exitCode ?? -1)])
+            } catch {
+                rows.append(["name":name,"passed":false,"error":String(describing:type(of:error))])
+            }
+        }
+        let file=documents.appendingPathComponent("repair-range-report.json")
+        if let data=try? JSONSerialization.data(withJSONObject:rows){try? data.write(to:file,options:.atomic)}
+    }
+
     static func run() async {
         let documents = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
+        if let value=ProcessInfo.processInfo.environment["CAST_ENGINE_RANGE_PORT"], let port=UInt16(value), port>0 {
+            await rangeRecovery(documents:documents,port:port)
+        }
         if ProcessInfo.processInfo.environment["CAST_ENGINE_SEEKTEST"]=="1" {
             await seekTrials(documents:documents);return
         }

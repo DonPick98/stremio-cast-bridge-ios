@@ -200,12 +200,15 @@ enum CaptionDocument {
     }
 }
 enum CaptionArguments {
-    // Finite files: reconnect only on transient failures, never at clean EOF.
-    // The process owner's deadline/cancellation still bounds the whole job.
-    static let networkInputOptions=["-rw_timeout","5000000","-tls_verify","1",
-        "-reconnect","1","-reconnect_on_network_error","1",
-        "-reconnect_on_http_error","408,500,502,503,504",
-        "-reconnect_streamed","1","-reconnect_delay_max","2"]
+    // A finite media file can resume only at its previous byte offset.
+    // Never re-open a non-seekable stream at zero or reconnect at clean EOF.
+    static let seekableMediaRetryOptions=["-reconnect","1","-reconnect_on_network_error","1",
+        "-reconnect_on_http_error","408,500,502,503,504","-reconnect_delay_max","2"]
+
+    // Caption lookup has an independent process deadline and its existing
+    // support for streamed inputs is intentionally unchanged.
+    static let networkInputOptions=["-rw_timeout","5000000","-tls_verify","1"]
+        + seekableMediaRetryOptions + ["-reconnect_streamed","1"]
     static func catalog(input:URL,headerOnly:Bool)->[String] {
         var args=["-v","quiet","-probesize","8388608","-analyzeduration","3000000","-print_format","json","-show_streams","-show_format"]
         if headerOnly{args.append("-nofind_stream_info")}

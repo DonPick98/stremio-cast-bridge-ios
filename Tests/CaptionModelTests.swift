@@ -37,6 +37,10 @@ import Foundation
         let header=CaptionArguments.catalog(input:URL(fileURLWithPath:"/tmp/synthetic.mkv"),headerOnly:true)
         precondition(header.contains("-nofind_stream_info") && header.contains("-show_format") && header.contains("-show_streams"))
         precondition(!CaptionArguments.catalog(input:URL(fileURLWithPath:"/tmp/synthetic.mkv"),headerOnly:false).contains("-nofind_stream_info"))
+        let mediaRetry=CaptionArguments.seekableMediaRetryOptions
+        precondition(mediaRetry.contains("-reconnect") && mediaRetry.contains("-reconnect_on_network_error"))
+        precondition(!mediaRetry.contains("-reconnect_streamed") && !mediaRetry.contains("-reconnect_at_eof"))
+        precondition(mediaRetry[mediaRetry.firstIndex(of:"-reconnect_delay_max")!+1] == "2")
         let retry=CaptionArguments.networkInputOptions
         precondition(!retry.contains("-reconnect_at_eof"),"Clean EOF must stay finite")
         let statuses=retry[retry.firstIndex(of:"-reconnect_on_http_error")!+1].split(separator:",")

@@ -55,6 +55,7 @@ struct CaptionBurnDocument {
     var testingASSInput:URL?
     var testingVideoToolboxDecoder=false
     var testingDuration:Double?
+    var testingAllowLoopbackSource=false
     private var diagnostics: URL?
     private func record(_ handle:UnsafeMutableRawPointer) {
         guard let diagnostics else { return }
@@ -69,7 +70,12 @@ struct CaptionBurnDocument {
     func start(input:URL,position:Double,audioIndex:Int,subtitleIndex:Int?,plainTextSubtitle:Bool = false,preserveSeekPreroll:Bool = false,outputFD:Int32? = nil,copyAudio:Bool = false,transcodeVideo:VideoFormat? = nil,bitmapSubtitleIndex:Int? = nil,subtitleDelay:Double = 0,textCaption:CaptionBurnDocument? = nil,softwareVideo:Bool=false,copyHEVC:Bool=false) async throws -> URL {
         _ = Self.initialized
         diagnosticPhase=outputFD==nil ? "normalize":transcodeVideo==nil ? "remux":"encode"
-        guard input.isFileURL || (input.scheme == "https" && input.user == nil && input.password == nil),
+        var networkInputAllowed = input.scheme == "https"
+#if CAST_ENGINE_TESTING
+        networkInputAllowed = networkInputAllowed ||
+            (testingAllowLoopbackSource && input.scheme == "http" && input.host == "127.0.0.1")
+#endif
+        guard input.isFileURL || (networkInputAllowed && input.user == nil && input.password == nil),
               audioIndex >= 0, position.isFinite, position >= 0 else { throw EmbeddedMediaError.encoder }
         let port = try EmbeddedMediaEngine.freeLoopbackPort()
         let path = outputFD.map { URL(string:"pipe:\($0)")! } ?? URL(string:"http://127.0.0.1:\(port)/\(UUID().uuidString).mkv")!
@@ -116,7 +122,11 @@ struct CaptionBurnDocument {
 #endif
         if position > 0 { args += ["-ss",String(position)] }
         if preserveSeekPreroll {args += ["-noaccurate_seek"]}
-        if !input.isFileURL { args += ["-rw_timeout","15000000","-tls_verify","1"] }
+        if !input.isFileURL {
+            args += ["-rw_timeout","15000000"]
+            if input.scheme == "https" { args += ["-tls_verify","1"] }
+            args += CaptionArguments.seekableMediaRetryOptions
+        }
 #if CAST_ENGINE_TESTING
         // Controlled experiment only. Shipping builds keep the validated
         // decoding route until device energy and frame gates are satisfied.
