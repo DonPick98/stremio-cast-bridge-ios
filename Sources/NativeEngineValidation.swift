@@ -19,6 +19,9 @@ import ObjectiveC
     }
     static func run() async {
         let documents = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
+        if ProcessInfo.processInfo.environment["CAST_ENGINE_TAILTEST"]=="1" {
+            await CaptionIntegrationValidation.runTailTrials(documents:documents);return
+        }
         if ProcessInfo.processInfo.environment["CAST_ENGINE_SEEKTEST"]=="1" {
             await seekTrials(documents:documents);return
         }

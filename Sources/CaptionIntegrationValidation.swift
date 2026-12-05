@@ -112,13 +112,23 @@ import Foundation
         ]
     }
 
-    private static func streamingTextOverlay(root:URL,documents:URL) async -> [[String:Any]] {
+    static func runTailTrials(documents:URL) async {
+        let root=documents.appendingPathComponent("CodecSamples")
+        let rows=await streamingTextOverlay(root:root,documents:documents,tailTrials:8)
+        let report=documents.appendingPathComponent("caption-tail-trials.json")
+        if let data=try? JSONSerialization.data(withJSONObject:rows){try? data.write(to:report,options:.atomic)}
+    }
+
+    private static func streamingTextOverlay(root:URL,documents:URL,tailTrials:Int=0) async -> [[String:Any]] {
         var rows:[[String:Any]]=[]
         let small=SubtitleAppearance(scale:0.6,color:"yellow",background:0,outline:false,font:"sans")
         let large=SubtitleAppearance(scale:1.75,color:"cyan",background:0.85,outline:true,font:"mono")
-        let cases:[(String,Bool,SubtitleAppearance,Double)]=[("srt",false,small,0),("srt",true,small,0),("srt",true,large,0),
+        let ordinary:[(String,Bool,SubtitleAppearance,Double)]=[("srt",false,small,0),("srt",true,small,0),("srt",true,large,0),
             ("ass",true,small,0),("ass",true,large,0),("srt",true,small,1.5),("hevc",true,small,0),("mov-text",true,small,0)]
-        for (codec,normalized,appearance,delay) in cases {
+        let cases=tailTrials>0 ? Array(repeating:("srt",true,small,1.5),count:tailTrials):ordinary
+        for (trial,test) in cases.enumerated() {
+            let (codec,normalized,appearance,delay)=test
+            let began=Date()
             let input=root.appendingPathComponent("caption-streaming-\(codec).\(codec=="mov-text" ? "mp4":"mkv")")
             let requested=codec=="hevc" ? 5.75:3.25
             let engine=EmbeddedMediaEngine()
@@ -132,11 +142,12 @@ import Foundation
                 let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:requested,videoMode:.hardwareH264,
                     audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),style:appearance,
                     audioIndex:1,subtitleIndex:1,subtitleDelay:delay,video:source.video,selfTest:true,audioCodec:audio.codec,subtitleTrack:subtitle,normalizeOverlayInput:normalized,resolvedCaption:resolved)
-                let (body,_,eof)=try await NativeStreamCapture().read(url)
-                let name="\(codec)-\(normalized ? "normalized":"original")-\(appearance.color)\(delay == 0 ? "":"-delayed")"
+                let capture=NativeStreamCapture()
+                let (body,cors,eof)=try await capture.read(url)
+                let name=tailTrials>0 ? "tail-trial-\(trial)":"\(codec)-\(normalized ? "normalized":"original")-\(appearance.color)\(delay == 0 ? "":"-delayed")"
                 try body.write(to:documents.appendingPathComponent("text-overlay-streaming-\(name).mp4"))
                 let expectedAnchor=normalized ? (codec=="hevc" ? 5.005:2.002):requested
-                rows.append(["codec":codec,"normalized":normalized,"color":appearance.color,"delay":delay,"offset":engine.offset,"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil && engine.usesNormalizedOverlayInput==normalized && abs(engine.offset-expectedAnchor)<0.15])
+                rows.append(["codec":codec,"normalized":normalized,"color":appearance.color,"delay":delay,"offset":engine.offset,"trial":trial,"bytes":body.count,"eof":eof,"cors":cors,"transportError":capture.errorCode,"producerState":engine.testingProducerState,"seconds":Date().timeIntervalSince(began),"passed":eof && body.count>4096 && engine.testingRenderDirectory==nil && engine.usesNormalizedOverlayInput==normalized && abs(engine.offset-expectedAnchor)<0.15])
             } catch {rows.append(["codec":codec,"normalized":normalized,"color":appearance.color,"delay":delay,"passed":false,"error":error.localizedDescription])}
         }
         return rows
