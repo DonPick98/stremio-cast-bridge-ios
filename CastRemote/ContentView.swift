@@ -21,6 +21,31 @@ struct ContentView: View {
     @ObservedObject private var updater=AppUpdater.shared
     @AppStorage("cast.controls.seekStep") private var storedSeekStep=30.0
     private var configuredSeekStep:Double {PlaybackPreferences.seekSteps.contains(storedSeekStep) ? storedSeekStep:30}
+    private func bufferingBanner(_ notice:BufferingConnectionNotice) -> some View {
+        let title:String, detail:String, icon:String
+        switch notice {
+        case .phoneOffline:
+            title="Connessione iPhone non disponibile"
+            detail="L’iPhone segnala di non avere una rete disponibile. Controlla il Wi‑Fi e che la TV sia sulla stessa rete."
+            icon="wifi.slash"
+        case .receiverTransport:
+            title="Problema di collegamento al Chromecast"
+            detail="L’app ha rilevato un errore di rete mentre inviava il video alla TV. Controlla il Wi‑Fi o il cavo di rete del Chromecast."
+            icon="wifi.exclamationmark"
+        case .undetermined:
+            title="Buffering: causa non identificata"
+            detail="L’app non può stabilire se dipende dalla rete, dalla sorgente o dall’elaborazione del video."
+            icon="info.circle"
+        }
+        return VStack(alignment:.leading,spacing:6) {
+            Label(title,systemImage:icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(notice == .undetermined ? Color.secondary : Color.orange)
+            Text(detail).font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+        }.frame(maxWidth:.infinity,alignment:.leading).castCard()
+            .accessibilityElement(children:.combine)
+    }
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -34,6 +59,7 @@ struct ContentView: View {
                         if cast.busy || cast.loading { ProgressView().controlSize(.small).padding(.top,2) }
                         Text(cast.message).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                     }.frame(maxWidth:.infinity,alignment:.leading)
+                    if let notice=cast.bufferingConnectionNotice { bufferingBanner(notice) }
                     if cast.subtitleDownloadBusy {
                         HStack(spacing:8){ProgressView().controlSize(.small);Text(cast.subtitlePreparation).font(.footnote).foregroundStyle(.secondary)}
                             .frame(maxWidth:.infinity,alignment:.leading)

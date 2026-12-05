@@ -2,6 +2,23 @@ import Foundation
 
 @main struct PlaybackRegressions {
     static func main() {
+        var buffering=BufferingConnectionAssessment()
+        let stream=UUID(), replacement=UUID()
+        func notice(_ t:Double,_ id:UUID,local:Bool=true,offline:Bool=false,fail:Double?=nil,active:Bool=true)->BufferingConnectionNotice? {
+            buffering.update(active:active,stream:id,now:t,local:local,phoneOffline:offline,receiverFaultAt:fail)
+        }
+        precondition(notice(0,stream,fail:-15)==nil)
+        precondition(notice(2.9,stream,offline:true)==nil,"Brief startup must not show a warning")
+        precondition(notice(3,stream,offline:true) == .phoneOffline)
+        precondition(notice(5,stream)==nil,"Current offline signal clears when the iPhone reconnects")
+        precondition(notice(8,stream,fail:-15) == .undetermined,"A stale socket error does not explain buffering")
+        precondition(notice(9,stream,fail:8.5) == .receiverTransport)
+        precondition(notice(10,replacement,fail:3)==nil,"A new stream discards old network evidence")
+        precondition(notice(18,replacement,local:false,offline:true,fail:17) == .undetermined,"Phone network is not the independent TV-to-origin route")
+        precondition(notice(19,replacement,active:false)==nil && buffering.startedAt==nil)
+        precondition(notice(20,replacement)==nil && notice(23,replacement,fail:19) == .receiverTransport)
+        precondition(notice(24,replacement,active:false)==nil,"Resuming, pausing and seeking clear the notice")
+
         let legacy = CastReceiverVideoProfile(modelName:"Living Room")
         let modern = CastReceiverVideoProfile(modelName:"Chromecast Ultra")
         let third = CastReceiverVideoProfile(modelName:"Chromecast (3rd gen)")

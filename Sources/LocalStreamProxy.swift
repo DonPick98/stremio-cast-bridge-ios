@@ -8,6 +8,7 @@ struct LocalTransferMetrics:Sendable {
     let bytes:Int
     let upstreamWait:TimeInterval
     let downstreamWait:TimeInterval
+    let receiverNetworkErrorAt:TimeInterval?
 }
 
 /// An anonymous socket pair retains every encoder packet. Unlike VLC's live
@@ -153,6 +154,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var deliveredBytes = 0
     private var upstreamWait:TimeInterval = 0
     private var downstreamWait:TimeInterval = 0
+    private var receiverNetworkErrorAt:TimeInterval?
     private func trace(_ message:String) {
 #if CAST_ENGINE_TESTING
         FileHandle.standardOutput.write(Data("Cast proxy \(Date().timeIntervalSince1970): \(message)\n".utf8))
@@ -248,7 +250,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
     func transferMetrics() async -> LocalTransferMetrics {
         await withCheckedContinuation { c in queue.async {
-            c.resume(returning:LocalTransferMetrics(bytes:self.deliveredBytes,upstreamWait:self.upstreamWait,downstreamWait:self.downstreamWait))
+            c.resume(returning:LocalTransferMetrics(bytes:self.deliveredBytes,upstreamWait:self.upstreamWait,downstreamWait:self.downstreamWait,receiverNetworkErrorAt:self.receiverNetworkErrorAt))
         } }
     }
 #if CAST_ENGINE_TESTING
@@ -344,12 +346,25 @@ final class LocalStreamProxy: @unchecked Sendable {
         pair.client.stateUpdateHandler = nil; pair.producer?.stateUpdateHandler = nil
         pair.client.cancel(); pair.producer?.cancel()
     }
+    static func receiverNetworkError(_ error: NWError) -> Bool {
+        guard case let .posix(code) = error else { return false }
+        // An ordinary Cast stop, pause, or socket reset is not proof of bad Wi-Fi.
+        return [.ETIMEDOUT, .ENETDOWN, .ENETUNREACH, .EHOSTUNREACH].contains(code)
+    }
+    private func observeReceiverError(_ error: NWError?) {
+        guard let error, Self.receiverNetworkError(error) else { return }
+        receiverNetworkErrorAt = ProcessInfo.processInfo.systemUptime
+    }
     private func accept(_ client: NWConnection) {
         trace("accept \(client.endpoint)")
         guard !stopped, pairs.count < 8, case .hostPort(let host,_) = client.endpoint,
               String(describing:host).components(separatedBy:"%")[0] == peer else { client.cancel(); return }
         let id = UUID(); pairs[id] = Pair(client)
-        client.stateUpdateHandler = { [weak self] state in if case .failed = state { self?.close(id) } }
+        client.stateUpdateHandler = { [weak self] state in
+            guard let self, case let .failed(error) = state else { return }
+            if self.pairs[id]?.streaming == true { self.observeReceiverError(error) }
+            self.close(id)
+        }
         client.start(queue:queue)
         request(id,buffer:Data())
         queue.asyncAfter(deadline:.now()+20) { [weak self] in
@@ -447,6 +462,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             stream.connection.stateUpdateHandler = { [weak self] state in if case .failed = state { self?.close(id) } }
             pair.client.send(content:stream.header+stream.body,contentContext:stream.complete ? .finalMessage : .defaultMessage,isComplete:true,completion:.contentProcessed { [weak self] error in
                 guard let self else { return }
+                self.observeReceiverError(error)
                 self.trace("warm send done error=\(String(describing:error))")
                 if error != nil || stream.complete { self.close(id) } else { self.pipe(id) }
             })
@@ -498,6 +514,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             let sendBegan=Date()
             pair.client.send(content:data,contentContext:complete ? .finalMessage : .defaultMessage,isComplete:complete,completion:.contentProcessed { error in
                 self.downstreamWait += Date().timeIntervalSince(sendBegan)
+                self.observeReceiverError(error)
                 pair.sending = false
                 if error == nil { self.deliveredBytes += data?.count ?? 0 }
                 if error != nil || complete { self.close(id) } else { self.pipe(id) }

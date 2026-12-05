@@ -315,3 +315,38 @@ struct SystemMediaPublishPolicy {
     }
 }
 
+
+/// Receiver BUFFERING alone cannot distinguish the network, source, or decoder.
+enum BufferingConnectionNotice: Equatable {
+    case phoneOffline, receiverTransport, undetermined
+}
+
+struct BufferingConnectionAssessment {
+    private(set) var startedAt: TimeInterval?
+    private var generation: UUID?
+    private var receiverFaultObserved = false
+
+    mutating func clear() {
+        startedAt = nil; generation = nil; receiverFaultObserved = false
+    }
+
+    mutating func update(active: Bool, stream: UUID, now: TimeInterval, local: Bool,
+                         phoneOffline: Bool, receiverFaultAt: TimeInterval?) -> BufferingConnectionNotice? {
+        guard active, now.isFinite else { clear(); return nil }
+        if generation != stream || startedAt.map({ now < $0 }) != false {
+            clear()
+            generation = stream; startedAt = now
+        }
+        guard let start = startedAt else { return nil }
+        // A transport failure can precede the Cast BUFFERING callback slightly.
+        // Old failures and evidence from a different delivery route don't count.
+        if local, let fault = receiverFaultAt, fault >= start - 2, fault <= now, now - fault <= 12 {
+            receiverFaultObserved = true
+        }
+        if local, now - start >= 3 {
+            if phoneOffline { return .phoneOffline }
+            if receiverFaultObserved { return .receiverTransport }
+        }
+        return now - start >= 8 ? .undetermined : nil
+    }
+}

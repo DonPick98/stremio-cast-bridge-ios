@@ -1,7 +1,13 @@
+import Network
 import Foundation
 
 @main struct LocalStreamProxyTests {
     static func main() async throws {
+        precondition(LocalStreamProxy.receiverNetworkError(.posix(.ETIMEDOUT)))
+        precondition(LocalStreamProxy.receiverNetworkError(.posix(.ENETUNREACH)))
+        precondition(!LocalStreamProxy.receiverNetworkError(.posix(.ECONNRESET)))
+        precondition(!LocalStreamProxy.receiverNetworkError(.posix(.EPIPE)))
+
         let path = "/random-secret/stream.mp4"
         let get = try LocalStreamProxy.method(Data("GET \(path) HTTP/1.1\r\nHost: test\r\n\r\n".utf8),path:path)
         let head = try LocalStreamProxy.method(Data("HEAD \(path) HTTP/1.1\r\n\r\n".utf8),path:path)

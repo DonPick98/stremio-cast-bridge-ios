@@ -5,6 +5,7 @@ import ActivityKit
 import CryptoKit
 import UIKit
 import AVFAudio
+import Network
 
 @MainActor final class CastController: NSObject, ObservableObject, GCKRequestDelegate, GCKSessionManagerListener, GCKRemoteMediaClientListener {
     @Published private(set) var episodes:[SeriesEpisode]=[]
@@ -310,6 +311,57 @@ import AVFAudio
     private var lastPositionSave = Date.distantPast
     private var positionKey: String?
     private var bufferingSince: Date?
+    @Published private(set) var bufferingConnectionNotice:BufferingConnectionNotice?
+    private var bufferingAssessment=BufferingConnectionAssessment()
+    private let bufferingPathMonitor=NWPathMonitor()
+    private var bufferingPhoneOffline=false
+    private var bufferingMetricsTask:Task<Void,Never>?
+    private var lastBufferingMetricsAt:TimeInterval?
+    private var receiverNetworkErrorAt:TimeInterval?
+    private var bufferingEngine: ObjectIdentifier?
+    private var bufferingStream: UUID?
+
+    private var shouldAssessBuffering:Bool {
+        connected && !rejoinStatus.pending && wantsPlayback && playWhenReady &&
+        !backgroundServiceStopped && !checkingStream && !userSeeking &&
+        !seekIntent.pending && !seekRebuildPending && timeline.queuedTarget == nil &&
+        (!hasLoaded || timeline.target == nil) &&
+        (!loadPending || loadAccepted) && client?.mediaStatus?.playerState == .buffering && ownsCurrentMedia
+    }
+    private func publishBufferingNotice(_ notice:BufferingConnectionNotice?) {
+        if notice != bufferingConnectionNotice { bufferingConnectionNotice=notice }
+    }
+    private func clearBufferingConnectionNotice() {
+        bufferingAssessment.clear(); bufferingEngine=nil; bufferingStream=nil
+        lastBufferingMetricsAt=nil; receiverNetworkErrorAt=nil
+        bufferingMetricsTask?.cancel(); bufferingMetricsTask=nil
+        publishBufferingNotice(nil)
+    }
+    private func updateBufferingConnectionNotice(sample:Bool=true) {
+        guard shouldAssessBuffering else { clearBufferingConnectionNotice(); return }
+        let current=streamRequests.generation
+        let now=ProcessInfo.processInfo.systemUptime
+        let engine=nativeEngine
+        let identity=engine.map { ObjectIdentifier($0) }
+        if identity != bufferingEngine || bufferingStream != current {
+            clearBufferingConnectionNotice(); bufferingEngine=identity; bufferingStream=current
+        }
+        let local=localProcessing && engine != nil
+        publishBufferingNotice(bufferingAssessment.update(active:true,stream:current,now:now,local:local,
+            phoneOffline:bufferingPhoneOffline,receiverFaultAt:receiverNetworkErrorAt))
+        guard sample, local, let engine, bufferingMetricsTask == nil,
+              lastBufferingMetricsAt.map({ now - $0 >= 1 }) ?? true else { return }
+        lastBufferingMetricsAt=now
+        bufferingMetricsTask=Task { [weak self,weak engine] in
+            let metrics=await engine?.transferMetrics()
+            guard !Task.isCancelled, let self else { return }
+            self.bufferingMetricsTask=nil
+            guard let engine, self.nativeEngine === engine, self.streamRequests.accepts(current), self.shouldAssessBuffering else { return }
+            self.receiverNetworkErrorAt=metrics?.receiverNetworkErrorAt
+            self.updateBufferingConnectionNotice(sample:false)
+        }
+    }
+
     private var expectedContentID: String?
     private var loadedSignature: String?
     private var loadedStreamGeneration: UUID?
@@ -382,6 +434,15 @@ import AVFAudio
     private let backgroundProcessing=CastBackgroundProcessing()
     override init() {
         super.init()
+        bufferingPathMonitor.pathUpdateHandler={ [weak self] path in
+            let offline=path.status == .unsatisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.bufferingPhoneOffline=offline
+                self.updateBufferingConnectionNotice(sample:false)
+            }
+        }
+        bufferingPathMonitor.start(queue:DispatchQueue(label:"app.castbridge.buffering-path",qos:.utility))
         backgroundProcessing.register()
         LegacyPlaybackActivities.retire()
         independentCaptions.onStatus={ [weak self] busy,issue in
@@ -398,6 +459,7 @@ import AVFAudio
         CastActivityCommands.handler = { [weak self] command in await self?.handleCommand(command) ?? false }
         lockScreen.handler = { [weak self] command in await self?.handleCommand(command) ?? false }
     }
+    deinit { bufferingPathMonitor.cancel() }
     private var castSession: GCKCastSession? { GCKCastContext.sharedInstance().sessionManager.currentCastSession }
     private var client: GCKRemoteMediaClient? { castSession?.remoteMediaClient }
     private func contentDigest(_ value: String) -> String {
@@ -544,7 +606,7 @@ import AVFAudio
         connected = false; updateStatusTimer()
     }
     private func castConnectionLost() {
-        connected = false
+        connected = false; clearBufferingConnectionNotice()
         if wantsPlayback && !backgroundServiceStopped {
             if hasLoaded || loadPending || expectedContentID != nil { rejoinStatus.disconnected() }
             progress.reset(); bufferingSince = nil
@@ -573,7 +635,7 @@ import AVFAudio
         timer?.tolerance = interval / 10
     }
     private func updateStatus(fresh: Bool = false) {
-        defer { updateStatusTimer() }
+        defer { updateStatusTimer(); updateBufferingConnectionNotice() }
         let isConnected = GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession()
         PlaybackDiagnostics.shared.changed("connection",event:.cast,["connected":String(isConnected)])
         guard let session = castSession, let client = session.remoteMediaClient, isConnected else {
@@ -782,7 +844,7 @@ import AVFAudio
     private func abandonDelivery() {
         samplePlaybackEnergy(); playbackEnergy.end()
         wantsPlayback = false; reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
-        recovery.reset(); progress.reset(); bufferingSince = nil
+        recovery.reset(); progress.reset(); bufferingSince = nil; clearBufferingConnectionNotice()
         streamRequests.invalidate()
         streamCheckTask?.cancel(); streamCheckTask = nil; checkingStream = false
         clearLoadRequest(); finishCommand(false)
@@ -2562,7 +2624,7 @@ import AVFAudio
         if let positionKey, lastGoodPosition > 0 { UserDefaults.standard.set(lastGoodPosition, forKey: positionKey) }
         positionKey = nil; lastPersistedPosition = nil; lastPositionSave = .distantPast
         finishCommand(false)
-        loadTimeout?.cancel(); loadPending = false; loading = false; loadAccepted = false; loadRequest = nil; bufferingSince = nil
+        loadTimeout?.cancel(); loadPending = false; loading = false; loadAccepted = false; loadRequest = nil; bufferingSince = nil; clearBufferingConnectionNotice()
         expectedContentID = nil; loadedSignature = nil; loadedSubtitle = nil; loadedStreamGeneration = nil;loadedMediaSessionID=nil
         receiverClock.load(offset:0)
         subtitleRequest = nil; pendingSubtitle = nil
