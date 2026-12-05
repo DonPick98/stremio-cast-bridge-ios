@@ -32,6 +32,12 @@ final class MediaOutputChannel: @unchecked Sendable {
         _ = setsockopt(writer,SOL_SOCKET,SO_NOSIGPIPE,&flag,socklen_t(MemoryLayout<Int32>.size))
     }
     deinit { if writer >= 0 { Darwin.close(writer) } }
+    private func trace(_ message:String) {
+#if CAST_ENGINE_TESTING
+        FileHandle.standardOutput.write(Data("Cast output \(Date().timeIntervalSince1970): \(message)\n".utf8))
+#endif
+    }
+
     func start(port:UInt16,path:String,type:String) async throws {
         try await withCheckedThrowingContinuation { (c:CheckedContinuation<Void,Error>) in
             queue.async {
@@ -92,13 +98,17 @@ final class MediaOutputChannel: @unchecked Sendable {
                 else { self.suspended = false; self.source?.resume() }
             })
         } else if count == 0 {
-            client.send(content:nil,contentContext:.finalMessage,isComplete:true,completion:.contentProcessed { [weak self] _ in self?.finish() })
+            self.trace("fd read EOF; send final")
+            client.send(content:nil,contentContext:.finalMessage,isComplete:true,completion:.contentProcessed { [weak self] error in
+                self?.trace("fd final send complete: \(String(describing:error))")
+                self?.finish()
+            })
         } else if errno == EAGAIN || errno == EINTR { suspended = false; source.resume() }
         else { finish() }
     }
     // Close only our descriptor. VLC's duplicate must remain writable until
     // the muxer has flushed its last fragment and closed that duplicate.
-    func endWriting() { queue.async { if self.writer >= 0 { Darwin.close(self.writer); self.writer = -1 } } }
+    func endWriting() { queue.async { if self.writer >= 0 { self.trace("close original writer"); Darwin.close(self.writer); self.writer = -1 } } }
     /// END_S precedes VLC's mux cleanup. Do not interrupt a blocked writer or
     /// a Network.framework send when asking VLC to release the final muxer.
     func waitForDrain() async -> Bool {
@@ -111,7 +121,7 @@ final class MediaOutputChannel: @unchecked Sendable {
                 c.resume(returning:(self.stopped,!self.suspended && empty && Date().timeIntervalSince(self.lastOutput) >= 1))
             } }
             if state.0 { return false }
-            if state.1 { return true }
+            if state.1 { trace("drain idle reached"); return true }
             try? await Task.sleep(nanoseconds:100_000_000)
         }
         return false
@@ -494,13 +504,14 @@ final class LocalStreamProxy: @unchecked Sendable {
             guard let self, let pair = self.pairs[id] else { return }
             self.upstreamWait += Date().timeIntervalSince(readBegan)
             pair.waiting = false; pair.lastData = Date(); pair.sending = true
-            if error != nil { self.close(id); return }
+            if let error { self.trace("upstream read error: \(error)"); self.close(id); return }
+            if complete { self.trace("upstream EOF; final send bytes=\(data?.count ?? 0)") }
             let sendBegan=Date()
             pair.client.send(content:data,contentContext:complete ? .finalMessage : .defaultMessage,isComplete:complete,completion:.contentProcessed { error in
                 self.downstreamWait += Date().timeIntervalSince(sendBegan)
                 pair.sending = false
                 if error == nil { self.deliveredBytes += data?.count ?? 0 }
-                if error != nil || complete { self.close(id) } else { self.pipe(id) }
+                if error != nil || complete { self.trace("downstream terminal send: \(String(describing:error))"); self.close(id) } else { self.pipe(id) }
             })
         }
     }

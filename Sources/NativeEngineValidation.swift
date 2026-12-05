@@ -46,6 +46,9 @@ import ObjectiveC
 
     static func run() async {
         let documents = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
+        if ProcessInfo.processInfo.environment["CAST_ENGINE_LINKTEST"]=="1" {
+            await CaptionIntegrationValidation.runLinkTrials(documents:documents);return
+        }
         if let value=ProcessInfo.processInfo.environment["CAST_ENGINE_RANGE_PORT"], let port=UInt16(value), port>0 {
             await rangeRecovery(documents:documents,port:port)
         }

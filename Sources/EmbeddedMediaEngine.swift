@@ -516,6 +516,12 @@ enum EmbeddedMediaError: LocalizedError {
     func testingPauseDrained() async -> Bool { await proxy?.testingPauseDrained() ?? false }
     var testingBackgroundHelperPlaying: Bool { CastAudioSession.shared.isPlaying }
     var testingProducerPlaying: Bool { player?.isPlaying == true }
+    var testingLinkState: [String:Any] {
+        ["realVLCState":player.flatMap { realState($0) } ?? -1,
+         "producerEnded":producerEnded,"rewindStatus":Int(rewindInput?.streamStatus.rawValue ?? 0),
+         "normalizeFinished":audioRepair?.finished ?? false,"normalizeFailed":audioRepair?.failed ?? false,
+         "normalizeExit":audioRepair?.exitCode ?? -99]
+    }
     var testingProducerState: String { player.map { String($0.state.rawValue) } ?? "nil" }
 #endif
     static func freeLoopbackPort() throws -> UInt16 {

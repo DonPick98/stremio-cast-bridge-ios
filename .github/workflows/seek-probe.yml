@@ -1,5 +1,7 @@
-name: Isolate native overlay seek timing
+name: Measure delayed subtitles over a backpressured receiver
 on:
+  push:
+    branches: [test/castbridge-70-link-trace-dec05]
   workflow_dispatch:
 permissions:
   contents: read
@@ -8,8 +10,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   seek:
-    runs-on: macos-26
-    timeout-minutes: 30
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
       - name: Boot simulator while building
@@ -19,15 +23,14 @@ jobs:
       - name: Install native engines
         env:
           LANG: en_US.UTF-8
-          CAST_ENGINE_ASS_TEST: "1"
         run: pod install --repo-update
       - name: Prepare controlled source
         run: |
           command -v ffmpeg || brew install ffmpeg
-          node Tests/make-codec-matrix.mjs "$RUNNER_TEMP/codec-matrix"
+          bash Tests/make-link-fixture.sh "$RUNNER_TEMP/link-fixture"
       - name: Build native experiment
         run: xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES CAST_ENGINE_VALIDATION=CAST_ENGINE_TESTING -jobs 1 -derivedDataPath "$RUNNER_TEMP/seek-engine" SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
-      - name: Capture timing variants and local libass route and check frame identity
+      - name: Capture two 72-second streams with controlled receiver stalls
         run: |
           set -euo pipefail
           device=$(xcrun simctl list devices available -j | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(Object.values(JSON.parse(s).devices).flat().find(d=>d.name.startsWith("iPhone")).udid))')
@@ -35,16 +38,16 @@ jobs:
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$RUNNER_TEMP/seek-engine/Build/Products/Release-iphonesimulator/CastRemote.app"
           data=$(xcrun simctl get_app_container "$device" app.example.castbridge data)
-          mkdir -p "$data/Documents/CodecSamples" seek-evidence
-          cp "$RUNNER_TEMP/codec-matrix/caption-hevc-eac3.mkv" "$data/Documents/CodecSamples/"
-          cp "$RUNNER_TEMP/codec-matrix/caption-hevc-eac3.mkv" seek-evidence/source.mkv
-          collect() { find "$data/Documents" -maxdepth 1 -type f -exec cp '{}' seek-evidence/ \; || true; }
+          mkdir -p "$data/Documents" link-evidence
+          cp "$RUNNER_TEMP/link-fixture/link-fixture.mkv" "$data/Documents/"
+          collect() { find "$data/Documents" -maxdepth 1 -type f ! -name '*ready.json' ! -name '*.mkv' -exec cp '{}' link-evidence/ \; || true; }
           trap collect EXIT
-          SIMCTL_CHILD_CAST_ENGINE_SELFTEST=1 SIMCTL_CHILD_CAST_ENGINE_SEEKTEST=1 xcrun simctl launch --stdout="$data/Documents/stdio.log" --stderr="$data/Documents/stdio-error.log" "$device" app.example.castbridge
-          for i in $(seq 1 300); do
-            if test -f "$data/Documents/seek-trials.json" && node -e 'process.exit(require(process.argv[1]).trials.length===5?0:1)' "$data/Documents/seek-trials.json"; then
+          SIMCTL_CHILD_CAST_ENGINE_SELFTEST=1 SIMCTL_CHILD_CAST_ENGINE_LINKTEST=1 xcrun simctl launch --stdout="$data/Documents/stdio.log" --stderr="$data/Documents/stdio-error.log" "$device" app.example.castbridge
+          python3 Tests/read-link-trials.py "$data/Documents" link-evidence
+          for i in $(seq 1 260); do
+            if test -f "$data/Documents/link-app-report.json"; then
               collect
-              node Tests/verify-seek-trials.mjs seek-evidence
+              node Tests/verify-link-trials.mjs link-evidence
               exit 0
             fi
             sleep 1
@@ -54,6 +57,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: native-seek-experiment
-          path: seek-evidence
+          name: caption-link-evidence
+          path: link-evidence
           if-no-files-found: ignore
