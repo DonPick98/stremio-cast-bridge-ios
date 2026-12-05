@@ -112,6 +112,47 @@ import Foundation
         ]
     }
 
+    static func runLinkTrials(documents:URL) async {
+        let input=documents.appendingPathComponent("link-fixture.mkv")
+        var rows:[[String:Any]]=[]
+        func report(_ value:Any,_ file:String) throws {
+            try JSONSerialization.data(withJSONObject:value).write(to:documents.appendingPathComponent(file),options:.atomic)
+        }
+        for name in ["control","stalled"] {
+            let engine=EmbeddedMediaEngine()
+            defer { engine.stop() }
+            do {
+                let info=try await EmbeddedMediaEngine.inspect(input)
+                let catalog=try await CaptionExtractor.catalog(input)
+                guard let audio=info.audio.first, let subtitle=info.subtitles.first, let caption=catalog.tracks.first else {throw CaptionFailure.probe}
+                let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:0,videoMode:.hardwareH264,
+                    audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),
+                    style:SubtitleAppearance(scale:1.75,color:"yellow",background:0,outline:false,font:"sans"),
+                    audioIndex:0,subtitleIndex:0,subtitleDelay:1.5,video:info.video,selfTest:true,
+                    audioCodec:audio.codec,subtitleTrack:subtitle,normalizeOverlayInput:true,resolvedCaption:caption)
+                try report(["url":url.absoluteString],"link-\(name)-ready.json")
+                let finished=documents.appendingPathComponent("link-\(name)-done.json")
+                let deadline=ProcessInfo.processInfo.systemUptime+120
+                while !FileManager.default.fileExists(atPath:finished.path) && ProcessInfo.processInfo.systemUptime<deadline {
+                    try await Task.sleep(nanoseconds:100_000_000)
+                }
+                let transfer=await engine.transferMetrics()
+                let ended=engine.testingProducerState
+                engine.stop()
+                let cleanupDeadline=ProcessInfo.processInfo.systemUptime+8
+                while !engine.testingStopCompleted && ProcessInfo.processInfo.systemUptime<cleanupDeadline {
+                    try await Task.sleep(nanoseconds:100_000_000)
+                }
+                rows.append(["name":name,"failed":engine.failed,"done":FileManager.default.fileExists(atPath:finished.path),
+                    "producerState":ended,"waitUpstream":transfer?.upstreamWait ?? -1,"waitDownstream":transfer?.downstreamWait ?? -1,
+                    "cleanup":engine.testingStopCompleted])
+            } catch {
+                rows.append(["name":name,"error":String(describing:type(of:error))])
+            }
+        }
+        try? report(rows,"link-app-report.json")
+    }
+
     static func runTailTrials(documents:URL) async {
         let root=documents.appendingPathComponent("CodecSamples")
         let rows=await streamingTextOverlay(root:root,documents:documents,tailTrials:8)
