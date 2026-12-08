@@ -42,7 +42,11 @@ struct CaptionBurnDocument {
                 "mediaSeconds":PlaybackDiagnostics.number(media),"wallSeconds":PlaybackDiagnostics.number(wall),
                 "speed":PlaybackDiagnostics.number(speed),"duplicate":String(duplicate),"dropped":String(dropped)]
     }
-    private var monitor: Task<Void,Never>?
+    // The pinned FFmpegKit invokes completion from its worker thread. Pass
+    // only its numeric session ID across the C boundary, never a reference
+    // that a late callback could dereference after cancellation.
+    private static var completions: [Int: () -> Void] = [:]
+    private var completionID: Int?
     var onFinish: ((Bool,Int64?) -> Void)?
     private(set) var url: URL?
     private(set) var failed = false
@@ -77,7 +81,7 @@ struct CaptionBurnDocument {
 #endif
         guard input.isFileURL || (networkInputAllowed && input.user == nil && input.password == nil),
               audioIndex >= 0, position.isFinite, position >= 0 else { throw EmbeddedMediaError.encoder }
-        let port = try EmbeddedMediaEngine.freeLoopbackPort()
+        let port:UInt16 = outputFD == nil ? try EmbeddedMediaEngine.freeLoopbackPort() : 0
         let path = outputFD.map { URL(string:"pipe:\($0)")! } ?? URL(string:"http://127.0.0.1:\(port)/\(UUID().uuidString).mkv")!
 #if CAST_ENGINE_TESTING
         let selectedPath = testingOutput ?? path
@@ -200,29 +204,24 @@ struct CaptionBurnDocument {
         defer { copies.forEach { free($0) } }
         var pointers = copies.map { UnsafePointer<CChar>($0) as UnsafePointer<CChar>? }
         handle = pointers.withUnsafeMutableBufferPointer { ffmpeg_kit_create_session_from_argv(Int32(args.count),$0.baseAddress) }
-        guard let handle else { stop(); throw EmbeddedMediaError.encoder }
+        guard let handle,
+              let id=Int(exactly:ffmpeg_kit_session_get_session_id(handle)),
+              id>0,let opaque=UnsafeMutableRawPointer(bitPattern:id) else {
+            stop(); throw EmbeddedMediaError.encoder
+        }
 #if CAST_ENGINE_TESTING
         session_enable_debug_log(handle)
 #endif
-        ffmpeg_kit_session_execute_async(handle)
-        monitor = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self, let h = self.handle else { return }
-                let state = ffmpeg_kit_session_get_state(h)
-                if state == 2 || state == 3 {
-                    self.exitCode = ffmpeg_kit_session_get_return_code(h)
-                    self.failed = state == 3 || self.exitCode != 0
-                    self.finished = true
-                    PlaybackDiagnostics.record(.producer,["phase":"ffmpeg_exit","status":String(state),"code":String(ffmpeg_kit_session_get_return_code(h))])
-#if CAST_ENGINE_TESTING
-                    self.record(h)
-#endif
-                    self.onFinish?(self.failed,self.exitCode)
-                    return
-                }
-                try? await Task.sleep(nanoseconds:100_000_000)
+        completionID=id
+        Self.completions[id] = { [weak self] in self?.complete() }
+        ffmpeg_kit_set_complete_callback(handle,{ _, opaque in
+            guard let opaque else { return }
+            let id=Int(bitPattern:opaque)
+            Task { @MainActor in
+                AudioRepairPipe.completions.removeValue(forKey:id)?()
             }
-        }
+        },opaque)
+        ffmpeg_kit_session_execute_async(handle)
         if useHTTP {
             // Inspect the bind state without accepting the single HTTP client.
             // VLC then opens the connection and waits for streamed headers.
@@ -236,6 +235,20 @@ struct CaptionBurnDocument {
         }
         return selectedPath
     }
+    private func complete() {
+        guard let handle,completionID != nil,!finished else { return }
+        completionID=nil
+        let state=ffmpeg_kit_session_get_state(handle)
+        let code=ffmpeg_kit_session_get_return_code(handle)
+        exitCode=code
+        failed=state != 2 || code != 0
+        finished=true
+        PlaybackDiagnostics.record(.producer,["phase":"ffmpeg_exit","status":String(state),"code":String(code)])
+#if CAST_ENGINE_TESTING
+        record(handle)
+#endif
+        onFinish?(failed,exitCode)
+    }
     private static func listening(_ port:UInt16) -> Bool {
         let fd = Darwin.socket(AF_INET,SOCK_STREAM,0); guard fd >= 0 else { return false }; defer { Darwin.close(fd) }
         var addr = sockaddr_in(); addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian
@@ -245,7 +258,8 @@ struct CaptionBurnDocument {
     }
     func stop() {
         let directory=renderDirectory;renderDirectory=nil
-        monitor?.cancel(); monitor = nil; onFinish = nil
+        if let completionID {Self.completions.removeValue(forKey:completionID)}
+        completionID=nil; onFinish=nil
         if let handle {
 #if CAST_ENGINE_TESTING
             record(handle)

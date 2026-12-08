@@ -21,6 +21,13 @@ final class HandoffStub: URLProtocol {
 }
 @main struct HandoffTests {
     static func main() async throws {
+        let sourcePayload=Data(#"{"url":"https://example.test/stream","description":"1080p x264","behaviorHints":{"filename":"Test.1080p.x265.mkv"}}"#.utf8)
+        let hintedSource=try JSONDecoder().decode(AddonStream.self,from:sourcePayload)
+        precondition(hintedSource.videoCompatibilityHint?.mayCopy(on:"Chromecast") == false)
+        precondition(hintedSource.videoCompatibilityHint?.mayCopy(on:"Google TV Streamer") == true)
+        let descriptionPayload=Data(#"{"url":"https://example.test/stream","description":"1080p x264"}"#.utf8)
+        let describedSource=try JSONDecoder().decode(AddonStream.self,from:descriptionPayload)
+        precondition(describedSource.videoCompatibilityHint?.mayCopy(on:nil) == true)
         let key=String(repeating:"A",count:32)
         let torrentio="https://torrentio.strem.fun/language=english%7Crealdebrid=\(key)/manifest.json"
         let parsed=try AddonConfigStore.parse(torrentio,provider:"torrentio")

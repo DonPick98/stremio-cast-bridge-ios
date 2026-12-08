@@ -65,3 +65,23 @@ controlli nativi passati. Probe framerate 23.976023976 passato. Trial decoder:
 non estrapolare a batteria iPhone. Il decoder di produzione resta invariato.
 La suite complessiva fallisce al vecchio seek di CB-009/021 (212/210 frame,
 gap 125.125ms). La prova fisica A/B richiesta sopra rimane aperta.
+
+## Candidata 72: tag Fonti e completamento FFmpeg a evento
+
+- Il tag Fonti usa solo i metadati già ricevuti dall'add-on, interpretati una
+  volta. È una stima per il ricevitore collegato (o classico senza connessione).
+  Non conferma audio, sottotitoli, accesso alla sorgente o Cast diretto.
+- La conversione non interroga lo stato del produttore FFmpeg ogni 100 ms per
+  tutta la riproduzione: il produttore notifica la fine. La cancellazione
+  inibisce la consegna di eventi del produttore precedente. Non cambia la
+  scelta di codec, sottotitoli, bitrate o risoluzione e non aggiunge avvisi.
+- Il test nativo deve vedere un solo completamento con file valido e un
+  completamento di errore con file mancante; non basta compilare.
+
+Per misurare la batteria, confrontare 71/72 sullo stesso telefono scollegato
+dalla carica, con stesso ricevitore, fonte, Wi-Fi e tracce, schermo bloccato,
+per almeno 20 minuti per prova; ripetere a temperatura iniziale comparabile.
+Raccogliere stato termico, consumo, buffering e percorso realmente attivo
+(diretto, copia/audio o video ricodificato); confrontare solo prove dello
+stesso percorso. Separare qualità del flusso e misura di energia. Un simulatore
+non prova il calore o il risparmio su iPhone.

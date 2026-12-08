@@ -7,6 +7,8 @@
 void ffmpeg_kit_initialize(void);
 void *ffmpeg_kit_create_session_from_argv(int argc, const char **argv);
 void ffmpeg_kit_session_execute_async(void *session);
+void ffmpeg_kit_set_complete_callback(
+    void *session, void (*callback)(void *session, void *user_data), void *user_data);
 void ffmpeg_kit_session_cancel(void *session);
 int ffmpeg_kit_session_get_state(void *session);
 int64_t ffmpeg_kit_session_get_return_code(void *session);

@@ -159,6 +159,64 @@ enum CastReceiverVideoProfile: String {
     }
 }
 
+/// Best-effort list badge from existing provider metadata only. The real
+/// media probe, audio, subtitles and playback routing remain independent.
+enum SourceVideoCompatibility {
+    private static let avc = expression(#"(?i)(?<![a-z0-9])(?:h[ ._-]?264|x264|avc1?)(?![a-z0-9])"#)
+    private static let hevc = expression(#"(?i)(?<![a-z0-9])(?:h[ ._-]?265|x265|hevc|hvc1|hev1)(?![a-z0-9])"#)
+    private static let other = expression(#"(?i)(?<![a-z0-9])(?:av1|av01|vp[89]|vp0[89]|xvid|divx|mpeg[ ._-]?[24])(?![a-z0-9])"#)
+    private static let uncertainProfile = expression(#"(?i)(?<![a-z0-9])(?:dolby[ ._-]?vision|dovi|dv|4:2:2|4:4:4|yuv422p(?:10le)?|yuv444p(?:10le)?|1[246][ ._-]?bit|hi444p|hi422p)(?![a-z0-9])"#)
+    private static let avcHighDepth = expression(#"(?i)(?<![a-z0-9])(?:hi10p|high[ ._-]?10|10[ ._-]?bit|hdr10(?:plus)?|hdr)(?![a-z0-9])"#)
+    private static let resolution = expression(#"(?i)(?<![a-z0-9])(480|576|720|1080|1440|2160|4320)p([0-9]{2,3}(?:\.[0-9]{1,3})?)?(?![a-z0-9])"#)
+    private static let frameRate = expression(#"(?i)(?<![a-z0-9])([0-9]{2,3}(?:[.,][0-9]{1,3})?)[ ._-]*fps(?![a-z0-9])"#)
+    private static let explicit4K = expression(#"(?i)(?<![a-z0-9])(?:4k|uhd)(?![a-z0-9])"#)
+    private static let dimensions = expression(#"(?i)(?<![0-9])([0-9]{3,5})[×x]([0-9]{3,5})(?![0-9])"#)
+
+    struct Hint {
+        let video: VideoFormat
+        func mayCopy(on receiverModelName: String?) -> Bool {
+            let model=(receiverModelName ?? "").lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+            let receiver=CastReceiverVideoProfile(modelName:model)
+            let known4K=receiver == .ultra || ["chromecast with google tv (4k)","google tv streamer","google tv streamer (4k)"].contains(model)
+            let allow4K=video.isHEVC && known4K
+            guard video.height<=(allow4K ? 2160:1080),video.width<=(allow4K ? 3840:1920) else{return false}
+            return receiver.canCopy(video)
+        }
+    }
+
+    static func hint(_ label: String) -> Hint? {
+        guard !label.isEmpty,label.utf8.count<=4096 else{return nil}
+        let ns=label as NSString
+        let range=NSRange(location:0,length:ns.length)
+        func matches(_ regex:NSRegularExpression)->[NSTextCheckingResult]{regex.matches(in:label,range:range)}
+        func group(_ match:NSTextCheckingResult,_ index:Int)->String? {
+            let r=match.range(at:index)
+            return r.location == NSNotFound ? nil:ns.substring(with:r)
+        }
+        let isAVC = !matches(avc).isEmpty
+        let isHEVC = !matches(hevc).isEmpty
+        guard isAVC != isHEVC,matches(other).isEmpty,matches(uncertainProfile).isEmpty,
+              !isAVC || matches(avcHighDepth).isEmpty else{return nil}
+        let sizes=matches(resolution)
+        let geometry=matches(dimensions).compactMap{match -> (Int,Int)? in
+            guard let w=group(match,1).flatMap(Int.init),let h=group(match,2).flatMap(Int.init) else{return nil}
+            return (w,h)
+        }
+        var heights=Set(sizes.compactMap{group($0,1).flatMap(Int.init)})
+        if heights.isEmpty {heights=Set(geometry.map{$0.1})}
+        guard heights.count == 1,let height=heights.first,
+              (matches(explicit4K).isEmpty || height == 2160) else{return nil}
+        guard geometry.allSatisfy({ $0.1<=height }) else{return nil}
+        let rates=(sizes.compactMap{group($0,2)}+matches(frameRate).compactMap{group($0,1)})
+            .compactMap{Double($0.replacingOccurrences(of:",",with:"."))}
+        guard Set(rates).count<=1,rates.allSatisfy({$0>0}) else{return nil}
+        let width=geometry.map{$0.0}.max() ?? 0
+        return Hint(video:VideoFormat(codec:isAVC ? "h264":"hevc",width:width,height:height,frameRate:rates.first ?? 0))
+    }
+
+    private static func expression(_ pattern:String)->NSRegularExpression { try! NSRegularExpression(pattern:pattern) }
+}
+
 struct VideoFormat: Equatable {
     let codec: String
     let width: Int

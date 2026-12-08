@@ -22,6 +22,7 @@ struct AddonStream: Decodable, Identifiable {
     let infoHash: String?
     let behaviorHints: Hints?
     let subtitles: [Subtitle]?
+    private(set) var videoCompatibilityHint: SourceVideoCompatibility.Hint? = nil
     enum CodingKeys: String, CodingKey { case url, name, description, title, infoHash, behaviorHints, subtitles }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy:CodingKeys.self)
@@ -32,6 +33,7 @@ struct AddonStream: Decodable, Identifiable {
         infoHash = try? c.decode(String.self, forKey:.infoHash)
         behaviorHints = try? c.decode(Hints.self, forKey:.behaviorHints)
         subtitles = try? c.decode([Subtitle].self, forKey:.subtitles)
+        videoCompatibilityHint = SourceVideoCompatibility.hint(filename ?? descriptionText)
     }
     struct Subtitle: Decodable { let url: String; let lang: String?; let id:String?; let label:String? }
     struct Hints: Decodable {

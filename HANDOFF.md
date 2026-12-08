@@ -1,3 +1,17 @@
+# Candidata 0.8.11 (72) · Fonti e lavoro evitabile
+
+FT-006 locale: tag “Video compatibile” nella lista Fonti, stimato dai metadati
+già disponibili rispetto al ricevitore connesso. Audio, sottotitoli e scelta
+del percorso effettivo non cambiano. Fonti ambigue non ricevono il tag.
+
+CB-014: il produttore FFmpeg segnala il completamento al posto del polling
+ogni 100 ms; annullamento e notifiche obsolete sono separati. Test energetico
+fisico ancora necessario. Non è un rilascio, non sostituisce la verifica dei
+sottotitoli sull'hardware, non chiude il test di backpressure della build 70.
+Vedi Docs/ENERGY.md per la procedura A/B.
+
+---
+
 # Candidata 0.8.7 (68) · Tracce integrate e salti
 
 CB-033/034 riaperti dalla prova fisica 67. Un file HEVC/AC-3 5.1 parte con sovrimpressione, poi un salto a 539,325 s produce un MP4 senza traccia video nella variante normalizzata. Il percorso video successivo riparte, mentre l’estrazione veloce della traccia riporta `track` e la scansione completa rimane in corso. L’utente segnala anche battute in anticipo su altre sorgenti. Il log non misura l’anticipo.

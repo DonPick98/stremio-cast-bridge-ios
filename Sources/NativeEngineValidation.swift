@@ -44,6 +44,25 @@ import ObjectiveC
         if let data=try? JSONSerialization.data(withJSONObject:rows){try? data.write(to:file,options:.atomic)}
     }
 
+    private static func failedProducerCompletion(documents:URL) async -> Bool {
+        let repair=AudioRepairPipe()
+        defer { repair.stop() }
+        let missing=documents.appendingPathComponent("missing-input-\(UUID().uuidString).mkv")
+        repair.testingOutput=documents.appendingPathComponent("repair-expected-failure.mkv")
+        var completions=0
+        repair.onFinish={ failed,code in
+            if failed,let code,code != 0 {completions+=1}
+        }
+        do {
+            _=try await repair.start(input:missing,position:0,audioIndex:0,subtitleIndex:nil)
+            for _ in 0..<50 {
+                if repair.finished {break}
+                try await Task.sleep(nanoseconds:100_000_000)
+            }
+            return repair.finished && repair.failed && completions==1
+        } catch {return false}
+    }
+
     static func run() async {
         let documents = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
         if let value=ProcessInfo.processInfo.environment["CAST_ENGINE_RANGE_PORT"], let port=UInt16(value), port>0 {
@@ -90,16 +109,22 @@ import ObjectiveC
             let repair = AudioRepairPipe()
             let repairedFile = documents.appendingPathComponent("repair-direct.mkv")
             repair.testingOutput = repairedFile
+            var successfulCompletions=0
+            repair.onFinish={ failed,code in
+                if !failed && code==0 { successfulCompletions+=1 }
+            }
             do {
                 _ = try await repair.start(input:documents.appendingPathComponent("CodecSamples/truehd.mkv"),position:0,audioIndex:0,subtitleIndex:nil)
                 for _ in 0..<300 { if repair.finished { break }; try await Task.sleep(nanoseconds:100_000_000) }
                 let checked = try await EmbeddedMediaEngine.inspect(repairedFile)
                 let metrics=repair.productionMetrics() ?? [:]
                 let measured=(Double(metrics["mediaSeconds"] ?? "") ?? 0)>0 && (Double(metrics["wallSeconds"] ?? "") ?? 0)>0 && (Int(metrics["bytes"] ?? "") ?? 0)>0
-                result["decoder"] = ["passed":!repair.failed && repair.finished && measured,"audio":checked.audioCodecsDescription,"video":checked.videoDescription,"metrics":metrics]
+                result["decoder"] = ["passed":!repair.failed && repair.finished && measured && successfulCompletions==1,"audio":checked.audioCodecsDescription,"video":checked.videoDescription,"metrics":metrics,"successCallbacks":successfulCompletions]
                 trace("producer statistics \(measured ? "passed":"failed")")
             } catch { result["decoder"] = ["passed":false,"error":error.localizedDescription] }
             repair.stop()
+            let completionFailure=await failedProducerCompletion(documents:documents)
+            result["failedProducerCompletion"]=completionFailure
             trace("core conversion")
             let source = VLCMedia(url:input)
             source.addOption(":sout=#transcode{acodec=mp4a,ab=192,channels=2}:std{access=file,mux=avformat{mux=mp4,options={movflags=frag_keyframe+empty_moov+default_base_moof}},dst=\(output.path)}")
@@ -128,7 +153,7 @@ import ObjectiveC
             result["tracks"] = tracks
             result["bytes"] = (try FileManager.default.attributesOfItem(atPath:output.path)[.size] as? NSNumber)?.intValue ?? 0
             let decoderPassed=(result["decoder"] as? [String:Any])?["passed"] as? Bool == true
-            result["passed"] = decoderPassed && suspensionDelegate && mediaControls && preparationMixes && cadencePassed && tracks.contains { ($0["codec"] as? String) == "h264" } && tracks.contains { ($0["codec"] as? String) == "mp4a" && ($0["channels"] as? Int) == 2 }
+            result["passed"] = decoderPassed && completionFailure && suspensionDelegate && mediaControls && preparationMixes && cadencePassed && tracks.contains { ($0["codec"] as? String) == "h264" } && tracks.contains { ($0["codec"] as? String) == "mp4a" && ($0["channels"] as? Int) == 2 }
             let inspected = try await EmbeddedMediaEngine.inspect(input)
             result["inputAudio"] = inspected.audioCodecsDescription
             result["inputVideoConversion"] = inspected.requiresVideoConversion

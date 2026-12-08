@@ -186,12 +186,24 @@ struct ContentView: View {
     private var sourcesCard: some View {
         VStack(alignment:.leading,spacing:4) {
             HStack { sectionLabel("Scegli la sorgente"); Spacer(); Text("\(cast.sources.count)").font(.caption).foregroundStyle(.tertiary) }.padding(.bottom,10)
+            Text(cast.sourceVideoReceiverModel == nil
+                 ? "Stima video per Chromecast classico. Audio e sottotitoli esclusi."
+                 : "Stima video dai dati della fonte. Audio e sottotitoli esclusi.")
+                .font(.caption2).foregroundStyle(.secondary).padding(.bottom,5)
             ForEach(Array(cast.sources.enumerated()),id:\.offset) { item in
                 Button { cast.choose(item.element) } label: {
                     HStack(spacing:12) {
                         VStack(alignment:.leading,spacing:5) {
                             Text(sourceTitle(item.element)).font(.subheadline.weight(.medium)).lineLimit(3).multilineTextAlignment(.leading)
                             Text(item.element.name ?? "Sorgente").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            if item.element.videoCompatibilityHint?.mayCopy(on:cast.sourceVideoReceiverModel) == true {
+                                Label("Video compatibile",systemImage:"checkmark.circle")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal,7).padding(.vertical,4)
+                                    .background(.green.opacity(0.13),in:Capsule())
+                                    .accessibilityLabel("Video probabilmente compatibile")
+                            }
                         }
                         Spacer(minLength:0)
                         sizeBadge(item.element).frame(width:90,alignment:.trailing)

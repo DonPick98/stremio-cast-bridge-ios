@@ -428,6 +428,7 @@ import Network
     private var lastDiagnosticSnapshot = Date.distantPast
     private var transferCheckpoint:(engine:ObjectIdentifier,time:Date,metrics:LocalTransferMetrics)?
     var displayTitle: String { MediaDisplayTitle.clean(selectedSource?.filename ?? selectedSource?.descriptionText.components(separatedBy:.newlines).first ?? "Video da Stremio") }
+    var sourceVideoReceiverModel: String? { connected ? castSession?.device.modelName : nil }
     var deviceName: String { castSession?.device.friendlyName ?? lastDevice?.friendlyName ?? "Chromecast" }
 
     private var backgroundServiceStopped=false

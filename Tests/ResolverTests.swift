@@ -22,6 +22,33 @@ actor ProgressLog {
 }
 @main struct ResolverTests {
     static func main() async throws {
+        // Source-list hints must never force or promise a playback route.
+        func likely(_ source:String,_ model:String?=nil)->Bool {
+            SourceVideoCompatibility.hint(source)?.mayCopy(on:model) == true
+        }
+        let classic="Chromecast"
+        let third="Chromecast (3rd gen)"
+        let ultra="Chromecast Ultra"
+        let streamer="Google TV Streamer (4K)"
+        let hd="Chromecast with Google TV (HD)"
+        precondition(likely("Test.1080p.x264.EAC3.mkv",classic))
+        precondition(likely("Test.720p60.H.264.mp4"))
+        precondition(!likely("Test.1080p60.H.264.mp4",classic))
+        precondition(likely("Test.1080p60.H.264.mp4",third))
+        precondition(likely("Test.1920x1080.avc1.23.976fps"))
+        precondition(!likely("Test.1080p.x265",classic))
+        precondition(likely("Test.1080p.x265.Main10",ultra))
+        precondition(likely("Test.2160p60.x265.10bit",streamer))
+        precondition(!likely("Test.2160p60.x265.10bit",hd))
+        precondition(!likely("Test.2160p60.x265.10bit","Unknown receiver"))
+        for uncertain in ["Test.1080p","Test.x264","Test.1080p.x264.x265","Test.1080p.x264.AV1",
+                          "Test.1080p.x264.Hi10P","Test.1080p.x264.10-bit","Test.1080p.x264.4:2:2",
+                          "Test.1080p.x265.DV","Test.2160p.x265.4096x2160",
+                          "Test.720p.1080p.x264","Test.1080p.4K.x264","Test.1080p30.x264.25fps",
+                          "Test.4320p.x265","Test.1080p.x264.HDR"] {
+            precondition(!likely(uncertain,streamer),"Misleading source badge: \(uncertain)")
+        }
+        print("Source video badges: conservative metadata, classic / 3rd-gen / Ultra / Google TV and ambiguous hints passed")
         precondition(CastContentIdentity.matches(expected:"https://example.test/movie",contentURL:"https://example.test/movie",contentID:"receiver-generated-id"))
         precondition(CastContentIdentity.matches(expected:"https://example.test/movie",contentURL:nil,contentID:"https://example.test/movie"))
         precondition(!CastContentIdentity.matches(expected:"https://example.test/movie",contentURL:"https://example.test/other",contentID:"unrelated"))
