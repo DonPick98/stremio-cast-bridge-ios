@@ -63,6 +63,22 @@ import ObjectiveC
         } catch {return false}
     }
 
+    private static func stoppedProducerDoesNotNotify(documents:URL) async -> Bool {
+        let repair=AudioRepairPipe()
+        defer { repair.stop() }
+        repair.testingOutput=documents.appendingPathComponent("cancelled-producer.mkv")
+        var completions=0
+        repair.onFinish={ _,_ in completions+=1 }
+        do {
+            _=try await repair.start(input:documents.appendingPathComponent("CodecSamples/truehd.mkv"),
+                                     position:0,audioIndex:0,subtitleIndex:nil)
+            repair.stop()
+            let completionsAtStop=completions
+            try await Task.sleep(nanoseconds:500_000_000)
+            return completions==completionsAtStop
+        } catch {return false}
+    }
+
     static func run() async {
         let documents = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
         if let value=ProcessInfo.processInfo.environment["CAST_ENGINE_RANGE_PORT"], let port=UInt16(value), port>0 {
@@ -125,6 +141,8 @@ import ObjectiveC
             repair.stop()
             let completionFailure=await failedProducerCompletion(documents:documents)
             result["failedProducerCompletion"]=completionFailure
+            let stoppedProducerQuiet=await stoppedProducerDoesNotNotify(documents:documents)
+            result["stoppedProducerQuiet"]=stoppedProducerQuiet
             trace("core conversion")
             let source = VLCMedia(url:input)
             source.addOption(":sout=#transcode{acodec=mp4a,ab=192,channels=2}:std{access=file,mux=avformat{mux=mp4,options={movflags=frag_keyframe+empty_moov+default_base_moof}},dst=\(output.path)}")
@@ -153,7 +171,7 @@ import ObjectiveC
             result["tracks"] = tracks
             result["bytes"] = (try FileManager.default.attributesOfItem(atPath:output.path)[.size] as? NSNumber)?.intValue ?? 0
             let decoderPassed=(result["decoder"] as? [String:Any])?["passed"] as? Bool == true
-            result["passed"] = decoderPassed && completionFailure && suspensionDelegate && mediaControls && preparationMixes && cadencePassed && tracks.contains { ($0["codec"] as? String) == "h264" } && tracks.contains { ($0["codec"] as? String) == "mp4a" && ($0["channels"] as? Int) == 2 }
+            result["passed"] = decoderPassed && completionFailure && stoppedProducerQuiet && suspensionDelegate && mediaControls && preparationMixes && cadencePassed && tracks.contains { ($0["codec"] as? String) == "h264" } && tracks.contains { ($0["codec"] as? String) == "mp4a" && ($0["channels"] as? Int) == 2 }
             let inspected = try await EmbeddedMediaEngine.inspect(input)
             result["inputAudio"] = inspected.audioCodecsDescription
             result["inputVideoConversion"] = inspected.requiresVideoConversion
