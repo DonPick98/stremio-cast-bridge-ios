@@ -21,6 +21,8 @@ import JavaScriptCore
     struct Output {let text:String;let bytes:Int;let requests:Int;let frames:Int}
     private let input:URL
     private let transport:IndexedRangeTransport
+    private let byteLimit:Int
+    private let timeLimit:Double
     private var context:JSContext?
     private var continuation:CheckedContinuation<Output,Error>?
     private var tasks:[UUID:Task<Void,Never>]=[:]
@@ -30,17 +32,17 @@ import JavaScriptCore
     private var bytes=0,requests=0
     private var lastProgress = ProcessInfo.processInfo.systemUptime
     private var active=true
-    init(input:URL,configuration:URLSessionConfiguration?=nil) {
-        self.input=input
+    init(input:URL,configuration:URLSessionConfiguration?=nil,byteLimit:Int=33_554_432,timeLimit:Double=12) {
+        self.input=input;self.byteLimit=byteLimit;self.timeLimit=timeLimit
         let config=configuration ?? URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest=5;config.timeoutIntervalForResource=12
         config.httpMaximumConnectionsPerHost=4;config.urlCache=nil
         config.httpCookieStorage=nil;config.urlCredentialStorage=nil
-        transport=IndexedRangeTransport(configuration:config)
+        transport=IndexedRangeTransport(configuration:config,byteLimit:byteLimit)
     }
-    static func extract(input:URL,ordinal:Int,language:String,format:String="ass",script:URL?=nil,configuration:URLSessionConfiguration?=nil) async throws -> Output {
+    static func extract(input:URL,ordinal:Int,language:String,format:String="ass",script:URL?=nil,configuration:URLSessionConfiguration?=nil,byteLimit:Int=33_554_432,timeLimit:Double=12) async throws -> Output {
         guard input.isFileURL || (input.scheme=="https" && input.user==nil && input.password==nil),ordinal>=0,ordinal<256,["ass","vtt"].contains(format) else{throw Failure.unavailable}
-        let job=IndexedCaptionExtraction(input:input,configuration:configuration)
+        let job=IndexedCaptionExtraction(input:input,configuration:configuration,byteLimit:byteLimit,timeLimit:timeLimit)
         return try await withTaskCancellationHandler(operation:{
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -127,7 +129,7 @@ import JavaScriptCore
                     try? await Task.sleep(nanoseconds:250_000_000)
                     guard !Task.isCancelled,let self,self.active else { return }
                     let now = ProcessInfo.processInfo.systemUptime
-                    if now-began >= 12 || now-self.lastProgress >= 1.5 {
+                    if now-began >= self.timeLimit || now-self.lastProgress >= 1.5 {
                         self.finish(.failure(Failure.limit))
                         return
                     }
@@ -137,12 +139,13 @@ import JavaScriptCore
     }
     private func read(first:Double,last:Double) async throws -> (Data,Int) {
         guard active,first.isFinite,last.isFinite,first>=0,last>=first,last-first<1_048_576,
-              first.rounded(.down)==first,last.rounded(.down)==last,last<Double(Int.max),requests<2048,bytes<33_554_432 else{throw Failure.limit}
+              first.rounded(.down)==first,last.rounded(.down)==last,last<Double(Int.max),requests<2048,bytes<byteLimit else{throw Failure.limit}
         requests+=1
         let start=Int(first),requestedEnd=Int(last)
         if input.isFileURL {
             let total=try input.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
             guard start<total else{throw Failure.range}
+            guard min(requestedEnd-start+1,total-start)<=byteLimit-bytes else{throw Failure.limit}
             let file=try FileHandle(forReadingFrom:input);defer{try? file.close()}
             try file.seek(toOffset:UInt64(start));let data=try file.read(upToCount:min(requestedEnd-start+1,total-start)) ?? Data()
             bytes+=data.count;return(data,total)
@@ -190,8 +193,9 @@ private final class IndexedRangeTransport:NSObject,URLSessionDataDelegate,@unche
     }
     private let lock=NSLock()
     private var entries:[Int:Entry]=[:],received=0
+    private let byteLimit:Int
     private var session:URLSession!
-    init(configuration:URLSessionConfiguration){super.init();session=URLSession(configuration:configuration,delegate:self,delegateQueue:nil)}
+    init(configuration:URLSessionConfiguration,byteLimit:Int){self.byteLimit=byteLimit;super.init();session=URLSession(configuration:configuration,delegate:self,delegateQueue:nil)}
     func read(request:URLRequest,start:Int,end:Int,size:Int?,validator:String?)async throws->(Data,HTTPURLResponse){
         let ticket=Ticket()
         return try await withTaskCancellationHandler(operation:{
@@ -225,7 +229,7 @@ private final class IndexedRangeTransport:NSObject,URLSessionDataDelegate,@unche
     func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data){
         lock.lock()
         guard let entry=entries[dataTask.taskIdentifier] else{lock.unlock();return}
-        guard entry.response != nil,entry.data.count+data.count<=entry.expected,received+data.count<=33_554_432 else{lock.unlock();fail(dataTask,IndexedCaptionExtraction.Failure.limit);return}
+        guard entry.response != nil,entry.data.count+data.count<=entry.expected,received+data.count<=byteLimit else{lock.unlock();fail(dataTask,IndexedCaptionExtraction.Failure.limit);return}
         entry.data.append(data);received+=data.count;lock.unlock()
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?){

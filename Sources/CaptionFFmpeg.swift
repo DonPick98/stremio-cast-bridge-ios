@@ -97,6 +97,35 @@ import AVFAudio
         }
         throw lastError
     }
+    /// Optional Auto Sync reference: no linear demux fallback and no A/V decode.
+    static func indexedAutoSyncReference(input:URL,ordinal:Int,track:RDTrack) async throws -> String {
+        guard input.isFileURL || (input.scheme == "https" && input.user == nil && input.password == nil)
+        else { throw CaptionFailure.input }
+        // Matroska header-only probing does not expose format.start_time.
+        // Use a small analyzed prefix so container time is actually verified.
+        var args = CaptionArguments.catalog(input:input,headerOnly:false)
+        if let index = args.firstIndex(of:"-probesize") { args[index+1] = "786432" }
+        if let index = args.firstIndex(of:"-analyzeduration") { args[index+1] = "800000" }
+        let probe = try CaptionProcess(args,kind:.probe)
+        defer { probe.stop() }
+        try await probe.wait(seconds:4)
+        let catalog = try CaptionCatalog.parse(probe.information())
+        let selected = try catalog.selected(ordinal:ordinal,vlcID:Int(track.key.dropFirst(4)),
+                                            language:track.language,codec:track.codec)
+        // The indexed reader exposes container time, not an arbitrary non-zero
+        // origin. Leave the current playback untouched if it cannot be verified.
+        guard let origin = selected.sourceStartTime, abs(origin)<0.05,
+              ["subrip","ass","ssa"].contains(selected.codec),
+              !selected.isForced, SubtitleAutoSync.usableLabel(selected.title) else { throw CaptionFailure.input }
+        let result = try await IndexedCaptionExtraction.extract(input:input,ordinal:selected.ordinal,
+            language:selected.language,format:selected.isASS ? "ass":"vtt",byteLimit:8_388_608,timeLimit:8)
+        let isASS = selected.isASS
+        return try await Task.detached(priority:.utility) {
+            let data = Data(result.text.utf8)
+            return try isASS ? SubtitleDocument.embeddedASS(data).text : SubtitleDocument.normalize(data)
+        }.value
+    }
+
     /// Bounded metadata fallback for VLC parsers that expose a zero frame rate.
     /// No whole-file scan, subtitle extraction or guessed 24/30 fps default.
     static func videoCadence(input:URL,codec:String,width:Int,height:Int) async throws -> VideoCadenceProbe? {

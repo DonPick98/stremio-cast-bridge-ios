@@ -91,6 +91,7 @@ struct CaptionTrack:Equatable {
     let language:String
     let title:String
     let sourceStartTime:Double?
+    var isForced:Bool = false
     var isText:Bool { Self.isTextCodec(codec) }
     var isASS:Bool { ["ass","ssa"].contains(codec) }
     static func canonicalCodec(_ value:String)->String {
@@ -117,7 +118,8 @@ struct CaptionCatalog {
             let codec = (stream["codec_name"] as? String ?? "unknown").lowercased()
             let tags = stream["tags"] as? [String:String] ?? [:]
             if stream["codec_type"] as? String == "subtitle" {
-                tracks.append(CaptionTrack(index:index,ordinal:tracks.count,codec:codec,language:tags["language"] ?? "und",title:String((tags["title"] ?? "").prefix(160)),sourceStartTime:sourceStart))
+                tracks.append(CaptionTrack(index:index,ordinal:tracks.count,codec:codec,language:tags["language"] ?? "und",title:String((tags["title"] ?? "").prefix(160)),sourceStartTime:sourceStart,
+                                           isForced:(stream["disposition"] as? [String:NSNumber])?["forced"]?.intValue == 1))
             } else if stream["codec_type"] as? String == "attachment", fonts.count < 8 {
                 let ext = ((tags["filename"] ?? "") as NSString).pathExtension.lowercased()
                 if ["ttf","otf","woff","woff2"].contains(ext) { fonts.append(CaptionFont(index:index,kind:ext)) }

@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var showTrackOptions = false
     @State private var showSubtitleAppearance = false
     @State private var showOnlineSubtitles = false
+    @State private var autoStartSubtitles = false
     @State private var showSubtitleSync = false
     @State private var diagnosticsCopied = false
     @State private var showPreferences=false
@@ -93,7 +94,7 @@ struct ContentView: View {
             .sheet(isPresented:$cast.showSetup) { AddonSetupView().environmentObject(cast) }
             .sheet(isPresented:$showTrackOptions) { TrackOptionsView().environmentObject(cast) }
             .sheet(isPresented:$showSubtitleAppearance) { SubtitleAppearanceView().environmentObject(cast) }
-            .sheet(isPresented:$showOnlineSubtitles) { SubtitleBrowserView().environmentObject(cast) }
+            .sheet(isPresented:$showOnlineSubtitles) { SubtitleBrowserView(autoStart:autoStartSubtitles).environmentObject(cast) }
             .sheet(isPresented:$showSubtitleSync) { SubtitlePhraseSyncView().environmentObject(cast) }
             .sheet(item:$trackPicker,onDismiss:finishTrackAction) { snapshot in
                 TrackSelectionSheet(snapshot:snapshot,onSelect:{ key in
@@ -257,7 +258,7 @@ struct ContentView: View {
                     label: { quickTrackLabel("Audio",selection:audioSummary(media),icon:"waveform") }
                     .buttonStyle(.plain)
                 Divider().frame(height:40)
-                Button { trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:false,actions:[.online,.sync]) }
+                Button { trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:false,actions:[.auto,.online,.sync]) }
                     label: { quickTrackLabel("Sottotitoli",selection:subtitleSummary(media),icon:"captions.bubble") }
                     .buttonStyle(.plain)
             }.padding(.vertical,18).id(cast.sourceRevision)
@@ -273,7 +274,7 @@ struct ContentView: View {
     }
     private func finishTrackAction() {
         let action=pendingTrackAction;pendingTrackAction=nil
-        if action == .online { showOnlineSubtitles=true }
+        if action == .online || action == .auto { autoStartSubtitles = action == .auto; showOnlineSubtitles=true }
         else if action == .sync { showSubtitleSync=true }
     }
     private var playButton: some View {
@@ -330,10 +331,14 @@ struct ContentView: View {
 }
 
 private enum TrackPickerAction:String,Identifiable {
-    case online,sync
+    case auto,online,sync
     var id:String { rawValue }
-    var title:String { self == .online ? "Stremio e OpenSubtitles":"Sincronizza sottotitoli" }
-    var icon:String { self == .online ? "magnifyingglass":"clock" }
+    var title:String {
+        switch self { case .auto: return "Auto Sync"; case .online: return "Stremio e OpenSubtitles"; case .sync: return "Sincronizza sottotitoli" }
+    }
+    var icon:String {
+        switch self { case .auto: return "wand.and.stars"; case .online: return "magnifyingglass"; case .sync: return "clock" }
+    }
 }
 
 /// Capture only on an explicit tap. Playback ticks and completed extraction
@@ -884,11 +889,17 @@ private struct SubtitlePhraseSyncView: View {
 }
 
 private struct SubtitleBrowserView:View {
+    var autoStart = false
     @EnvironmentObject private var cast:CastController
     @Environment(\.dismiss) private var dismiss
     @State private var language = "en"
     @State private var query = ""
     @State private var chosenID:String?
+    @State private var autoAttempt:UUID?
+    @State private var autoBusy = false
+    @State private var autoNotice:String?
+    @State private var autoFailed = false
+    @State private var autoLanguage:String?
     private var languages:[String] { Array(Set(["it","en",cast.defaultSubtitleLanguage]+(cast.onlineSubtitles+cast.sourceSubtitleOptions).map{SubtitleLanguage.code($0.lang)})).filter{!["none","off"].contains($0)}.sorted { SubtitleLanguage.name($0) < SubtitleLanguage.name($1) } }
     private func visible(_ values:[OnlineSubtitle]) -> [OnlineSubtitle] { values.filter{SubtitleLanguage.code($0.lang) == language && (query.isEmpty || ($0.title+" "+$0.detail).localizedCaseInsensitiveContains(query))} }
     var body:some View {
@@ -897,6 +908,18 @@ private struct SubtitleBrowserView:View {
                 Section {
                     Picker("Lingua",selection:$language) { ForEach(languages,id:\.self) { Text(SubtitleLanguage.name($0)).tag($0) } }
                     if let media = cast.prepared { Text("Il tuo video · "+media.videoDescription).font(.footnote).foregroundStyle(.secondary) }
+                    Button { autoAttempt = UUID() } label: {
+                        if autoBusy { HStack { ProgressView(); Text("Confronto i tempi…") } }
+                        else { Label("Auto Sync",systemImage:"wand.and.stars") }
+                    }.disabled(autoBusy || cast.subtitleDownloadBusy || cast.loading || cast.prepared == nil)
+                        .accessibilityIdentifier("subtitle-auto-sync")
+                    if let autoNotice { Text(autoNotice).font(.footnote).foregroundStyle(autoFailed ? Color.orange : Color.secondary) }
+                    if cast.canUndoAutoSync {
+                        Button("Annulla Auto Sync") {
+                            cast.undoAutoSync()
+                            autoNotice = "Ripristinata la traccia precedente."; autoFailed = false
+                        }
+                    }
                 }
                 if !visible(cast.sourceSubtitleOptions).isEmpty {
                     Section("Forniti dalla sorgente Stremio") { ForEach(visible(cast.sourceSubtitleOptions)) { subtitleRow($0) } }
@@ -913,23 +936,69 @@ private struct SubtitleBrowserView:View {
                     ToolbarItem(placement:.cancellationAction) { Button("Chiudi") { dismiss() } }
                     ToolbarItem(placement:.primaryAction) { Button { cast.searchSubtitles(refresh:true) } label: { Image(systemName:"arrow.clockwise") }.disabled(cast.subtitleSearchBusy) }
                 }
-                .task { let wanted = cast.defaultSubtitleLanguage; language = ["none","off"].contains(wanted) ? "en" : wanted; cast.searchSubtitles() }
-                .onChange(of:cast.selectedOnlineSubtitleID) { id in if id == chosenID { dismiss() } }
+                .task {
+                    let wanted = cast.selectedSubtitle == "external" ? cast.externalSubtitleLanguage : cast.defaultSubtitleLanguage
+                    let code = SubtitleLanguage.code(wanted)
+                    language = ["none","off","und",""].contains(code) ? "it" : code
+                    if autoStart { autoAttempt = UUID() }
+                    else { cast.searchSubtitles() }
+                }
+                .task(id:autoAttempt) {
+                    if autoAttempt != nil { await runAutoSync() }
+                }
+                .onChange(of:language) { _ in
+                    guard let autoLanguage, autoLanguage != language else { return }
+                    if autoBusy { autoAttempt = nil; autoBusy = false }
+                    autoNotice = nil
+                }
+                .onChange(of:cast.selectedOnlineSubtitleID) { id in if let chosenID, id == chosenID { dismiss() } }
                 .onChange(of:cast.subtitleDownloadBusy) { active in if !active, chosenID != nil, cast.selectedOnlineSubtitleID == chosenID, cast.subtitleIssue == nil { dismiss() } }
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
     }
+    @MainActor private func runAutoSync() async {
+        autoLanguage = language; autoBusy = true; autoNotice = nil; autoFailed = false
+        defer { if !Task.isCancelled { autoBusy = false } }
+        do {
+            let result = try await cast.autoSyncSubtitles(language:language)
+            try Task.checkCancellation()
+            switch result {
+            case .applied(let delay):
+                if delay == 0 { autoNotice = "Scelta la versione già in sincrono." }
+                else {
+                    let amount = abs(delay).formatted(.number.precision(.fractionLength(1)))
+                    autoNotice = delay < 0 ? "Traccia scelta · anticipo di \(amount) s." : "Traccia scelta · ritardo di \(amount) s."
+                }
+            case .alreadyAligned:
+                autoNotice = "La traccia attiva è già in sincrono."
+            case .noReference:
+                autoNotice = "Non trovo una traccia di riferimento leggibile in questa lingua."; autoFailed = true
+            case .noMatch:
+                autoNotice = "Nessuna corrispondenza affidabile. Non ho cambiato la traccia."; autoFailed = true
+            case .busy:
+                autoNotice = "Aspetta che la riproduzione riprenda, poi riprova."; autoFailed = true
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if !Task.isCancelled { autoNotice = "Non sono riuscita a confrontare i sottotitoli."; autoFailed = true }
+        }
+    }
+
     private func subtitleRow(_ subtitle:OnlineSubtitle) -> some View {
         Button { chosenID = subtitle.id; cast.pickSubtitle(subtitle) } label: {
             HStack(spacing:12) {
                 VStack(alignment:.leading,spacing:5) {
                     Text(subtitle.title).font(.subheadline).foregroundStyle(.primary).lineLimit(3)
+                    if cast.autoSyncBestSubtitle == subtitle {
+                        Text("Migliore").font(.caption.weight(.semibold)).foregroundStyle(CastPalette.accent)
+                    }
                     if !subtitle.detail.isEmpty { Text(subtitle.detail).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
                 }
                 Spacer(minLength:0)
                 if cast.subtitleDownloadBusy && chosenID == subtitle.id { ProgressView() }
                 else if cast.selectedOnlineSubtitleID == subtitle.id { Image(systemName:"checkmark").foregroundStyle(CastPalette.accent) }
             }.padding(.vertical,5)
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).disabled(autoBusy)
     }
 }
 

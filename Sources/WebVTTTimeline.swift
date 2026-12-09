@@ -93,6 +93,81 @@ enum SubtitleCalibration {
     }
 }
 
+/// Conservative one-shot matching against an embedded text track from the
+/// same file. Timing comes from raw cues, not the current manual correction.
+enum SubtitleAutoSync {
+    struct Match: Sendable {
+        let delay: Double
+        let support: Int
+        let coverage: Double
+        let residual: Double
+        func outranks(_ other: Self) -> Bool {
+            if support != other.support { return support > other.support }
+            if abs(coverage - other.coverage) > 0.001 { return coverage > other.coverage }
+            if abs(residual - other.residual) > 0.03 { return residual < other.residual }
+            return abs(delay) < abs(other.delay)
+        }
+    }
+
+    private struct Anchor {
+        let start: Double
+        let duration: Double
+    }
+
+    static func usableLabel(_ label: String) -> Bool {
+        let words = label.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+        return !words.contains { ["forced", "forzati", "forzato", "forzate", "sign", "signs",
+                                  "cartelli", "songs", "commentary", "commento"].contains($0) }
+    }
+
+    static func match(reference: [SubtitleCue], candidate: [SubtitleCue]) -> Match? {
+        let referenceKeys = anchors(reference), candidateKeys = anchors(candidate)
+        let pairs = candidateKeys.compactMap { key, cue -> (Double, Double)? in
+            guard let baseline = referenceKeys[key],
+                  abs(baseline.duration - cue.duration) <= 1.2 else { return nil }
+            return (cue.start, baseline.start - cue.start)
+        }.sorted { $0.0 < $1.0 }
+        guard pairs.count >= 8, let first = pairs.first, let last = pairs.last,
+              last.0 - first.0 >= 90 else { return nil }
+        let count = pairs.count / 3
+        let coverage = Double(pairs.count) / Double(max(referenceKeys.count, candidateKeys.count))
+        guard coverage >= 0.45 else { return nil }
+        let offset = median(pairs.map { $0.1 })
+        guard abs(offset) <= 30, abs(median(pairs.prefix(count).map { $0.1 }) -
+              median(pairs.suffix(count).map { $0.1 })) <= 0.35 else { return nil }
+        let errors = pairs.map { abs($0.1 - offset) }
+        let support = errors.filter { $0 <= 0.35 }.count
+        guard Double(support) / Double(pairs.count) >= 0.85 else { return nil }
+        // Display/apply on the same tenth-second grid as the existing timing UI.
+        let delay = (offset * 10).rounded() / 10
+        return Match(delay: delay == 0 ? 0 : delay, support: support, coverage: coverage,
+                     residual: median(errors))
+    }
+
+    private static func anchors(_ cues: [SubtitleCue]) -> [String: Anchor] {
+        var unique: [String: Anchor] = [:]
+        var repeated = Set<String>()
+        for cue in cues.prefix(6_000) {
+            if Task.isCancelled { return [:] }
+            guard cue.start.isFinite, cue.end.isFinite, cue.start >= 0,
+                  (0.25...12).contains(cue.end - cue.start) else { continue }
+            let text = SubtitleCue.searchKey(String(cue.text.prefix(360)))
+            let words = text.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+            guard words.count >= 4, words.joined().count >= 14 else { continue }
+            let key = words.joined(separator: " ")
+            if repeated.contains(key) { continue }
+            if unique.removeValue(forKey: key) != nil { repeated.insert(key); continue }
+            unique[key] = Anchor(start: cue.start, duration: cue.end - cue.start)
+        }
+        return unique
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        let sorted = values.sorted(), middle = sorted.count / 2
+        return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+    }
+}
+
 enum WebVTTTimeline {
     private static let timing = #"^(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})\s+-->\s+(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})(.*)$"#
 

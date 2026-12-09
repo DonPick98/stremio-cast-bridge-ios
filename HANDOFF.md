@@ -1,3 +1,21 @@
+# Candidata 0.8.12 (73) · Auto Sync
+
+Auto Sync nel selettore dei sottotitoli: cerca un riferimento incorporato
+nella stessa lingua e classifica al massimo tre versioni usando battute
+distintive. Usa prioritariamente un testo già pronto; l'alternativa accetta
+solo estrazione MKV indicizzata a clock verificato, con budget di 8 MiB e
+senza scansione lineare. Corregge lo scarto costante, non la deriva o i
+montaggi diversi. Non usa trascrizione, servizi Auto Sync a pagamento o
+modifiche al ricevitore. Rimangono i comandi manuali e Annulla.
+
+La correzione è per la sessione, senza sovrascrivere valori manuali salvati.
+Il Cast può usare la traccia già registrata o il suo normale percorso di
+caricamento. Verificare su TV: traccia selezionata e realmente leggibile,
+offset noto prima e dopo un salto, pausa conservata, annullamento e fonte
+cambiata durante l'analisi. Nessuna dichiarazione di collaudo fisico.
+
+---
+
 # Candidata 0.8.11 (72) · Fonti e lavoro evitabile
 
 FT-006 locale: tag “Video compatibile” nella lista Fonti, stimato dai metadati

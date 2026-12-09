@@ -1682,6 +1682,7 @@ import Network
     }
     var defaultSubtitleLanguage:String { PlaybackPreferences.subtitleLanguage(handoff:handoff?.subtitleLanguage) }
     private func clearSubtitleChoices() {
+        autoSyncBestSubtitle = nil; autoSyncUndo = nil
         independentCaptions.clearSource()
         subtitleChoices.invalidate(); subtitleSearchTask?.cancel(); subtitlePickTask?.cancel()
         embeddedCaptionTask?.cancel(); embeddedCaptionTask = nil; attemptedEmbeddedCaptions.removeAll()
@@ -1726,6 +1727,7 @@ import Network
     }
     func pickSubtitle(_ subtitle:OnlineSubtitle) {
         guard let url = OnlineSubtitle.safeURL(subtitle.url) else { return }
+        autoSyncBestSubtitle = nil; autoSyncUndo = nil
         directCaptionTask?.cancel();directCaptionTask=nil;directCaptionAttempt="";standardCaptions.cancelPreparation()
         subtitleChoices.invalidate(); let choice = subtitleChoices.generation, source = sourceRequests.generation
         trackApplyTask?.cancel(); trackApplyTask = nil
@@ -1755,6 +1757,152 @@ import Network
             }
         }
     }
+    enum AutoSyncResult {
+        case applied(Double), alreadyAligned, noReference, noMatch, busy
+    }
+    private struct AutoSyncState: Equatable {
+        let selection: SubtitleSyncSelection
+        let online: OnlineSubtitle?
+        let delay: Double
+        let fps: Double?
+        let scale: Double?
+        let audio: String
+    }
+    private var autoSyncState: AutoSyncState {
+        AutoSyncState(selection:subtitleSyncSelection,online:selectedOnlineSubtitle,delay:subtitleDelay,
+                      fps:subtitleSourceFrameRate,scale:subtitleMeasuredScale,audio:selectedAudio)
+    }
+    private var autoSyncUndo:(before:AutoSyncState,after:AutoSyncState)?
+    @Published private(set) var autoSyncBestSubtitle:OnlineSubtitle?
+    var canUndoAutoSync:Bool { autoSyncUndo?.after == autoSyncState && canApplyAutoSync }
+    private var canApplyAutoSync:Bool {
+        guard prepared != nil, !busy, !episodeBusy, !loading, !loadPending, !checkingStream,
+              !subtitleDownloadBusy, subtitleRequest == nil, (!hasLoaded || !trackChangePending),
+              timeline.target == nil, timeline.queuedTarget == nil else { return false }
+        return !hasLoaded || (ownsCurrentMedia && !userSeeking && subtitleSyncPlaybackTime != nil)
+    }
+
+    /// No donor audio decoding, whole-media fallback, or change on weak evidence.
+    func autoSyncSubtitles(language rawLanguage:String) async throws -> AutoSyncResult {
+        let language = SubtitleLanguage.code(rawLanguage), initial = autoSyncState
+        guard canApplyAutoSync, let media = prepared else { return .busy }
+        func ensureCurrent() throws {
+            try validateSource(initial.selection.source)
+            guard initial == autoSyncState, media.directURL == prepared?.directURL else { throw CancellationError() }
+        }
+        let embedded = media.subtitles.enumerated().filter { _, track in
+            SubtitleLanguage.code(track.language) == language && CaptionTrack.isTextCodec(track.codec)
+                && SubtitleAutoSync.usableLabel(track.label)
+        }
+        guard !embedded.isEmpty else { return .noReference }
+        var referenceText:String?
+        for (ordinal, track) in embedded.prefix(3) {
+            if let cached = cachedCaptionCatalog, cached.0 == media.directURL,
+               let metadata = try? cached.1.selected(ordinal:ordinal,vlcID:Int(track.key.dropFirst(4)),
+                                                     language:track.language,codec:track.codec),
+               metadata.isForced || !SubtitleAutoSync.usableLabel(metadata.title) { continue }
+            if extractedCaptionKey == track.key, let extractedCaptionText { referenceText = extractedCaptionText; break }
+            let key = CaptionDocumentCache.key(input:media.directURL,track:track.key)
+            if let cached = completeCaptionCache.get(key) { referenceText = cached; break }
+        }
+        if referenceText == nil, let (ordinal,track) = embedded.first {
+            referenceText = try? await CaptionExtractor.indexedAutoSyncReference(input:media.directURL,ordinal:ordinal,track:track)
+        }
+        try ensureCurrent()
+        guard let referenceText else { return .noReference }
+        let reference = try await Task.detached(priority:.utility) { try WebVTTTimeline.phrases(referenceText) }.value
+        try ensureCurrent()
+        guard reference.count >= 8 else { return .noReference }
+
+        if onlineSubtitles.isEmpty {
+            searchSubtitles()
+            await subtitleSearchTask?.value
+            try ensureCurrent()
+        }
+        let external = (selectedOnlineSubtitle.map { [$0] } ?? []) + sourceSubtitleOptions + onlineSubtitles
+        var seen = Set<URL>()
+        var candidates:[(OnlineSubtitle,URL,String?)] = []
+        for option in external where SubtitleLanguage.code(option.lang) == language
+            && SubtitleAutoSync.usableLabel(option.title) {
+            guard let url = OnlineSubtitle.safeURL(option.url), seen.insert(url).inserted else { continue }
+            candidates.append((option,url,captionCache[url]))
+            if candidates.count == 3 { break }
+        }
+        if candidates.isEmpty { return .noMatch }
+
+        // Send only URL and cached text to the utility tasks. No controller
+        // access, source credentials, or data shared with a sync service.
+        struct Evaluated:Sendable {
+            let index:Int
+            let text:String
+            let match:SubtitleAutoSync.Match
+        }
+        let best = await withTaskGroup(of:Evaluated?.self,returning:Evaluated?.self) { group in
+            for (index,candidate) in candidates.enumerated() {
+                let (_,url,cached) = candidate
+                group.addTask(priority:.utility) {
+                    do {
+                        try Task.checkCancellation()
+                        let text:String
+                        if let cached { text = cached } else { text = try await WebVTTTimeline.fetch(url) }
+                        let cues = try WebVTTTimeline.phrases(text)
+                        guard let match = SubtitleAutoSync.match(reference:reference,candidate:cues) else { return nil }
+                        return Evaluated(index:index,text:text,match:match)
+                    } catch { return nil }
+                }
+            }
+            var matches:[Evaluated] = []
+            for await match in group { if let match { matches.append(match) } }
+            // Candidate order breaks ties; completion/network order never does.
+            var winner:Evaluated?
+            for match in matches.sorted(by:{ $0.index < $1.index }) {
+                if let current = winner, !match.match.outranks(current.match) { continue }
+                winner = match
+            }
+            return winner
+        }
+        try ensureCurrent()
+        guard let best else { return .noMatch }
+        guard canApplyAutoSync else { return .busy }
+        let (option,url,_) = candidates[best.index]
+        let sameTrack = selectedSubtitle == "external" && externalSubtitleURL == url
+        if sameTrack && subtitleDelay == best.match.delay && subtitleTimeScale == 1 {
+            autoSyncBestSubtitle = option
+            return .alreadyAligned
+        }
+        if captionCache.count >= 8, captionCache[url] == nil { captionCache.removeAll() }
+        captionCache[url] = best.text
+        captionFailures[url] = nil
+        setAutoSyncChoice(key:"external",online:option,delay:best.match.delay,fps:nil,scale:nil)
+        autoSyncUndo = (initial,autoSyncState)
+        autoSyncBestSubtitle = option
+        return .applied(best.match.delay)
+    }
+
+    func undoAutoSync() {
+        guard canUndoAutoSync, let undo = autoSyncUndo else { return }
+        autoSyncUndo = nil
+        autoSyncBestSubtitle = nil
+        let previous = undo.before
+        setAutoSyncChoice(key:previous.selection.key,online:previous.online,delay:previous.delay,
+                          fps:previous.fps,scale:previous.scale)
+    }
+
+    private func setAutoSyncChoice(key:String,online:OnlineSubtitle?,delay:Double,fps:Double?,scale:Double?) {
+        subtitleChoices.invalidate()
+        subtitlePickTask?.cancel(); subtitlePickTask = nil
+        subtitleWindowTask?.cancel(); subtitleWindowTask = nil
+        directCaptionTask?.cancel(); directCaptionTask = nil; directCaptionAttempt = ""
+        // Keep any already registered URLs for the exact-variant fast path.
+        subtitleIssue = nil; subtitlePlaybackWarning = nil
+        selectedSubtitle = key; selectedOnlineSubtitle = online
+        subtitleDelay = delay; subtitleSourceFrameRate = fps; subtitleMeasuredScale = scale
+        // Auto Sync is session-only so existing saved manual values are intact.
+        // Existing LOAD logic first tries an exact receiver track switch, then
+        // falls back to one ordinary load with the current playback intent.
+        if hasLoaded { load(preservePosition:true) }
+    }
+
     private func restoreSubtitleDelay(fallback:Double = 0) {
         let saved = subtitlePreferenceKey.flatMap{UserDefaults.standard.object(forKey:$0) as? NSNumber}?.doubleValue
         subtitleDelay = SubtitleWindow.normalized(saved ?? fallback)
@@ -1816,10 +1964,11 @@ import Network
         let source:UUID
         let choice:UUID
         let track:String
+        let key:String
     }
     var subtitleSyncSelection: SubtitleSyncSelection {
         let track = selectedSubtitle == "embedded" && !extractedCaptionKey.isEmpty ? extractedCaptionKey : subtitleIdentity
-        return SubtitleSyncSelection(source:sourceRequests.generation,choice:subtitleChoices.generation,track:track)
+        return SubtitleSyncSelection(source:sourceRequests.generation,choice:subtitleChoices.generation,track:track,key:selectedSubtitle)
     }
     var subtitleSyncPlaybackTime: Double? {
         guard connected, !rejoinStatus.pending, !backgroundServiceStopped, hasLoaded, !loading, !loadPending,
@@ -1879,6 +2028,7 @@ import Network
         applyChangedSubtitleTiming(delay)
     }
     private func applyChangedSubtitleTiming(_ delay:Double) {
+        autoSyncBestSubtitle = nil; autoSyncUndo = nil
         subtitleWindowTask?.cancel(); subtitleWindowTask = nil
         if directCaptionTask != nil {
             directCaptionTask?.cancel(); directCaptionTask = nil; directCaptionAttempt = ""
@@ -2059,6 +2209,7 @@ import Network
     func tracksChanged(audio:Bool) {
         PlaybackDiagnostics.record(.tracks,["kind":audio ? "audio" : "subtitle","audio":selectedAudio,"subtitle":selectedSubtitle,"position":PlaybackDiagnostics.number(position)])
         if !audio {
+            autoSyncBestSubtitle = nil; autoSyncUndo = nil
             PlaybackDiagnostics.record(.tracks,["phase":"subtitle_route","subtitle":selectedSubtitle,"codec":prepared?.subtitles.first(where:{$0.key==selectedSubtitle})?.codec ?? "external","kind":selectedEmbeddedText ? "text":selectedSubtitle.hasPrefix("vlc_") ? "overlay":"separate"])
             if let url=externalSubtitleURL { captionFailures[url]=nil }
         }

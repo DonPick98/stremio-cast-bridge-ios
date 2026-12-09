@@ -1,7 +1,7 @@
 name: Validate subtitle documents
 on:
   push:
-    branches: [fix/playback-recovery-20261103]
+    branches: [feat/subtitle-autosync-dec09, fix/playback-recovery-20261103]
     paths:
       - 'Sources/CaptionModel.swift'
       - 'Sources/SubtitleDocument.swift'
@@ -10,6 +10,7 @@ on:
       - 'Sources/WebVTTTimeline.swift'
       - 'Sources/PlaybackPreferences.swift'
       - 'Tests/CaptionModelTests.swift'
+      - 'Tests/SubtitleAutoSyncTests.swift'
       - 'Tests/SubtitleCatalogTests.swift'
       - 'Tests/OpenSourceSubtitleTests.swift'
       - 'Tests/SubtitleFetchTests.swift'
@@ -35,6 +36,8 @@ jobs:
           /tmp/opensource-subtitle-tests
           swiftc -swift-version 5 -parse-as-library Sources/PlayableStreamHeader.swift Sources/WebVTTTimeline.swift Sources/SubtitleDocument.swift Tests/WebVTTTimelineTests.swift -o /tmp/caption-timeline-tests
           /tmp/caption-timeline-tests
+          swiftc -swift-version 5 -parse-as-library Sources/PlayableStreamHeader.swift Sources/WebVTTTimeline.swift Sources/SubtitleDocument.swift Tests/SubtitleAutoSyncTests.swift -o /tmp/subtitle-autosync-tests
+          /tmp/subtitle-autosync-tests
   captions:
     runs-on: macos-15-intel
     timeout-minutes: 10

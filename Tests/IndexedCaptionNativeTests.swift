@@ -37,6 +37,11 @@ private final class RangeFixture:URLProtocol {
             do{_=try await IndexedCaptionExtraction.extract(input:URL(string:"https://range.example/"+path)!,ordinal:0,language:"eng",script:script,configuration:config);preconditionFailure("Invalid range accepted")}
             catch is IndexedCaptionExtraction.Failure{}
         }
+        do {
+            _ = try await IndexedCaptionExtraction.extract(input:URL(string:"https://range.example/ok")!,
+                ordinal:0,language:"eng",script:script,configuration:config,byteLimit:1)
+            preconditionFailure("Auto Sync byte budget ignored")
+        } catch is IndexedCaptionExtraction.Failure {}
         let held=Task{try await IndexedCaptionExtraction.extract(input:URL(string:"https://range.example/hold")!,ordinal:0,language:"eng",script:script,configuration:config)}
         try await Task.sleep(nanoseconds:50_000_000);held.cancel()
         do{_=try await held.value;preconditionFailure("In-flight cancellation ignored")}catch is CancellationError{}
