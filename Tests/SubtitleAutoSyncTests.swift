@@ -29,6 +29,16 @@ import Foundation
         let complete = SubtitleAutoSync.match(reference:reference,candidate:reference)!
         let lesser = SubtitleAutoSync.match(reference:reference,candidate:Array(reference.prefix(50)))!
         precondition(complete.outranks(lesser) && !lesser.outranks(complete))
+        func automatic(_ candidate:[SubtitleCue]) -> Double? {
+            SubtitleAutoSync.automaticDelay(SubtitleAutoSync.match(reference:reference,candidate:candidate))
+        }
+        precondition(automatic(reference) == nil)
+        precondition(automatic(fixtures { t,_ in t+0.3 }) == nil)
+        precondition(automatic(fixtures { t,_ in t+2 }) == -2)
+        precondition(automatic(fixtures { t,_ in t-1.6 }) == 1.6)
+        precondition(automatic(fixtures { t,i in t+2+Double(i%3-1)*0.25 }) == nil)
+        precondition(automatic(fixtures { t,i in t+(i<30 ? 0 : 5) }) == nil)
+        precondition(automatic(Array(fixtures { t,_ in t+2 }.prefix(32))) == nil)
         let encoded = "WEBVTT\n\n" + reference.map {
             func stamp(_ t:Double)->String {
                 let ms = Int((t * 1000).rounded())

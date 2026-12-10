@@ -914,6 +914,15 @@ private struct SubtitleBrowserView:View {
                     }.disabled(autoBusy || cast.subtitleDownloadBusy || cast.loading || cast.prepared == nil)
                         .accessibilityIdentifier("subtitle-auto-sync")
                     if let autoNotice { Text(autoNotice).font(.footnote).foregroundStyle(autoFailed ? Color.orange : Color.secondary) }
+                    if let delay = cast.automaticAppliedDelay {
+                        Text("Auto Sync applicato: "+String(format:"%+.1f s",delay))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else if let delay = cast.automaticSubtitleDelay {
+                        Button("Applica correzione rilevata") { cast.applySuggestedAutomaticTiming() }
+                            .disabled(!cast.canApplyAutomaticSubtitleSuggestion)
+                        Text("Correzione: "+String(format:"%+.1f s",delay)+". La TV potrebbe ricaricare il video dal punto attuale.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     if cast.canUndoAutoSync {
                         Button("Annulla Auto Sync") {
                             cast.undoAutoSync()

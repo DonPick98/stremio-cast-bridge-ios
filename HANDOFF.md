@@ -1,3 +1,15 @@
+# Candidata 0.8.13 (74) · Auto Sync in automatico
+
+Estende la 73 con un tentativo conservativo per traccia esterna e sorgente.
+Riferimento testuale interno nella stessa lingua; ignora scarti inferiori
+a 0,7 s e le calibrazioni utente. Nessuna ricerca automatica di altre
+versioni, ricodifica, o servizio remoto di sincronizzazione. La correzione
+automatica non chiama LOAD sul Cast in corso: usa il canale indipendente o
+una variante già registrata. Per altri casi propone la correzione nel menu.
+Collaudo hardware ancora da fare.
+
+---
+
 # Candidata 0.8.12 (73) · Auto Sync
 
 Auto Sync nel selettore dei sottotitoli: cerca un riferimento incorporato

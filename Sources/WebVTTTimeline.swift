@@ -109,6 +109,12 @@ enum SubtitleAutoSync {
         }
     }
 
+    static func automaticDelay(_ match: Match?) -> Double? {
+        guard let match, match.support >= 10, match.coverage >= 0.60,
+              match.residual <= 0.18, abs(match.delay) >= 0.70 else { return nil }
+        return match.delay
+    }
+
     private struct Anchor {
         let start: Double
         let duration: Double
