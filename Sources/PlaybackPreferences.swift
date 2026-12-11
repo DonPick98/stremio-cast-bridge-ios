@@ -1,7 +1,7 @@
 import Foundation
 
 enum PlaybackPreferences {
-    static let appSettingKeys = ["cast.series.autoplay","cast.series.autoplayDelay","cast.series.matchSource","cast.series.specials","cast.series.webFallback","cast.series.autoReturn","cast.series.sourceAttempts","cast.preferred.audio","cast.preferred.subtitle","cast.preferred.subtitleSource"]
+    static let appSettingKeys = ["cast.background.extended","cast.series.autoplay","cast.series.autoplayDelay","cast.series.matchSource","cast.series.specials","cast.series.webFallback","cast.series.autoReturn","cast.series.sourceAttempts","cast.preferred.audio","cast.preferred.subtitle","cast.preferred.subtitleSource"]
     static func resetAppSettings(defaults:UserDefaults = .standard) {
         for key in appSettingKeys { defaults.removeObject(forKey:key) }
     }

@@ -1,3 +1,11 @@
+# Candidata 0.8.14 (75) · fix/castbridge-reliability-75
+
+Base a6401ff7. CB-001/014: elaborazione prolungata opzionale, disattivata per default. Controlli di sistema separati dal lettore locale in modalità diretta. Verificare anche la sospensione dell’app e il rientro durante riproduzione diretta, inclusi i comandi da blocco schermo e l’avvio episodio successivo.
+CB-005/006/007: documenti in cache prima della conversione, comando per tentare il testo separato durante HLS o sovrimpressione, limite per le risposte Cast e riprova esplicita. CB-014/019: playlist interna di 60 frammenti, clock cumulativo conservato, polling ridotto.
+Collaudo fisico aperto. Provare cambio rapido, salto indietro, pausa, ripresa e sottotitoli visibili dopo oltre 60 frammenti. Confrontare con 74 a parità di rete e sorgente. Nessun contenuto personale nei log.
+
+---
+
 # Candidata 0.8.13 (74) · Auto Sync in automatico
 
 Estende la 73 con un tentativo conservativo per traccia esterna e sorgente.

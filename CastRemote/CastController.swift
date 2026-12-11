@@ -367,7 +367,34 @@ import Network
     private var loadedStreamGeneration: UUID?
     private var loadedMediaSessionID:Int?
     private var loadedSubtitle: String?
-    private var subtitleRequest: GCKRequest?
+    private var subtitleDeadline: Task<Void,Never>?
+    private var subtitleSwitchFailed = false
+    private var subtitleRequest: GCKRequest? {
+        didSet {
+            subtitleDeadline?.cancel()
+            subtitleDeadline = nil
+            guard let request = subtitleRequest else { return }
+            subtitleDeadline = Task { [weak self,weak request] in
+                do { try await Task.sleep(nanoseconds:12_000_000_000) } catch { return }
+                guard let self,let request,self.subtitleRequest === request else { return }
+                PlaybackDiagnostics.record(.error,["phase":"subtitle_timeout"])
+                self.failSubtitleSwitch(request)
+            }
+        }
+    }
+
+    private func failSubtitleSwitch(_ request:GCKRequest) {
+        let automatic = finishAutomaticSwitch(request,failed:true)
+        let superseded = trackChangePending || pendingSubtitle != selectedSubtitle || pendingSubtitleDelay != subtitleDelay
+        subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
+        if !automatic && !superseded {
+            subtitleSwitchFailed = true
+            subtitleIssue = "La TV non ha confermato il cambio. Puoi riprovare senza fermare il video."
+        }
+        flushQueuedSeek()
+        applyPendingTrackChange()
+        _ = resumePendingRecovery()
+    }
     private var pendingSubtitle: String?
     private weak var observedClient: GCKRemoteMediaClient?
     private var listenersAttached = false
@@ -1151,6 +1178,16 @@ import Network
         applyAutomaticSubtitleTimingIfSafe()
         queueAutomaticSubtitleTiming()
         if let handoff {StremioSync.shared.suspendWatchSampling(type:handoff.type,videoID:handoff.id)}
+        // A complete document can travel as a TV track, even on receivers
+        // without progressive HLS. Never spend an encoder on a cache hit.
+        if !captionIsIndependent,selectedEmbeddedText,embeddedCaptionTask == nil,
+           let track = prepared.subtitles.first(where: { $0.key == selectedSubtitle }),
+           let cached = completeCaptionCache.get(CaptionDocumentCache.key(input:prepared.directURL,track:track.key)) {
+            extractedCaptionText = cached
+            extractedCaptionKey = track.key
+            extractedCaptionLanguage = track.language
+            promoteReadyEmbeddedText()
+        }
         let overlayText = usesStreamingTextOverlay
         if !captionIsIndependent && !overlayText {promoteReadyEmbeddedText()}
         if captionIsIndependent, requestedPosition == nil, timeline.target == nil, timeline.queuedTarget == nil,
@@ -1551,6 +1588,7 @@ import Network
             load.mediaInformation = info.build()
             if urlOverride != nil { load.startTime = 0 }
             else if preservePosition || lastGoodPosition > 0 { load.startTime = max(0, lastGoodPosition) }
+            subtitleSwitchFailed = false
             loadPending = true
             loadStartPosition = urlOverride == nil ? max(0,lastGoodPosition) : loadOffset
             lastAppliedSubtitleDelay = subtitleDelay
@@ -1692,6 +1730,7 @@ import Network
     }
     var defaultSubtitleLanguage:String { PlaybackPreferences.subtitleLanguage(handoff:handoff?.subtitleLanguage) }
     private func clearSubtitleChoices() {
+        subtitleSwitchFailed = false
         cancelAutomaticSubtitleTiming(clearAttempts:true)
         autoSyncBestSubtitle = nil; autoSyncUndo = nil
         independentCaptions.clearSource()
@@ -2168,6 +2207,7 @@ import Network
         applyChangedSubtitleTiming(delay)
     }
     private func applyChangedSubtitleTiming(_ delay:Double) {
+        subtitleSwitchFailed = false
         cancelAutomaticSubtitleTiming()
         automaticAppliedDelay = nil
         autoSyncBestSubtitle = nil; autoSyncUndo = nil
@@ -2184,7 +2224,13 @@ import Network
         applySubtitleTiming()
     }
     private func applySubtitleTiming(rebuildWindow:Bool = false) {
+        guard !subtitleSwitchFailed else { return }
         if captionIsIndependent{syncIndependentCaptions();return}
+        if selectedEmbeddedText,embeddedCaptionTask == nil,extractedCaptionKey == selectedSubtitle,
+           extractedCaptionText != nil,!trackChangePending {
+            applyReadyEmbeddedCaption()
+            return
+        }
         if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle,loadedSubtitle==selectedSubtitle {
             guard hasLoaded,!loading,!checkingStream,ownsCurrentMedia,timeline.target==nil,timeline.queuedTarget==nil,
                   lastAppliedSubtitleDelay != subtitleDelay else{return}
@@ -2278,6 +2324,12 @@ import Network
             position:timeline.target ?? lastGoodPosition,duration:prepared.duration,delay:subtitleDelay,timeScale:subtitleTimeScale)
     }
     func retryIndependentCaptions(){
+        if subtitleSwitchFailed {
+            subtitleSwitchFailed = false
+            subtitleIssue = nil
+            if !applyLoadedSubtitleTrack() { load(preservePosition:true) }
+            return
+        }
         if let url=externalSubtitleURL { captionFailures[url]=nil;captionCache[url]=nil }
         if independentCaptions.enabled{independentCaptions.retry()}
         else if selectedEmbeddedText{subtitleChoices.invalidate();attemptedEmbeddedCaptions.remove(selectedSubtitle);beginEmbeddedTextPreparation()}
@@ -2336,8 +2388,7 @@ import Network
         return true
     }
     func selectSubtitle(_ key:String) {
-        let preferInPicture = progressiveCaptionFailed || !CastReceiverVideoProfile(modelName:castSession?.device.modelName).supportsProgressiveCaptions
-        let selected = !preferInPicture && key == extractedCaptionKey && extractedCaptionText != nil ? "embedded" : key
+        let selected = key == extractedCaptionKey && extractedCaptionText != nil ? "embedded" : key
         guard selected != selectedSubtitle else { return }
         selectedSubtitle = selected
         subtitlePlaybackWarning = nil
@@ -2350,6 +2401,7 @@ import Network
         tracksChanged(audio:true)
     }
     func tracksChanged(audio:Bool) {
+        subtitleSwitchFailed = false
         PlaybackDiagnostics.record(.tracks,["kind":audio ? "audio" : "subtitle","audio":selectedAudio,"subtitle":selectedSubtitle,"position":PlaybackDiagnostics.number(position)])
         if !audio {
             cancelAutomaticSubtitleTiming()
@@ -2410,8 +2462,7 @@ import Network
               video.isH264 || video.isHEVC,
               let ordinal=media.subtitles.firstIndex(where:{$0.key==selectedSubtitle}) else{return nil}
         let track=media.subtitles[ordinal]
-        guard ["subt","srt","subrip","ssa","ass","utf8"].contains(track.codec.lowercased()),
-              completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:track.key))==nil else{return nil}
+        guard ["subrip","ass"].contains(CaptionTrack.canonicalCodec(track.codec)) else{return nil}
         return (ordinal,track)
     }
     private var usesStreamingTextOverlay:Bool {
@@ -2473,6 +2524,21 @@ import Network
             }
         }
     }
+    var canTrySeparateText:Bool {
+        selectedEmbeddedText && !captionIsIndependent && hasLoaded && ownsCurrentMedia &&
+        !subtitleDownloadBusy && !checkingStream && !loading && !loadPending &&
+        subtitleRequest == nil && !trackChangePending && embeddedCaptionTask == nil &&
+        timeline.target == nil && timeline.queuedTarget == nil &&
+        (nativeEngine?.progressiveCaptions != nil || nativeSelection?.subtitle == selectedSubtitle)
+    }
+    func trySeparateText() {
+        guard canTrySeparateText else { return }
+        subtitleChoices.invalidate()
+        subtitleSwitchFailed = false
+        subtitlePlaybackWarning = nil
+        beginEmbeddedTextPreparation()
+    }
+
     var canRetryEmbeddedText:Bool {selectedEmbeddedText && subtitleIssue != nil && !subtitleDownloadBusy}
     func retryEmbeddedText() {
         guard canRetryEmbeddedText else{return}
@@ -2734,6 +2800,7 @@ import Network
             if let delay = pendingSubtitleDelay { lastAppliedSubtitleDelay = delay; lastAppliedSubtitleScale = pendingSubtitleScale }
             subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
             subtitleIssue = nil; message = "Sottotitoli aggiornati sulla TV."; flushQueuedSeek()
+            if trackChangePending { applyPendingTrackChange(); return }
             if automatic { return }
             if loadedSubtitle != selectedSubtitle, trackApplyTask == nil, embeddedCaptionTask == nil,
                !loading, !checkingStream, timeline.target == nil, timeline.queuedTarget == nil {
@@ -2749,10 +2816,7 @@ import Network
         PlaybackDiagnostics.record(.error,fields)
         if request == intentCorrectionRequest { intentCorrectionRequest=nil;intentCorrection=nil;playbackIntent.reset();return }
         if request == subtitleRequest {
-            let automatic = finishAutomaticSwitch(request,failed:true)
-            subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
-            if !automatic { subtitleIssue = "La TV non ha applicato il cambio. Puoi riprovare." }
-            flushQueuedSeek(); return
+            failSubtitleSwitch(request); return
         }
         if request == commandRequest { finishCommand(false); return }
         if request == loadRequest {
@@ -2772,10 +2836,7 @@ import Network
         PlaybackDiagnostics.record(.command,fields)
         if request == intentCorrectionRequest { intentCorrectionRequest=nil;intentCorrection=nil;playbackIntent.reset();return }
         if request == subtitleRequest {
-            let automatic = finishAutomaticSwitch(request,failed:true)
-            subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
-            if !automatic { message = "Cambio sottotitoli interrotto. Riprova." }
-            flushQueuedSeek(); return
+            failSubtitleSwitch(request); return
         }
         if request == commandRequest { finishCommand(false); return }
         if request == loadRequest {

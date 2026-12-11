@@ -95,8 +95,8 @@ struct CaptionTrack:Equatable {
     var isText:Bool { Self.isTextCodec(codec) }
     var isASS:Bool { ["ass","ssa"].contains(codec) }
     static func canonicalCodec(_ value:String)->String {
-        let codec=value.lowercased()
-        return ["subt":"subrip","srt":"subrip","ssa":"ass","utf8":"subrip","tx3g":"mov_text","wvtt":"webvtt","stpp":"ttml"][codec] ?? codec
+        let codec=value.lowercased().trimmingCharacters(in:CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
+        return ["subt":"subrip","srt":"subrip","ssa":"ass","utf8":"subrip","tx3g":"mov_text","webv":"webvtt","wvtt":"webvtt","stpp":"ttml"][codec] ?? codec
     }
     static func isTextCodec(_ value:String)->Bool {
         ["subrip","ass","webvtt","mov_text","text","ttml"].contains(canonicalCodec(value))

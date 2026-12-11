@@ -27,7 +27,9 @@ import Foundation
     private var firstSequence = 0
     private var position = 0.0
     private var document = "WEBVTT\n\n"
-    private var journalData = Data()
+    private var journalBytes = 0
+    private var previousManifest = ""
+    private var publishedEnd = 0.0
     private var cues:[WebVTTTimeline.SegmentCue] = []
     private var lastPlaylist = ""
     private var retainedBytes = 0
@@ -47,7 +49,7 @@ import Foundation
         let codec = track.isASS ? "ass":"webvtt"
         let journal = directory.appendingPathComponent("captions." + (track.isASS ? "ass":"vtt"))
         let video = directory.appendingPathComponent("video.m3u8")
-        let outputs = "[select='v,a':f=hls:hls_time=1:hls_segment_type=fmp4:hls_playlist_type=event:hls_flags=temp_file+split_by_time]"+video.path
+        let outputs = "[select='v,a':f=hls:hls_time=1:hls_segment_type=fmp4:hls_list_size=60:hls_flags=temp_file+split_by_time]"+video.path
             + "|[select=s:f=\(codec):flush_packets=1]"+journal.path
         var args=["-hide_banner","-nostdin","-loglevel","error","-y","-re"]
         if offset>0 {args += ["-ss",String(offset)]}
@@ -83,7 +85,7 @@ import Foundation
         monitor=Task { [weak self] in
             do {
                 while !Task.isCancelled {
-                    try await Task.sleep(nanoseconds:250_000_000)
+                    try await Task.sleep(nanoseconds:450_000_000)
                     guard let self,let process=self.process else {return}
                     let finished=process.finished
                     if finished && !process.successful {process.recordFailure("caption_hls_run");throw CaptionFailure.process}
@@ -116,8 +118,9 @@ import Foundation
         let journalLimit=1_048_576
         if let size=try? journal.resourceValues(forKeys:[.fileSizeKey]).fileSize {
             guard size<=journalLimit else {throw CaptionFailure.limit}
-            let bytes=try Data(contentsOf:journal)
-            if bytes != journalData {
+            if size != journalBytes {
+                let bytes=try Data(contentsOf:journal)
+                guard bytes.count <= journalLimit else { throw CaptionFailure.limit }
                 let complete=bytes.lastIndex(of:10).map {Data(bytes[...$0])} ?? Data()
                 if track.isASS {
                     if String(decoding:complete,as:UTF8.self).contains("\nDialogue:"),let normalized=try? SubtitleDocument.embeddedASS(complete) {
@@ -127,18 +130,29 @@ import Foundation
                     document=String(decoding:complete,as:UTF8.self)
                 }
                 cues=try WebVTTTimeline.segmentCues(document,delay:delay)
-                journalData=bytes
+                journalBytes=bytes.count
                 for item in published where render(item.segment) != item.text {throw CaptionFailure.document}
             }
         }
         guard let playlist=try? String(contentsOf:video,encoding:.utf8) else {return false}
         guard playlist.utf8.count<=1_048_576 else {throw CaptionFailure.limit}
+        if !finished && playlist == previousManifest { return tracksPublished }
+        previousManifest=playlist
         let lines=playlist.components(separatedBy:"\n")
         guard let durationLine=lines.first(where:{$0.hasPrefix("#EXT-X-TARGETDURATION:")}),
               let target=Int(durationLine.dropFirst("#EXT-X-TARGETDURATION:".count)), target>0 else {throw CaptionFailure.document}
+        // The private FFmpeg list slides independently of the TV window.
+        // Its first entry is not necessarily the start of the movie.
+        guard let sequenceLine=lines.first(where:{$0.hasPrefix("#EXT-X-MEDIA-SEQUENCE:")}),
+              let base=Int(sequenceLine.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)),
+              base>=0,base<=firstSequence+published.count else {throw CaptionFailure.document}
+        let next=firstSequence+published.count
+        var sequence=base
         var segments:[Segment]=[]
-        var start=0.0
+        var start=publishedEnd
         for index in lines.indices.dropLast() where lines[index].hasPrefix("#EXTINF:") {
+            defer { sequence += 1 }
+            guard sequence >= next else { continue }
             let name=lines[index+1]
             guard name.range(of:#"^video[0-9]+\.m4s$"#,options:.regularExpression) != nil,
                   let field=lines[index].dropFirst(8).split(separator:",",maxSplits:1).first,
@@ -148,16 +162,17 @@ import Foundation
         // Keep a complete fragment ahead of the published caption track. A
         // negative adjustment also needs to read future cues before publishing.
         let ready=finished ? segments.count:segments.dropLast().prefix(while:{$0.end + max(0,-delay) <= start}).count
-        let next=firstSequence+published.count
-        guard next<=ready else {throw CaptionFailure.document}
-        if ready>next {
-            for index in next..<ready {
-                let segment=segments[index]
+        guard sequence>=next else {throw CaptionFailure.document}
+        if ready>0 {
+            for relative in 0..<ready {
+                let index=next+relative
+                let segment=segments[relative]
                 let text=render(segment)
                 let size=try directory.appendingPathComponent(segment.name).resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
                 guard (1...32*1024*1024).contains(size) else {throw CaptionFailure.limit}
                 try write(text,as:"cue\(index).vtt")
                 published.append(Published(segment:segment,text:text,bytes:size));retainedBytes += size
+                publishedEnd=segment.end
             }
         }
         // App seeks rebuild from the original source. Leave older fragments

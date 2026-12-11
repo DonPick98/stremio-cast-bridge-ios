@@ -1,6 +1,10 @@
 import Foundation
 @main struct CaptionModelTests{
     static func main()throws{
+        precondition(CaptionTrack.canonicalCodec("SSA ") == "ass")
+        precondition(CaptionTrack.canonicalCodec("srt\0") == "subrip")
+        precondition(CaptionTrack.canonicalCodec("WEBV") == "webvtt")
+        precondition(!CaptionTrack.isTextCodec("bdpg"))
         let preferences=UserDefaults(suiteName:"caption-full-"+UUID().uuidString)!
         let choices=[RDTrack(key:"forced",language:"eng",label:"English Signs & Songs",codec:"ssa"),RDTrack(key:"full",language:"eng",label:"English Full",codec:"ssa")]
         precondition(PlaybackPreferences.subtitle(choices,external:false,handoff:"en",defaults:preferences)=="full")

@@ -57,6 +57,12 @@ import BackgroundTasks
     func begin(duration:Double,position:Double,onExpiration:@escaping ()->Void) {
         if state.active {rebase(duration:duration,position:position);return}
         guard !state.active,!attempted else{return}
+        // Respect the choice for the entire local job, including rejoin.
+        guard UserDefaults.standard.bool(forKey:"cast.background.extended") else {
+            attempted=true
+            PlaybackDiagnostics.record(.app,["phase":"continued_disabled"])
+            return
+        }
         // No deferred queue or automatic resubmission after system cancellation.
         guard #available(iOS 26.0,*),UIApplication.shared.applicationState == .active else{return}
         register();attempted=true
@@ -138,6 +144,7 @@ import BackgroundTasks
     private var transitionExpired=false
     private var observers:[NSObjectProtocol] = []
     var isPlaying:Bool { helper?.isPlaying == true }
+    private var needsLocalAudio:Bool { owners.contains { $0 != "now_playing" } }
     private init() {
         let center = NotificationCenter.default
         for name in [UIApplication.willResignActiveNotification,UIApplication.didEnterBackgroundNotification,UIApplication.didBecomeActiveNotification] {
@@ -145,7 +152,7 @@ import BackgroundTasks
                 MainActor.assumeIsolated {
                     guard let self else{return}
                     if name == UIApplication.didBecomeActiveNotification {self.transitionExpired=false}
-                    if !self.owners.isEmpty {self.beginTransition()}
+                    if self.needsLocalAudio {self.beginTransition()}
                     self.activate(cause:"lifecycle")
                 }
             })
@@ -175,11 +182,16 @@ import BackgroundTasks
     }
     func acquire(_ owner:String) {
         let inserted = owners.insert(owner).inserted
-        if inserted || !isPlaying { beginTransition();activate(cause:"acquire") }
+        if needsLocalAudio && (inserted || !isPlaying) { beginTransition() }
+        if inserted || (needsLocalAudio && !isPlaying) { activate(cause:"acquire") }
     }
     func release(_ owner:String) {
         guard owners.remove(owner) != nil else {return}
         if !owners.isEmpty {
+            if !needsLocalAudio {
+                helper?.stop(); helper=nil
+                endTransition(); transitionExpired=false
+            }
             if owner == "now_playing" {activate(cause:"release")}
             return
         }
@@ -213,6 +225,9 @@ import BackgroundTasks
                 try session.setCategory(.playback,mode:.moviePlayback,options:options)
             }
             try session.setActive(true)
+            // A direct receiver owns playback. Publishing Now Playing alone
+            // does not require decoding an endless local audio stream.
+            guard needsLocalAudio else { return }
             if helper == nil {
                 let player = VLCMediaPlayer(options:["--demux=rawaud"])
                 player.media = VLCMedia(path:"/dev/zero"); helper = player

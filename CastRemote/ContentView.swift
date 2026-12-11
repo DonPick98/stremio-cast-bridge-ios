@@ -435,6 +435,13 @@ private struct TrackOptionsView: View {
                             Text(issue).font(.footnote).foregroundStyle(.orange)
                             Button("Riprova sottotitoli"){cast.retryIndependentCaptions()}
                         }
+                        if cast.canTrySeparateText {
+                            Button { cast.trySeparateText() } label: {
+                                Label("Non li vedi? Prova come traccia separata",systemImage:"captions.bubble")
+                            }
+                            Text("Il video continua durante la lettura del file. Quando la traccia è pronta, la TV potrebbe ricaricare il video dallo stesso punto.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         if media.subtitles.isEmpty { Text("Nessuna traccia incorporata rilevata.").font(.footnote).foregroundStyle(.secondary) }
                     }
                     if cast.selectedSubtitle != "none" {
@@ -1077,6 +1084,7 @@ private struct AppPreferencesView:View {
     @State private var confirmControlReset=false
     @State private var confirmCacheClear=false
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("cast.background.extended") private var extendedProcessing=false
     @AppStorage("cast.series.autoplay") private var autoplay=true
     @AppStorage("cast.series.autoplayDelay") private var autoplayDelay=0
     @AppStorage("cast.series.matchSource") private var matchSource=true
@@ -1139,7 +1147,11 @@ private struct AppPreferencesView:View {
                     Picker("Salto avanti e indietro",selection:$seekStep) {
                         ForEach(PlaybackPreferences.seekSteps,id:\.self){value in Text("\(Int(value)) secondi").tag(value)}
                     }
-                    Text("I controlli di riproduzione usano il player nativo di iOS. La trasmissione in background può mostrare una scheda di avanzamento separata gestita dal sistema.").font(.footnote).foregroundStyle(.secondary)
+                    if #available(iOS 26.0,*) {
+                        Toggle("Elaborazione prolungata in background",isOn:$extendedProcessing)
+                        Text("Se la trasmissione si ferma a schermo bloccato, attiva questa opzione prima di avviare il video. Quando l’iPhone elabora il film, iOS può mostrare una scheda di avanzamento e chiedere conferma. I controlli multimediali restano disponibili anche con l’opzione disattivata.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Button("Ripristina controlli") {confirmControlReset=true}
                 }
                 Section("Sottotitoli") {

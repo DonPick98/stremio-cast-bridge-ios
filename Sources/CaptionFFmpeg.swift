@@ -195,7 +195,7 @@ import AVFAudio
             if let size=try? files[0].resourceValues(forKeys:[.fileSizeKey]).fileSize,size>1_048_576{throw CaptionFailure.limit}
             let elapsed=Date().timeIntervalSince(started)
             if Int(elapsed) != lastProgress{lastProgress=Int(elapsed);progress?(elapsed)}
-            try await Task.sleep(nanoseconds:100_000_000)
+            try await Task.sleep(nanoseconds:elapsed < 2 ? 100_000_000 : 500_000_000)
         }
         try Task.checkCancellation();guard process.successful else{process.recordFailure("caption_extract_exit");throw CaptionFailure.process}
         var results:[Int:String]=[:]
