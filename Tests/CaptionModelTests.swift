@@ -5,6 +5,27 @@ import Foundation
         precondition(CaptionTrack.canonicalCodec("srt\0") == "subrip")
         precondition(CaptionTrack.canonicalCodec("WEBV") == "webvtt")
         precondition(!CaptionTrack.isTextCodec("bdpg"))
+        precondition(CaptionPlaylistWindow.historySeconds(bytes:128*1024*1024)==30)
+        precondition(CaptionPlaylistWindow.historySeconds(bytes:200*1024*1024)==8)
+        for delay in [-3.0,-1.0,0.0,1.5,3.0] {
+            var next=0,end=0.0
+            for n in 1...130 {
+                let base=max(0,n-60)
+                let rows=(base..<n).map { "#EXTINF:1.000000,\nvideo\($0).m4s\n" }.joined()
+                let manifest="#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:\(base)\n"+rows
+                let result=try CaptionPlaylistWindow.parse(manifest,next:next,publishedEnd:end,delay:delay,finished:n==130)
+                for fragment in result.segments {
+                    precondition(fragment.name=="video\(next).m4s" && fragment.start==Double(next))
+                    end=fragment.end; next+=1
+                }
+                if n<130 { precondition(next<=max(0,n-max(1,Int(-delay)))) }
+            }
+            precondition(next==130 && end==130)
+        }
+        let gap="#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:4\n#EXTINF:1,\nvideo4.m4s\n"
+        do { _=try CaptionPlaylistWindow.parse(gap,next:2,publishedEnd:2,delay:0,finished:false)
+            preconditionFailure("Missing video segment accepted")
+        } catch CaptionFailure.document {}
         let preferences=UserDefaults(suiteName:"caption-full-"+UUID().uuidString)!
         let choices=[RDTrack(key:"forced",language:"eng",label:"English Signs & Songs",codec:"ssa"),RDTrack(key:"full",language:"eng",label:"English Full",codec:"ssa")]
         precondition(PlaybackPreferences.subtitle(choices,external:false,handoff:"en",defaults:preferences)=="full")

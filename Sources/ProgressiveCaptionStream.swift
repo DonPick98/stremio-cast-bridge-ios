@@ -4,12 +4,7 @@ import Foundation
 /// Only finished video fragments with a corresponding immutable WebVTT segment
 /// are advertised to the receiver.
 @MainActor final class ProgressiveCaptionStream {
-    private struct Segment {
-        let name:String
-        let duration:Double
-        let start:Double
-        var end:Double { start + duration }
-    }
+    private typealias Segment = CaptionPlaylistWindow.Segment
     private struct Published {
         let segment:Segment
         let text:String
@@ -138,31 +133,9 @@ import Foundation
         guard playlist.utf8.count<=1_048_576 else {throw CaptionFailure.limit}
         if !finished && playlist == previousManifest { return tracksPublished }
         previousManifest=playlist
-        let lines=playlist.components(separatedBy:"\n")
-        guard let durationLine=lines.first(where:{$0.hasPrefix("#EXT-X-TARGETDURATION:")}),
-              let target=Int(durationLine.dropFirst("#EXT-X-TARGETDURATION:".count)), target>0 else {throw CaptionFailure.document}
-        // The private FFmpeg list slides independently of the TV window.
-        // Its first entry is not necessarily the start of the movie.
-        guard let sequenceLine=lines.first(where:{$0.hasPrefix("#EXT-X-MEDIA-SEQUENCE:")}),
-              let base=Int(sequenceLine.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)),
-              base>=0,base<=firstSequence+published.count else {throw CaptionFailure.document}
         let next=firstSequence+published.count
-        var sequence=base
-        var segments:[Segment]=[]
-        var start=publishedEnd
-        for index in lines.indices.dropLast() where lines[index].hasPrefix("#EXTINF:") {
-            defer { sequence += 1 }
-            guard sequence >= next else { continue }
-            let name=lines[index+1]
-            guard name.range(of:#"^video[0-9]+\.m4s$"#,options:.regularExpression) != nil,
-                  let field=lines[index].dropFirst(8).split(separator:",",maxSplits:1).first,
-                  let duration=Double(field),duration.isFinite,duration>0 else {throw CaptionFailure.document}
-            segments.append(Segment(name:name,duration:duration,start:start));start += duration
-        }
-        // Keep a complete fragment ahead of the published caption track. A
-        // negative adjustment also needs to read future cues before publishing.
-        let ready=finished ? segments.count:segments.dropLast().prefix(while:{$0.end + max(0,-delay) <= start}).count
-        guard sequence>=next else {throw CaptionFailure.document}
+        let (target,segments)=try CaptionPlaylistWindow.parse(playlist,next:next,publishedEnd:publishedEnd,delay:delay,finished:finished)
+        let ready=segments.count
         if ready>0 {
             for relative in 0..<ready {
                 let index=next+relative
@@ -177,7 +150,8 @@ import Foundation
         }
         // App seeks rebuild from the original source. Leave older fragments
         // available long enough for a receiver request already in flight.
-        let remove=published.prefix(while:{$0.segment.end < position-30}).count
+        let history=CaptionPlaylistWindow.historySeconds(bytes:retainedBytes)
+        let remove=published.prefix(while:{$0.segment.end < position-history}).count
         if remove>0 {
             for (index,item) in published.prefix(remove).enumerated() {
                 retainedBytes -= item.bytes

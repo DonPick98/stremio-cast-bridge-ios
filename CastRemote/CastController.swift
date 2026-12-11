@@ -390,6 +390,7 @@ import Network
         if !automatic && !superseded {
             subtitleSwitchFailed = true
             subtitleIssue = "La TV non ha confermato il cambio. Puoi riprovare senza fermare il video."
+            subtitlePlaybackWarning = subtitleIssue
         }
         flushQueuedSeek()
         applyPendingTrackChange()
@@ -781,7 +782,10 @@ import Network
             if loadPending && loadAccepted && !playWhenReady && status.playerState == .playing { _ = client.pause() }
             if status.playerState != .buffering { bufferingSince = nil }
             let observed = client.approximateStreamPosition() + streamOffset
-            nativeEngine?.progressiveCaptions?.update(position:status.streamPosition)
+            if !loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil {
+                let relative = playing ? observed-streamOffset : status.streamPosition
+                nativeEngine?.progressiveCaptions?.update(position:relative)
+            }
             let ready = (status.playerState == .playing && (!loadPending || playWhenReady)) || (status.playerState == .paused && (!loadPending || !playWhenReady))
             // A transient PLAYING acknowledgement at time zero is not proof
             // that video has started. Keep the timeout armed until real media
@@ -1695,6 +1699,9 @@ import Network
         let detail=prepared?.subtitles.first(where:{$0.key==extractedCaptionKey}).flatMap{PlaybackPreferences.subtitleDetail($0)}
         return SubtitleLanguage.name(extractedCaptionLanguage)+(detail.map{" · "+$0} ?? "")+" · dal file"
     }
+    var extractedTrackID:String? {
+        extractedCaptionText == nil || extractedCaptionKey.isEmpty ? nil : extractedCaptionKey
+    }
     var hasExtractedCaption:Bool { embeddedSubtitleURL != nil || extractedCaptionText != nil }
     var selectedOnlineSubtitleID:String? { selectedOnlineSubtitle?.id }
     private var subtitleIdentity:String {
@@ -1855,6 +1862,9 @@ import Network
     }
 
     private func queueAutomaticSubtitleTiming() {
+        let process = ProcessInfo.processInfo
+        guard !process.isLowPowerModeEnabled, process.thermalState != .serious,
+              process.thermalState != .critical else { return }
         guard !Task.isCancelled, UIApplication.shared.applicationState == .active,
               automaticSyncTask == nil, !hasManualSubtitleTiming, selectedSubtitle == "external",
               let media = prepared, let url = externalSubtitleURL else { return }
@@ -2315,7 +2325,7 @@ import Network
         guard independentCaptions.enabled else{return false}
         if ["none","external","embedded"].contains(selectedSubtitle){return true}
         let codec=prepared?.subtitles.first(where:{$0.key==selectedSubtitle})?.codec.lowercased() ?? ""
-        return ["subt","srt","subrip","ssa","ass","text","utf8","wvtt","webvtt","tx3g","mov_text","stpp","ttml"].contains(codec)
+        return CaptionTrack.isTextCodec(codec)
     }
     private func syncIndependentCaptions(){
         guard captionIsIndependent,let prepared else{return}
@@ -2326,7 +2336,7 @@ import Network
     func retryIndependentCaptions(){
         if subtitleSwitchFailed {
             subtitleSwitchFailed = false
-            subtitleIssue = nil
+            subtitleIssue = nil; subtitlePlaybackWarning = nil
             if !applyLoadedSubtitleTrack() { load(preservePosition:true) }
             return
         }
@@ -2875,13 +2885,17 @@ import Network
             }
         }
         let sourceToken = sourceRequests.generation
+        let controlToken = controlRequests.generation
+        let isTransport = action == "play" || action == "pause"
         let canUseDirect = !localProcessing || ["toggle","play","pause","stop"].contains(command)
         if canUseDirect && (UIApplication.shared.applicationState != .active || !connected) {
             if await directCommand(action) { return true }
         }
-        guard sourceRequests.accepts(sourceToken) else { return false }
+        guard sourceRequests.accepts(sourceToken), !isTransport || controlRequests.accepts(controlToken) else { return false }
         if await performActivityCommand(action) { return true }
-        guard sourceRequests.accepts(sourceToken) else { return false }
+        // Never replay an obsolete pause/play over the direct socket after
+        // a newer button press or a delayed SDK timeout.
+        guard sourceRequests.accepts(sourceToken), !isTransport || controlRequests.accepts(controlToken) else { return false }
         return canUseDirect ? await directCommand(action) : false
     }
     private func directCommand(_ command:String) async -> Bool {
@@ -2905,13 +2919,17 @@ import Network
     }
     private func performActivityCommand(_ command: String) async -> Bool {
         let sourceToken = sourceRequests.generation
+        let controlToken=controlRequests.generation
+        let transport = command == "play" || command == "pause" || command == "toggle"
         if client == nil || !connected { reconnectControls(immediate:true) }
         for _ in 0..<20 {
-            guard !Task.isCancelled else{return false}
+            guard !Task.isCancelled,sourceRequests.accepts(sourceToken),
+                  !transport || controlRequests.accepts(controlToken) else{return false}
             if client != nil { break }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
-        guard !Task.isCancelled,sourceRequests.accepts(sourceToken) else { return false }
+        guard !Task.isCancelled,sourceRequests.accepts(sourceToken),
+              !transport || controlRequests.accepts(controlToken) else { return false }
         if command == "stop" { endPlayback(); return true }
         guard !loadPending, !checkingStream, commandContinuation == nil else { return false }
         guard let client, ownsCurrentMedia else {

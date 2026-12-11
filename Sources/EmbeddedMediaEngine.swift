@@ -421,6 +421,7 @@ enum EmbeddedMediaError: LocalizedError {
         CastAudioSession.shared.release(audioOwner)
         for observer in observers { NotificationCenter.default.removeObserver(observer) }; observers = []
         proxy?.stop(); proxy = nil; streamURL = nil
+        lastPauseCommand=nil
         progressiveCaptions?.stop(); progressiveCaptions=nil
         rewindInput?.close(); rewindInput = nil
 #if CAST_ENGINE_TESTING
@@ -452,9 +453,14 @@ enum EmbeddedMediaError: LocalizedError {
             }
         }
     }
+    private var lastPauseCommand:Bool?
     func setReceiverPaused(_ paused: Bool) {
         guard running else { return }
-        if directRemux { proxy?.setPaused(paused); return }
+        if directRemux {
+            guard let proxy,lastPauseCommand != paused else {return}
+            lastPauseCommand=paused
+            proxy.setPaused(paused); return
+        }
         guard !producerEnded, let player else { return }
         if paused { player.pause() }
         // Pause is asynchronous and may still be queued under backpressure.

@@ -258,7 +258,7 @@ struct ContentView: View {
                     label: { quickTrackLabel("Audio",selection:audioSummary(media),icon:"waveform") }
                     .buttonStyle(.plain)
                 Divider().frame(height:40)
-                Button { trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:false,actions:[.auto,.online,.sync]) }
+                Button { trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:false,actions:cast.canTrySeparateText ? [.separate,.auto,.online,.sync] : [.auto,.online,.sync]) }
                     label: { quickTrackLabel("Sottotitoli",selection:subtitleSummary(media),icon:"captions.bubble") }
                     .buttonStyle(.plain)
             }.padding(.vertical,18).id(cast.sourceRevision)
@@ -276,6 +276,7 @@ struct ContentView: View {
         let action=pendingTrackAction;pendingTrackAction=nil
         if action == .online || action == .auto { autoStartSubtitles = action == .auto; showOnlineSubtitles=true }
         else if action == .sync { showSubtitleSync=true }
+        else if action == .separate { cast.trySeparateText() }
     }
     private var playButton: some View {
         Button { cast.load(preservePosition:cast.hasLoaded) } label: {
@@ -331,13 +332,13 @@ struct ContentView: View {
 }
 
 private enum TrackPickerAction:String,Identifiable {
-    case auto,online,sync
+    case auto,online,sync,separate
     var id:String { rawValue }
     var title:String {
-        switch self { case .auto: return "Auto Sync"; case .online: return "Stremio e OpenSubtitles"; case .sync: return "Sincronizza sottotitoli" }
+        switch self { case .auto: return "Auto Sync"; case .online: return "Stremio e OpenSubtitles"; case .sync: return "Sincronizza sottotitoli"; case .separate: return "Non li vedi? Prova come traccia separata" }
     }
     var icon:String {
-        switch self { case .auto: return "wand.and.stars"; case .online: return "magnifyingglass"; case .sync: return "clock" }
+        switch self { case .auto: return "wand.and.stars"; case .online: return "magnifyingglass"; case .sync: return "clock"; case .separate: return "captions.bubble" }
     }
 }
 
@@ -359,8 +360,10 @@ private struct TrackPickerSnapshot:Identifiable {
         else {
             var rows=[Choice(id:"none",title:"Disattivati")]
             if cast.externalSubtitleURL != nil { rows.append(Choice(id:"external",title:cast.externalSubtitleLabel+" · esterni")) }
-            if cast.hasExtractedCaption { rows.append(Choice(id:"embedded",title:cast.embeddedSubtitleLabel)) }
-            rows += media.subtitles.map{Choice(id:$0.key,title:trackLabel($0,in:media.subtitles)+" · nel file")}
+            let preparedID = cast.extractedTrackID
+            let activeRaw = preparedID == cast.selectedSubtitle
+            if cast.hasExtractedCaption && !activeRaw { rows.append(Choice(id:"embedded",title:cast.embeddedSubtitleLabel)) }
+            rows += media.subtitles.filter { activeRaw || $0.key != preparedID }.map{Choice(id:$0.key,title:trackLabel($0,in:media.subtitles)+" · nel file")}
             choices=rows
         }
     }

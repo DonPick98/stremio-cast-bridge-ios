@@ -82,6 +82,50 @@ enum DirectCaptionPolicy {
     }
 }
 
+enum CaptionPlaylistWindow {
+    // At 70 Mbit/s, thirty seconds of video alone exceed 250 MiB.
+    // Shrink only history. Never delete buffered video ahead of the TV.
+    static func historySeconds(bytes:Int) -> Double {
+        bytes >= 192*1024*1024 ? 8 : 30
+    }
+    struct Segment {
+        let name:String
+        let duration:Double
+        let start:Double
+        var end:Double { start + duration }
+    }
+
+    static func parse(_ playlist:String,next:Int,publishedEnd:Double,delay:Double,finished:Bool) throws -> (target:Int,segments:[Segment]) {
+        guard next>=0, next<10_000_000, publishedEnd.isFinite, publishedEnd>=0,
+              delay.isFinite, playlist.utf8.count<=1_048_576 else {throw CaptionFailure.document}
+        let lines=playlist.components(separatedBy:"\n")
+        guard let durationLine=lines.first(where:{$0.hasPrefix("#EXT-X-TARGETDURATION:")}),
+              let target=Int(durationLine.dropFirst("#EXT-X-TARGETDURATION:".count)), target>0 else {throw CaptionFailure.document}
+        // The private FFmpeg list slides independently of the TV window.
+        // Its first entry is not necessarily the start of the movie.
+        guard let sequenceLine=lines.first(where:{$0.hasPrefix("#EXT-X-MEDIA-SEQUENCE:")}),
+              let base=Int(sequenceLine.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)),
+              base>=0,base<=next else {throw CaptionFailure.document}
+        var sequence=base
+        var segments:[Segment]=[]
+        var start=publishedEnd
+        for index in lines.indices.dropLast() where lines[index].hasPrefix("#EXTINF:") {
+            defer { sequence += 1 }
+            guard sequence >= next else { continue }
+            let name=lines[index+1]
+            guard name=="video\(sequence).m4s",
+                  let field=lines[index].dropFirst(8).split(separator:",",maxSplits:1).first,
+                  let duration=Double(field),duration.isFinite,duration>0,duration<=3600 else {throw CaptionFailure.document}
+            segments.append(Segment(name:name,duration:duration,start:start));start += duration
+        }
+        // Keep a complete fragment ahead of the published caption track. A
+        // negative adjustment also needs to read future cues before publishing.
+        let ready=finished ? segments.count:segments.dropLast().prefix(while:{$0.end + max(0,-delay) <= start}).count
+        guard sequence>=next else {throw CaptionFailure.document}
+        return (target,Array(segments.prefix(ready)))
+    }
+}
+
 enum CaptionFailure:Error { case input,probe,track,unsupported,limit,timeout,process,empty,document,network,cancelled }
 enum CaptionFormat:String,Codable { case vtt,ass }
 struct CaptionTrack:Equatable {

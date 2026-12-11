@@ -1,3 +1,7 @@
+# Candidata 0.8.15 (76) · fix/castbridge-reliability-75
+
+Estende la 75 (38b7a0e3). CB-005/007: alternativa visibile nel menu rapido, una riga per traccia pronta. CB-008: ignora Play/Pausa superati durante riconnessione e prima del fallback diretto. CB-014/019: Auto Sync automatico sospeso in risparmio energetico o forte pressione termica, messaggi duplicati al proxy evitati, cronologia HLS ridotta solo dietro la TV sopra 192 MiB. Test Swift su 130 segmenti, cinque ritardi e un salto di sequenza. Verificare su TV anche pausa lunga, streaming ad alto bitrate, controllo remoto a schermo bloccato e ripresa. La produzione HLS può ancora raggiungere il tetto di 256 MiB in pausa prolungata. Verificare la visibilità del testo, non solo il successo del comando.
+
 # Candidata 0.8.14 (75) · fix/castbridge-reliability-75
 
 Base a6401ff7. CB-001/014: elaborazione prolungata opzionale, disattivata per default. Controlli di sistema separati dal lettore locale in modalità diretta. Verificare anche la sospensione dell’app e il rientro durante riproduzione diretta, inclusi i comandi da blocco schermo e l’avvio episodio successivo.
