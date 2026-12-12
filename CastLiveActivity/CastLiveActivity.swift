@@ -4,12 +4,48 @@ import SwiftUI
 import AppIntents
 
 @main
+struct CastBridgeWidgets: WidgetBundle {
+    var body: some Widget {
+        CastLiveActivity()
+        if #available(iOS 18.0, *) {
+            CastPlayControl()
+            CastStopControl()
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+struct CastPlayControl:ControlWidget {
+    var body:some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind:"app.castbridge.playpause") {
+            ControlWidgetButton(action:CastToggleIntent()) {
+                Label("Play e pausa TV",systemImage:"playpause.fill")
+            }
+        }
+        .displayName("Play e pausa TV")
+        .description("Riproduci o metti in pausa sul Chromecast collegato.")
+    }
+}
+
+@available(iOS 18.0, *)
+struct CastStopControl:ControlWidget {
+    var body:some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind:"app.castbridge.stop") {
+            ControlWidgetButton(action:CastStopIntent()) {
+                Label("Stop TV",systemImage:"stop.fill")
+            }
+        }
+        .displayName("Stop TV")
+        .description("Interrompi la trasmissione di Cast Bridge.")
+    }
+}
+
 struct CastLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: CastActivityAttributes.self) { context in
             VStack(alignment: .leading, spacing: 8) {
                 Text((context.state.title ?? context.attributes.title)).font(.headline).lineLimit(1)
-                Text(isStale(context) ? "Stato non aggiornato · apri Cast Bridge" : context.state.status).font(.subheadline)
+                Text(isStale(context) ? "Ultimo stato noto" : context.state.status).font(.subheadline)
                 timeline(context)
                 if #available(iOS 17.0, *) {
                     HStack {
@@ -18,9 +54,11 @@ struct CastLiveActivity: Widget {
                         Button(intent: CastToggleIntent()) { Image(systemName: context.state.playing ? "pause.fill" : "play.fill") }
                         Spacer()
                         Button(intent: CastForwardIntent()) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"goforward") }
+                        Spacer()
+                        Button(intent:CastStopIntent()) { Image(systemName:"stop.fill") }.accessibilityLabel("Interrompi trasmissione")
                     }.buttonStyle(.plain)
                 }
-                Link("Apri Cast Bridge", destination: URL(string: "stremiocast://controls")!).font(.caption)
+
             }.padding()
              .widgetURL(URL(string: "stremiocast://controls"))
         } dynamicIsland: { context in
@@ -38,6 +76,8 @@ struct CastLiveActivity: Widget {
                                 Button(intent:CastToggleIntent()) { Image(systemName:context.state.playing ? "pause.fill" : "play.fill") }
                                 Spacer()
                                 Button(intent:CastForwardIntent()) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"goforward") }
+                                Spacer()
+                                Button(intent:CastStopIntent()) {Image(systemName:"stop.fill")}.accessibilityLabel("Interrompi trasmissione")
                             }.buttonStyle(.plain)
                         }
                     }
@@ -66,7 +106,7 @@ struct CastLiveActivity: Widget {
                 Spacer()
                 Text(state.duration > 0 ? time(state.duration) : "Durata non disponibile").monospacedDigit()
             }.font(.caption)
-            if isStale(context) { Text("Posizione non aggiornata · apri Cast Bridge").font(.caption2) }
+
         }
     }
     private func time(_ seconds: Double) -> String {

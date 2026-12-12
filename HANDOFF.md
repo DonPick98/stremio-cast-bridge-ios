@@ -1,3 +1,7 @@
+# Candidata 0.8.18 (79) · CB-011 · fix/castbridge-reliability-75
+
+Base 78 f20ce419. Telecomando Live Activity facoltativo da iOS 17, controlli Play/Pausa e Stop aggiungibili da iOS 18. Comandi fuori app con controllo della sessione TV e verifica di Stop. Nessun nuovo timer o audio fittizio. Verificare su iPhone con estensione installata, altra app aperta e blocco prolungato, pausa da telecomando fisico, Stop, cambio contenuto e consumi. Nessuna garanzia dopo chiusura forzata.
+
 # Candidata 0.8.17 (78) · FT-007 · fix/castbridge-reliability-75
 
 Base 77 7fe4addf. Real-Debrid solo su scelta esplicita, audio singolo verificato. Il video resta remoto anche cambiando sottotitoli testuali. Preparazione WebVTT sull’iPhone prima di LOAD, blocco se manca l’ID selezionato. Riuso URL per cambi e sincronizzazione. Verifica GET dopo 15 s, che non dimostra la visibilità a schermo. Tracce bitmap e audio multiplo restano nel percorso originale/locale. Provare SRT/ASS, Stremio, OpenSubtitles, ritardo, cambio durante pausa e blocco iPhone. Confermare su TV la compatibilità CORS del manifest reale e la ricezione del testo, inclusi seek e rientro.

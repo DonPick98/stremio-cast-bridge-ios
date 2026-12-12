@@ -70,6 +70,24 @@ struct ReceiverPlaybackClock {
     }
 }
 
+enum SystemCastControl {
+    static func toggle(for state:String?) -> String? {
+        switch state {
+        case "PLAYING","BUFFERING": return "PAUSE"
+        case "PAUSED": return "PLAY"
+        default: return nil
+        }
+    }
+    static func stopped(_ states:[[String:Any]],session:Int)->Bool {
+        states.isEmpty || states.contains {
+            ($0["mediaSessionId"] as? Int)==session && ($0["playerState"] as? String)=="IDLE"
+        }
+    }
+    static func validContext(saved:String,current:String?,age:Double)->Bool {
+        !saved.isEmpty && saved==current && age.isFinite && age>=0 && age<86400
+    }
+}
+
 struct PlaybackIntent {
     private(set) var pending: Bool?
     mutating func request(_ playing:Bool) { pending = playing }

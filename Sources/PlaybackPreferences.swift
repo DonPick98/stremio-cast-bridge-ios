@@ -15,7 +15,7 @@ enum PlaybackPreferences {
         let n=(defaults.object(forKey:"cast.series.sourceAttempts") as? NSNumber)?.intValue ?? 3
         return (1...3).contains(n) ? n:3
     }
-    static let controlSettingKeys=["cast.background.extended","cast.activity.enabled","cast.controls.seekStep"]
+    static let controlSettingKeys=["cast.controls.panel","cast.background.extended","cast.activity.enabled","cast.controls.seekStep"]
     static let seekSteps:[Double]=[10,15,30,60]
     static func seekStep(defaults:UserDefaults = .standard)->Double {
         let value=defaults.object(forKey:"cast.controls.seekStep") as? NSNumber

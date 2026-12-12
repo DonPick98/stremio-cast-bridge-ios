@@ -637,7 +637,7 @@ import Network
         }
         bufferingPathMonitor.start(queue:DispatchQueue(label:"app.castbridge.buffering-path",qos:.utility))
         backgroundProcessing.register()
-        LegacyPlaybackActivities.retire()
+        if !UserDefaults.standard.bool(forKey:"cast.controls.panel") {LegacyPlaybackActivities.retire()}
         independentCaptions.onStatus={ [weak self] busy,issue in
             self?.subtitleDownloadBusy=busy
             self?.subtitleIssue=issue
@@ -655,8 +655,8 @@ import Network
         }
         positionKey = UserDefaults.standard.string(forKey: "cast.session.positionKey")
         if let positionKey { lastGoodPosition = UserDefaults.standard.double(forKey: positionKey) }
-        CastActivityCommands.handler = { [weak self] command in await self?.handleCommand(command) ?? false }
-        lockScreen.handler = { [weak self] command in await self?.handleCommand(command) ?? false }
+        CastActivityCommands.handler = { [weak self] command in await self?.systemCommand(command) ?? false }
+        lockScreen.handler = { [weak self] command in await self?.systemCommand(command) ?? false }
     }
     deinit { bufferingPathMonitor.cancel() }
     private var castSession: GCKCastSession? { GCKCastContext.sharedInstance().sessionManager.currentCastSession }
@@ -686,6 +686,7 @@ import Network
     }
     func savePlaybackPosition(phase:String = "background") {
         capturePosition();syncStremioProgress(force:true)
+        refreshSystemControls()
         PlaybackDiagnostics.record(.app,["phase":phase,"position":PlaybackDiagnostics.number(lastGoodPosition)])
         recordEnergySnapshot(); PlaybackDiagnostics.shared.flush()
         updateStatusTimer()
@@ -1055,6 +1056,7 @@ import Network
         streamCheckTask?.cancel(); streamCheckTask = nil; checkingStream = false
         clearLoadRequest(); finishCommand(false)
         stopCaptionDelivery(); independentCaptions.stop(); stopLocalProcessing()
+        directCaptureTask?.cancel();directCaptureKey=nil;CastDirectControl.clear()
         lockScreen.clear(); hasLoaded = false; playing = false
     }
     private func finishOwnedPlayback() {
@@ -1065,6 +1067,7 @@ import Network
         syncStremioProgress(completed:true,force:true)
         backgroundProcessing.finish(success:true)
         let continueSeries=(UserDefaults.standard.object(forKey:"cast.series.autoplay") as? Bool ?? true) && (SeriesNavigation.autoplayNext(orderedEpisodes,current:currentEpisodeID) != nil)
+        directCaptureTask?.cancel();directCaptureKey=nil;CastDirectControl.clear()
         stopCaptionDelivery();wantsPlayback=false;lockScreen.clear(reason:"finished")
         reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
         loadPending=false;loading=false;loadTimeout?.cancel();loadRequest=nil
@@ -3103,6 +3106,31 @@ import Network
             updateActivity(status: "Apri l’app per riprovare")
         }
     }
+    func refreshSystemControls() {
+        lockScreen.refreshNextUpdate()
+        updateActivity(status:playing ? "In riproduzione":"In pausa")
+    }
+    private func systemCommand(_ command:String) async -> Bool {
+        let lease=CastBackgroundLease(name:"TV control")
+        defer {lease.end()}
+        if !wantsPlayback && !hasLoaded {
+            guard !busy,!loading,CastDirectControl.hasSavedSession else {return false}
+            return await CastDirectControl.perform(command)
+        }
+        // The TV may have been paused from its own remote while iOS slept.
+        // Query the live receiver state. Never retry a toggle blindly.
+        if command=="toggle",hasLoaded,!loading,!checkingStream,!loadPending,
+           UIApplication.shared.applicationState != .active,CastDirectControl.hasSavedSession {
+            controlRequests.invalidate();playbackIntent.reset()
+            intentCorrectionRequest?.cancel();intentCorrectionRequest=nil;intentCorrection=nil
+            lockScreen.refreshNextUpdate()
+            let success=await directCommand("toggle")
+            if !success {client?.requestStatus()}
+            return success
+        }
+        return await handleCommand(command)
+    }
+
     private func handleCommand(_ command:String) async -> Bool {
         lockScreen.refreshNextUpdate()
         PlaybackDiagnostics.record(.command,["kind":command,"connected":String(connected),"local":String(localProcessing),"position":PlaybackDiagnostics.number(position)])
@@ -3148,7 +3176,7 @@ import Network
         let controlToken = controlRequests.generation
         let success = await CastDirectControl.perform(command,offset:streamOffset,originalDuration:localProcessing ? duration : nil) { [weak self] position,duration,playing in
             guard let self,self.sourceRequests.accepts(sourceToken),self.streamRequests.accepts(streamToken),
-                  !self.backgroundServiceStopped,self.hasLoaded,self.ownsCurrentMedia,!self.checkingStream,!self.loadPending else{return}
+                  !self.backgroundServiceStopped,self.hasLoaded,!self.checkingStream,!self.loadPending else{return}
             if self.timeline.observe(position,ready:true) && self.timeline.queuedTarget == nil { self.position = position; self.lastGoodPosition = position }
             if duration > 0 { self.duration = duration }
             if self.controlRequests.accepts(controlToken), self.playbackIntent.accepts(playing) {
@@ -3158,7 +3186,12 @@ import Network
             self.updateActivity(status:playing ? "In riproduzione" : "In pausa")
         }
         guard sourceRequests.accepts(sourceToken) else { return false }
-        if success && command == "stop" { resetPlayback(); hasLoaded = false; playing = false; message = "Riproduzione interrotta." }
+        if success && command == "stop" {
+            if let positionKey,let saved=UserDefaults.standard.object(forKey:positionKey) as? NSNumber {
+                lastGoodPosition=saved.doubleValue;lastConfirmedPosition=lastGoodPosition
+            }
+            hasLoaded=false;playing=false;resetPlayback();message="Riproduzione interrotta."
+        }
         return success
     }
     private func performActivityCommand(_ command: String) async -> Bool {
@@ -3174,7 +3207,10 @@ import Network
         }
         guard !Task.isCancelled,sourceRequests.accepts(sourceToken),
               !transport || controlRequests.accepts(controlToken) else { return false }
-        if command == "stop" { endPlayback(); return true }
+        if command == "stop" {
+            guard connected,ownsCurrentMedia,client != nil else {return false}
+            endPlayback();return true
+        }
         guard !loadPending, !checkingStream, commandContinuation == nil else { return false }
         guard let client, ownsCurrentMedia else {
             if !connected { message = "Ricollego i controlli alla TV…" }

@@ -47,6 +47,18 @@ import Foundation
         }}}
     }
     static func main() {
+        precondition(SystemCastControl.toggle(for:"PLAYING")=="PAUSE")
+        precondition(SystemCastControl.toggle(for:"BUFFERING")=="PAUSE")
+        precondition(SystemCastControl.toggle(for:"PAUSED")=="PLAY")
+        precondition(SystemCastControl.toggle(for:nil)==nil)
+        precondition(SystemCastControl.stopped([],session:1))
+        let idle=[["mediaSessionId":1,"playerState":"IDLE"]] as [[String:Any]]
+        precondition(SystemCastControl.stopped(idle,session:1))
+        precondition(!SystemCastControl.stopped(idle,session:2))
+        precondition(SystemCastControl.validContext(saved:"film",current:"film",age:3))
+        precondition(!SystemCastControl.validContext(saved:"film",current:"other",age:3))
+        precondition(!SystemCastControl.validContext(saved:"film",current:"film",age:86400))
+        precondition(!SystemCastControl.validContext(saved:"film",current:"film",age:Double.nan))
         checkOriginalVideo()
         var buffering=BufferingConnectionAssessment()
         let stream=UUID(), replacement=UUID()

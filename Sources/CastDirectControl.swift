@@ -115,10 +115,17 @@ final class CastCommandSocket: @unchecked Sendable {
         let data = try JSONEncoder().encode(Context(host:host,pin:pin,contentDigest:contentDigest,storedAt:Date()))
         UserDefaults.standard.set(data,forKey:key)
     }
+    private static func currentContext() -> Context? {
+        guard let data=UserDefaults.standard.data(forKey:key),
+              let ctx=try? JSONDecoder().decode(Context.self,from:data),
+              SystemCastControl.validContext(saved:ctx.contentDigest,current:UserDefaults.standard.string(forKey:"cast.session.content"),
+                age:Date().timeIntervalSince(ctx.storedAt)) else {return nil}
+        return ctx
+    }
+    static var hasSavedSession:Bool {currentContext() != nil}
     static func clear() { UserDefaults.standard.removeObject(forKey:key) }
     static func perform(_ command: String,offset:Double = 0,originalDuration:Double? = nil,onStatus:((Double,Double,Bool)->Void)? = nil) async -> Bool {
-        guard !busy, let data = UserDefaults.standard.data(forKey:key),
-              let ctx = try? JSONDecoder().decode(Context.self,from:data), Date().timeIntervalSince(ctx.storedAt) < 86400 else { return false }
+        guard !busy,let ctx=currentContext() else { return false }
         busy = true; defer { busy = false }
         let socket = CastCommandSocket(host:ctx.host,pin:ctx.pin)
         defer { socket.close() }
@@ -135,18 +142,41 @@ final class CastCommandSocket: @unchecked Sendable {
             let current = (mediaStatus["currentTime"] as? NSNumber)?.doubleValue ?? 0
             let duration = (media["duration"] as? NSNumber)?.doubleValue ?? 0
             var body: [String:Any] = ["mediaSessionId":session]
-            if command == "toggle" { body["type"] = mediaStatus["playerState"] as? String == "PLAYING" ? "PAUSE" : "PLAY" }
+            if command == "toggle" {
+                guard let action=SystemCastControl.toggle(for:mediaStatus["playerState"] as? String) else{return false}
+                body["type"]=action
+            }
             else if ["play","pause","stop"].contains(command) { body["type"] = command.uppercased() }
             else if let target = CastWire.seekTarget(command,current:current,duration:duration,step:PlaybackPreferences.seekStep()) { body["type"] = "SEEK"; body["currentTime"] = target }
             else { return false }
+            guard !Task.isCancelled,currentContext()?.storedAt==ctx.storedAt else{return false}
             let result = try await socket.request(body,namespace:CastWire.media,destination:transport)
-            guard result["type"] as? String == "MEDIA_STATUS", let actual = (result["status"] as? [[String:Any]])?.first else { return false }
+            guard currentContext()?.storedAt==ctx.storedAt,result["type"] as? String=="MEDIA_STATUS",
+                  let statuses=result["status"] as? [[String:Any]] else{return false}
+            if command=="stop" {
+                guard SystemCastControl.stopped(statuses,session:session) else{return false}
+                let point=max(0,current+offset)
+                if point.isFinite,let positionKey=UserDefaults.standard.string(forKey:"cast.session.positionKey") {
+                    UserDefaults.standard.set(point,forKey:positionKey)
+                    UserDefaults.standard.set(Date(),forKey:positionKey+".updated")
+                }
+                clear()
+                UserDefaults.standard.removeObject(forKey:"cast.session.content")
+                for activity in Activity<CastActivityAttributes>.activities {
+                    if #available(iOS 16.2,*) { await activity.end(nil,dismissalPolicy:.immediate) }
+                    else {await activity.end(dismissalPolicy:.immediate)}
+                }
+                return true
+            }
+            guard let actual=statuses.first(where:{($0["mediaSessionId"] as? Int)==session}) else{return false}
             let actualPosition = ((actual["currentTime"] as? NSNumber)?.doubleValue ?? current) + offset
             let actualDuration = originalDuration ?? (((actual["media"] as? [String:Any])?["duration"] as? NSNumber)?.doubleValue ?? duration)
             let playing = actual["playerState"] as? String == "PLAYING"
             onStatus?(actualPosition,actualDuration,playing)
-            for activity in Activity<CastActivityAttributes>.activities {
-                let state = CastActivityAttributes.ContentState(status:playing ? "In riproduzione" : "In pausa",playing:playing,position:actualPosition,duration:actualDuration,updatedAt:Date())
+            for activity in Activity<CastActivityAttributes>.activities where onStatus == nil {
+                var state=activity.contentState
+                state.status=playing ? "In riproduzione":"In pausa"
+                state.playing=playing;state.position=actualPosition;state.duration=actualDuration;state.updatedAt=Date()
                 if #available(iOS 16.2, *) { await activity.update(ActivityContent(state:state,staleDate:Date().addingTimeInterval(60))) }
                 else { await activity.update(using:state) }
             }

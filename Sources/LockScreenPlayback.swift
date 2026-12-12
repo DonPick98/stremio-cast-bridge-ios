@@ -249,6 +249,7 @@ import BackgroundTasks
     private var seekTask: Task<Void,Never>?
     private var artwork: MPMediaItemArtwork?
     private var publishPolicy=SystemMediaPublishPolicy()
+    private let panel=CastPlaybackPanel()
     init() {
         let center = MPRemoteCommandCenter.shared()
         bind(center.playCommand,"play")
@@ -308,6 +309,7 @@ import BackgroundTasks
         }
         let position=max(0,position.isFinite ? position:0)
         let duration=max(0,duration.isFinite ? duration:0)
+        panel.publish(title:title,device:device,position:position,duration:duration,playing:playing,loading:loading,step:Int(step))
         guard publishPolicy.accept(title:title,device:device,position:position,duration:duration,playing:playing,loading:loading,local:local,step:step,foreground:UIApplication.shared.applicationState == .active,now:Date()) else{return}
         var info: [String:Any] = [
             MPMediaItemPropertyTitle:title,
@@ -328,6 +330,8 @@ import BackgroundTasks
     func refreshNextUpdate(){publishPolicy.reset()}
     func clear(reason:String = "clear") {
         PlaybackDiagnostics.record(.app,["phase":"now_playing_clear","kind":reason])
+        // Initialization in a background intent must not dismiss a live TV session.
+        if active {panel.end()}
         active = false;publishPolicy.reset(); seekTask?.cancel(); seekTask = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         for (command,_) in targets { command.isEnabled = false }
@@ -340,7 +344,63 @@ import BackgroundTasks
 }
 
 
-/// Retire only our old playback activities when upgrading. The independent
+/// Optional interactive surface for receivers that run independently of iOS.
+/// The system animates the clock without a per-second activity update.
+@MainActor private final class CastPlaybackPanel {
+    typealias State=CastActivityAttributes.ContentState
+    private var current:Activity<CastActivityAttributes>?
+    private var last:State?
+    private var dismissed=false
+    private var publishing:Task<Void,Never>?
+    func publish(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,step:Int) {
+        guard #available(iOS 17.0,*) else{return}
+        guard UserDefaults.standard.bool(forKey:"cast.controls.panel"),ActivityAuthorizationInfo().areActivitiesEnabled else {
+            if current != nil || !Activity<CastActivityAttributes>.activities.isEmpty {end()}
+            dismissed=false
+            return
+        }
+        guard !dismissed else{return}
+        let now=Date()
+        let status=(loading ? "Caricamento" : (playing ? "In riproduzione" : "In pausa"))+" · "+device
+        let state=State(status:status,playing:playing && !loading,position:position,duration:duration,
+                        updatedAt:now,title:title,skipSeconds:step)
+        let content=ActivityContent(state:state,staleDate:now.addingTimeInterval(loading ? 60 : max(1800,duration-position+60)))
+        if current == nil {current=Activity<CastActivityAttributes>.activities.first}
+        guard let activity=current else {
+            guard UIApplication.shared.applicationState == .active else{return}
+            do {
+                current=try Activity.request(attributes:CastActivityAttributes(title:title),content:content,pushType:nil)
+                last=state
+            } catch {
+                dismissed=true
+                PlaybackDiagnostics.record(.app,["phase":"controls_panel_unavailable","code":String((error as NSError).code)])
+            }
+            return
+        }
+        if activity.activityState == .dismissed || activity.activityState == .ended {
+            current=nil;dismissed=true;return
+        }
+        if let old=last,old.title==state.title,old.status==state.status,old.playing==state.playing,
+           old.duration==duration,old.skipSeconds==step {
+            let elapsed=now.timeIntervalSince(old.updatedAt)
+            let expected=old.position+(old.playing ? max(0,elapsed):0)
+            if abs(position-expected)<2 && (!state.playing || elapsed<120) {return}
+        }
+        last=state
+        let prior=publishing
+        publishing=Task {
+            await prior?.value
+            guard !Task.isCancelled else{return}
+            await activity.update(content)
+        }
+    }
+    func end() {
+        publishing?.cancel();publishing=nil;last=nil;current=nil;dismissed=false
+        LegacyPlaybackActivities.retire()
+    }
+}
+
+/// Retire only our own playback activities. The independent
 /// BGContinuedProcessingTask progress UI belongs to iOS and is not dismissed.
 @MainActor enum LegacyPlaybackActivities {
     static func retire() {

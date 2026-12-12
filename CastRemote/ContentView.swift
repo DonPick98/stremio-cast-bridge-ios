@@ -93,7 +93,7 @@ struct ContentView: View {
             }.background(CastPalette.background).toolbar(.hidden,for:.navigationBar)
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
             .task{await updater.checkIfNeeded()}
-            .sheet(isPresented:$showPreferences) { AppPreferencesView() }
+            .sheet(isPresented:$showPreferences) { AppPreferencesView().environmentObject(cast) }
             .sheet(isPresented:$showEpisodes) { EpisodePickerView().environmentObject(cast) }
             .sheet(isPresented:$cast.showSetup) { AddonSetupView().environmentObject(cast) }
             .sheet(isPresented:$showTrackOptions) { TrackOptionsView().environmentObject(cast) }
@@ -1115,6 +1115,8 @@ private func playbackTime(_ seconds: Double) -> String {
 
 
 private struct AppPreferencesView:View {
+    @EnvironmentObject private var controls:CastController
+    @AppStorage("cast.controls.panel") private var controlsPanel=false
     @EnvironmentObject private var cast:CastController
     @State private var showAppearance=false
     @State private var confirmReset=false
@@ -1183,6 +1185,16 @@ private struct AppPreferencesView:View {
                 Section("Controlli") {
                     Picker("Salto avanti e indietro",selection:$seekStep) {
                         ForEach(PlaybackPreferences.seekSteps,id:\.self){value in Text("\(Int(value)) secondi").tag(value)}
+                    }
+                    if #available(iOS 17.0,*) {
+                        Toggle("Telecomando sulla schermata di blocco",isOn:$controlsPanel)
+                            .onChange(of:controlsPanel) { _ in controls.refreshSystemControls() }
+                        Text("Aggiunge una scheda con salti, pausa e stop anche nella Dynamic Island. Il titolo è visibile a schermo bloccato.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if #available(iOS 18.0,*) {
+                        Text("Nel Centro di Controllo tieni premuto uno spazio vuoto, tocca Aggiungi un controllo e cerca Cast Bridge. Puoi aggiungere Play e pausa TV e Stop TV anche alla schermata di blocco.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                     if #available(iOS 26.0,*) {
                         Toggle("Elaborazione prolungata in background",isOn:$extendedProcessing)
