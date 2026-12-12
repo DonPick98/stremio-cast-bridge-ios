@@ -88,10 +88,10 @@ import Foundation
 
 /// Summary outlives the short detailed log. Timing and byte counts are sampled.
 struct PlaybackEnergySummary {
-    private var previous:(time:TimeInterval,mode:String,thermal:Int,buffering:Bool)?
+    private var previous:(time:TimeInterval,mode:String,thermal:Int,bufferKind:String?)?
     private var routeSeconds:[String:Double] = [:]
     private var thermalSeconds:[Int:Double] = [:]
-    private var bufferingSeconds:Double = 0
+    private var bufferingSeconds:[String:Double] = [:]
     private var byteHighWater:[UUID:Int] = [:]
     private var firstBattery:Float?
     private var lastBattery:Float?
@@ -106,15 +106,15 @@ struct PlaybackEnergySummary {
         self = Self()
         active = true
     }
-    mutating func sample(time:TimeInterval,mode:String,thermal:Int,battery:Float,power:Int,buffering:Bool) {
-        guard active else { return }
+    mutating func sample(time:TimeInterval,mode:String,thermal:Int,battery:Float,power:Int,buffering:Bool,bufferKind:String="playback") {
+        guard active,time.isFinite else { return }
         if let old=previous,time>=old.time {
             let elapsed=time-old.time
             routeSeconds[old.mode,default:0] += elapsed
             thermalSeconds[old.thermal,default:0] += elapsed
-            if old.buffering { bufferingSeconds += elapsed }
+            if let kind=old.bufferKind { bufferingSeconds[kind,default:0] += elapsed }
         }
-        previous=(time,mode,thermal,buffering)
+        previous=(time,mode,thermal,buffering ? bufferKind:nil)
         if battery>=0 { if firstBattery == nil {firstBattery=battery}; lastBattery=battery }
         powerStates.insert(power)
     }
@@ -129,6 +129,9 @@ struct PlaybackEnergySummary {
     var report:String? {
         guard previous != nil || loads>0 || videoEncoderAttempts>0 else { return nil }
         func seconds(_ value:Double) -> String { String(format:"%.0f",value) }
+        func buffered(_ key:String) -> String {
+            String(format:"%.2f",locale:Locale(identifier:"en_US_POSIX"),bufferingSeconds[key] ?? 0)
+        }
         func battery(_ value:Float?) -> String { value.map{String(format:"%.0f%%",Double($0)*100)} ?? "n/d" }
         let routes=routeSeconds.sorted{$0.key<$1.key}.map{"\($0.key)=\(seconds($0.value)) s"}.joined(separator:", ")
         let thermal=thermalSeconds.sorted{$0.key<$1.key}.map{"\($0.key)=\(seconds($0.value)) s"}.joined(separator:", ")
@@ -138,7 +141,8 @@ struct PlaybackEnergySummary {
         Batteria \(battery(firstBattery)) → \(battery(lastBattery)) · Alimentazione \(powerStates.sorted())
         Percorsi \(routes) · Stati termici iOS \(thermal)
         Caricamenti TV \(loads) · Tentativi di codifica video \(videoEncoderAttempts) · Recuperi \(recoveries)
-        Buffering \(seconds(bufferingSeconds)) s · Byte video locali osservati \(bytes)
+        Buffering segnalato dalla TV: avvio/caricamento \(buffered("load")) s · spostamento \(buffered("seek")) s · riproduzione \(buffered("playback")) s
+        Byte video locali osservati \(bytes)
         """
     }
 }

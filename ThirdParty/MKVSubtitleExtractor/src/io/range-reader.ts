@@ -48,6 +48,25 @@ export class RangeReader {
     return this._requestCount;
   }
 
+  /** Exact reads do not replace the cache. Avoid counting any potential
+   * cache hit when proving the lower bound on outstanding requests. */
+  intersectsCache(start:number, length:number):boolean {
+    return this.fullBuffer!==null || (this.cacheBuffer!==null && start<this.cacheOffset+this.cacheBuffer.length
+      && start+length>this.cacheOffset);
+  }
+
+  /** Expand the initial prefix only when the Segment's SeekHead/Info needs it. */
+  async extendPrefix(end:number):Promise<Uint8Array> {
+    if(this.cacheOffset!==0 || !this.cacheBuffer || end>this.fileSize || end>256*1024 || end<=this.cacheBuffer.length)throw Error('range');
+    const offset=this.cacheBuffer.length;
+    const more=await this.read(offset,end-offset,true);
+    if(more.length!==end-offset)throw Error('truncated');
+    const data=new Uint8Array(end);
+    data.set(this.cacheBuffer,0);data.set(more,offset);
+    this.cacheBuffer=data;
+    return data;
+  }
+
   /**
    * Initialize the reader: check Range support and get file size.
    * Pre-fetches a chunk to prime the cache for subsequent reads.
@@ -55,7 +74,7 @@ export class RangeReader {
    */
   async init(): Promise<void> {
     // Fetch an initial chunk to detect Range support, get file size, and prime cache
-    const probeSize = 256 * 1024; // 256KB — covers EBML header + Segment metadata
+    const probeSize = 64 * 1024; // ~0.52s on a 1 Mbit/s link, before RTT
     this._requestCount++;
     const response = await this.fetchFn(this.url, {
       method: 'GET',
@@ -101,7 +120,7 @@ export class RangeReader {
   /**
    * Read `length` bytes starting at `offset` from the file.
    */
-  async read(offset: number, length: number): Promise<Uint8Array> {
+  async read(offset: number, length: number, exact = false): Promise<Uint8Array> {
     if (this.fullBuffer) {
       return this.fullBuffer.slice(offset, offset + length);
     }
@@ -119,7 +138,9 @@ export class RangeReader {
 
     // Fetch with read-ahead
     this._requestCount++;
-    const readAheadLength = Math.max(length, RangeReader.READ_AHEAD_SIZE);
+    // Sparse subtitle reads jump to known offsets. Fetching 32 KiB around
+    // every 12-byte header wastes most of the movie's caption byte budget.
+    const readAheadLength = exact ? length : Math.max(length, RangeReader.READ_AHEAD_SIZE);
     const end = Math.min(offset + readAheadLength - 1, this.fileSize - 1);
 
     const response = await this.fetchFn(this.url, {
@@ -129,7 +150,7 @@ export class RangeReader {
       },
     });
 
-    if (response.status !== 206 && response.status !== 200) {
+    if (response.status !== 206 && !(response.status === 200 && this.allowFullDownload)) {
       throw new Error(`HTTP ${response.status} fetching range ${offset}-${end}`);
     }
 
@@ -138,8 +159,10 @@ export class RangeReader {
     this._bytesDownloaded += data.length;
 
     // Cache the read-ahead buffer
-    this.cacheOffset = offset;
-    this.cacheBuffer = data;
+    if (!exact) {
+      this.cacheOffset = offset;
+      this.cacheBuffer = data;
+    }
 
     return data.slice(0, Math.min(length, data.length));
   }

@@ -12,6 +12,38 @@ struct RemoteCaptionKey:Hashable,Sendable {
     }
 }
 
+/// First automatic RD LOAD only. Reserve text URLs up front; do not mark a
+/// text track active until a complete document is bound to the same movie.
+struct RemoteTextStartup {
+    struct Context:Equatable {
+        let source:UUID, stream:UUID, choice:UUID
+        let session:ObjectIdentifier
+        let manifest:URL
+        let audio:String, subtitle:String
+    }
+    enum Decision {case wait, discard, activate}
+    let context:Context
+    private(set) var receiverID:Int?
+    static func indexCandidate(_ media:RDPreparedMedia,key:String) -> Bool {
+        guard key.hasPrefix("vlc_"),media.directContentType=="video/x-matroska",
+              let track=media.subtitles.first(where:{$0.key==key}) else{return false}
+        // The VLC label is a hint, not proof of container or completeness.
+        let codec=track.codec.lowercased().trimmingCharacters(in:CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
+        return ["subt","subrip","utf8","srt","ssa","ass"].contains(codec)
+    }
+    static func registered(slots:[Int:URL],loaded:[Int:URL]) -> Bool {
+        !slots.isEmpty && slots.allSatisfy{RemoteCaptionKey.reserved.contains($0.key) && loaded[$0.key]==$0.value}
+    }
+    mutating func decision(current:Context?,sessionID:Int?,ownsMedia:Bool,ready:Bool,
+                           busy:Bool,trackAlreadyActive:Bool) -> Decision {
+        guard current==context,!trackAlreadyActive else{return .discard}
+        guard ready,ownsMedia,let sessionID,sessionID>0 else{return .wait}
+        if let receiverID,receiverID != sessionID {return .discard}
+        receiverID=sessionID
+        return busy ? .wait:.activate
+    }
+}
+
 enum PlaybackResume {
     static func validated(_ value:Double,duration:Double) -> Double {
         guard value.isFinite, value > 0 else { return 0 }
@@ -228,23 +260,47 @@ struct PlaybackProgressMonitor {
     private var lastPosition:Double?
     private var lastProgress:Date?
     private var healthySince:Date?
+    private var lastFresh:Date?
+    private var lastProbe:Date?
+    private var unanswered=0
+    private(set) var shouldProbe=false
     private(set) var stable = false
-    mutating func observe(position:Double, now:Date, expectedToAdvance:Bool) -> Bool {
+    mutating func observe(position:Double, now:Date, expectedToAdvance:Bool, fresh:Bool=true) -> Bool {
+        shouldProbe=false
         guard expectedToAdvance, position.isFinite, position >= 0 else { reset(); return false }
+        let freshGap=lastFresh.map{now.timeIntervalSince($0)}
+        if fresh {
+            if freshGap.map({$0>=0.2}) ?? true {lastFresh=now}
+            unanswered=0
+        }
         guard let previous = lastPosition, let progress = lastProgress else {
             lastPosition = position; lastProgress = now; healthySince = now; return false
         }
-        if position < previous - 3 { reset(); return observe(position:position,now:now,expectedToAdvance:true) }
+        if position < previous - 3 || now<progress {
+            reset(); return observe(position:position,now:now,expectedToAdvance:true,fresh:fresh)
+        }
         if position >= previous + 0.25 {
             if now.timeIntervalSince(progress) > 5 { healthySince = now }
             lastPosition = position; lastProgress = now
+            lastProbe=nil;unanswered=0
             stable = now.timeIntervalSince(healthySince ?? now) >= 15
             return false
         }
-        if now.timeIntervalSince(progress) > 5 { healthySince = nil; stable = false }
-        return now.timeIntervalSince(progress) >= 20
+        let elapsed=now.timeIntervalSince(progress)
+        if elapsed > 5 { healthySince = nil; stable = false }
+        // The SDK exposes its LAST status between receiver callbacks. A local
+        // timer reading that same raw timestamp 20 times isn't a stalled TV.
+        // Require two recent independent observations. A lone late callback
+        // (e.g. on wake) must not reload the movie either.
+        if fresh,elapsed>=20,let gap=freshGap,(0.2...8).contains(gap) {return true}
+        if !fresh,elapsed>=15,unanswered<2,
+           lastFresh.map({now.timeIntervalSince($0)>=4}) ?? true,
+           lastProbe.map({now.timeIntervalSince($0)>=5}) ?? true {
+            shouldProbe=true;lastProbe=now;unanswered+=1
+        }
+        return false
     }
-    mutating func reset() { lastPosition = nil; lastProgress = nil; healthySince = nil; stable = false }
+    mutating func reset() { self=Self() }
 }
 
 /// Keep the requested original-media position until the receiver confirms it.

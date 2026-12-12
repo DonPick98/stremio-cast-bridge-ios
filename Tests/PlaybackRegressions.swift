@@ -62,6 +62,31 @@ import Foundation
         }
         precondition(CastQualityPolicy.canSendRemote(subtitle:"none",registeredID:nil,independent:false))
         precondition(!CastQualityPolicy.canOfferRemote(media:single,audio:a.key,subtitle:"vlc_99"))
+        let indexed=fixture("video/x-matroska",[a],"hevc")
+        precondition(RemoteTextStartup.indexCandidate(indexed,key:"vlc_4"))
+        for key in ["external","embedded","none","vlc_0"] {precondition(!RemoteTextStartup.indexCandidate(indexed,key:key))}
+        precondition(!RemoteTextStartup.indexCandidate(single,key:"vlc_4"))
+        let endpoint=URL(string:"http://example.invalid/slot.vtt")!
+        precondition(RemoteTextStartup.registered(slots:[71001:endpoint],loaded:[71001:endpoint]))
+        precondition(!RemoteTextStartup.registered(slots:[:],loaded:[:]))
+        precondition(!RemoteTextStartup.registered(slots:[71001:endpoint],loaded:[71001:indexed.directURL]))
+        precondition(!RemoteTextStartup.registered(slots:[2:endpoint],loaded:[2:endpoint]))
+        let source=UUID(),stream=UUID(),choice=UUID(),receiver=NSObject(),other=NSObject()
+        func context(_ s:UUID,_ g:UUID,_ c:UUID,_ r:NSObject,_ audio:String="a",_ sub:String="vlc_4") -> RemoteTextStartup.Context {
+            .init(source:s,stream:g,choice:c,session:ObjectIdentifier(r),manifest:indexed.directURL,audio:audio,subtitle:sub)
+        }
+        let current=context(source,stream,choice,receiver)
+        var late=RemoteTextStartup(context:current)
+        precondition(late.decision(current:current,sessionID:3,ownsMedia:false,ready:false,busy:false,trackAlreadyActive:false) == .wait)
+        precondition(late.decision(current:current,sessionID:4,ownsMedia:true,ready:true,busy:true,trackAlreadyActive:false) == .wait)
+        precondition(late.decision(current:current,sessionID:4,ownsMedia:true,ready:true,busy:false,trackAlreadyActive:false) == .activate)
+        for otherContext in [context(UUID(),stream,choice,receiver),context(source,UUID(),choice,receiver),
+                             context(source,stream,UUID(),receiver),context(source,stream,choice,other),
+                             context(source,stream,choice,receiver,"b"),context(source,stream,choice,receiver,"a","none")] {
+            precondition(late.decision(current:otherContext,sessionID:4,ownsMedia:true,ready:true,busy:false,trackAlreadyActive:false) == .discard)
+        }
+        precondition(late.decision(current:current,sessionID:5,ownsMedia:true,ready:true,busy:false,trackAlreadyActive:false) == .discard)
+        precondition(late.decision(current:current,sessionID:4,ownsMedia:true,ready:true,busy:false,trackAlreadyActive:true) == .discard)
         for raw in ["SSA ","ass","srt","subt","tx3g","wvtt","utf8","stpp"] {
             precondition(RDTrack(key:"vlc_1",language:"it",label:"test",codec:raw).isRemoteText)
         }
@@ -385,6 +410,28 @@ import Foundation
         precondition(progress.stable,"Retry budget resets only after sustained real progress")
         precondition(!progress.observe(position:2,now:start.addingTimeInterval(17),expectedToAdvance:true),"A new backwards timeline restarts monitoring")
         precondition(!progress.stable)
+
+        progress.reset()
+        var probes=[Int]()
+        for second in 0...120 {
+            let stalled=progress.observe(position:130.307,now:start.addingTimeInterval(Double(second)),expectedToAdvance:true,fresh:second==0)
+            precondition(!stalled,"Polling a cached Cast status must not trigger recovery")
+            if progress.shouldProbe {probes.append(second)}
+        }
+        precondition(probes==[15,20],"Bound unanswered probes even if iOS keeps running")
+        precondition(!progress.observe(position:130.307,now:start.addingTimeInterval(121),expectedToAdvance:true,fresh:true),"No stale recovery on wake")
+        precondition(!progress.observe(position:252,now:start.addingTimeInterval(122),expectedToAdvance:true,fresh:true))
+        precondition(!progress.shouldProbe && !progress.stable)
+        progress.reset()
+        for second in 0...21 {
+            let fresh=[0,16,21].contains(second)
+            let stalled=progress.observe(position:130.307,now:start.addingTimeInterval(Double(second)),expectedToAdvance:true,fresh:fresh)
+            precondition(stalled==(second==21),"Fresh confirmations still identify a real frozen clock")
+        }
+        progress.reset()
+        precondition(!progress.observe(position:5,now:start,expectedToAdvance:true))
+        precondition(!progress.observe(position:5,now:start.addingTimeInterval(500),expectedToAdvance:false,fresh:false))
+        precondition(!progress.shouldProbe,"An intentional pause needs no probes")
 
         var trackIntent = PlaybackTrackIntent.none
         precondition(!trackIntent.canStart(wantsPlayback:true,retryingFailure:true))

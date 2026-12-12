@@ -63,13 +63,20 @@ actor ProgressLog {
         var unavailable = false
         var responseHost = "1.download.real-debrid.com"
         var expectedAudio="eng1"
+        var allowMedium=false,mediumInvalid=false,highInvalid=false,mediumOnly=false
+        var manifestRequests=[String]()
         var cachedOnly=false
         var mockPlaylist="#EXTM3U\n#EXTINF:6,\npart.ts"
         var audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
         StubProtocol.handler = { request in
             if request.url?.host=="stream.real-debrid.com" {
                 precondition(request.value(forHTTPHeaderField:"Authorization")==nil)
-                precondition(request.url?.path=="/t/test/\(expectedAudio)/none/aac/high.m3u8")
+                let filename=request.url?.lastPathComponent ?? ""
+                precondition(filename=="high.m3u8" || (allowMedium && filename=="medium.m3u8"))
+                precondition(request.url?.path=="/t/test/\(expectedAudio)/none/aac/\(filename)")
+                manifestRequests.append(filename)
+                if mediumInvalid && filename=="medium.m3u8" { return (200,["mockPlaylist":"<html>not HLS</html>"]) }
+                if highInvalid && filename=="high.m3u8" { return (200,["mockPlaylist":"#EXTM3U\n#EXTINF:6,\n"]) }
                 return (200,["mockPlaylist":mockPlaylist])
             }
             precondition(!cachedOnly,"Unexpected metadata request on a warm language switch")
@@ -82,6 +89,7 @@ actor ProgressLog {
                     return (200, ["details": ["video": ["codec": "h264", "width": 1920, "height": 1080, "fps": "24000/1001"], "audio": audioDetails, "subtitles": ["eng1": ["lang_iso": "eng", "codec": subtitleCodec]]]])
                 }
                 if unavailable { return (503, [:]) }
+                if mediumOnly {return (200,["apple":["medium":"https://stream.real-debrid.com/t/test/jpn1/none/aac/medium.m3u8"]])}
                 return (200, ["apple": ["high": "https://stream.real-debrid.com/t/test/jpn1/none/aac/high.m3u8", "medium": "https://stream.real-debrid.com/t/test/jpn1/none/aac/medium.m3u8"]])
             default: fatalError("Unexpected API request")
             }
@@ -119,8 +127,37 @@ actor ProgressLog {
         let changed=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:plan)
         precondition(changed.url.path=="/t/test/jpn1/none/aac/high.m3u8")
         expectedAudio="eng1";cachedOnly=false
+        allowMedium=true
+        manifestRequests=[]
+        let compact=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"eng1",cached:plan,preferCompact:true)
+        precondition(compact.plan.quality == .medium && compact.url.lastPathComponent=="medium.m3u8" && manifestRequests==["medium.m3u8"])
+        expectedAudio="jpn1";cachedOnly=true
+        let switched=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:compact.plan,preferCompact:true)
+        precondition(switched.url.path=="/t/test/jpn1/none/aac/medium.m3u8")
+        cachedOnly=false;mediumInvalid=true;manifestRequests=[]
+        let backup=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:nil,preferCompact:true)
+        precondition(backup.plan.quality == .high && manifestRequests==["medium.m3u8","high.m3u8"])
+        mediumInvalid=false;highInvalid=true;manifestRequests=[]
+        let smaller=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:nil)
+        precondition(smaller.plan.quality == .medium && manifestRequests==["high.m3u8","medium.m3u8"])
+        precondition(RDNativeResolver.hasPlayableEntries("#EXTM3U\r\n#EXTINF:6,\r\n#EXT-X-BYTERANGE:500@0\r\npart.ts\r\n"))
+        precondition(RDNativeResolver.hasPlayableEntries("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2200000\nv.m3u8\n"))
+        for bad in ["#EXTINF:6,\n","#EXT-X-STREAM-INF:BANDWIDTH=2200000\n","#EXTINF:6,\n#EXT-X-ENDLIST\n",
+                    "#EXTINF:6,\npart.ts\n#EXTINF:6,\n","#EXTINF:6,\n#EXTINF:6,\npart.ts","\npart.ts"] {
+            precondition(!RDNativeResolver.hasPlayableEntries("#EXTM3U\n"+bad))
+        }
+        highInvalid=false;mediumOnly=true;manifestRequests=[]
+        audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
+        var single=media;single.downloadID="test"
+        let singleURL=try await resolver.remoteCompatibilityURL(id:"test",original:single,audioKey:"jpn1")
+        precondition(singleURL.lastPathComponent=="medium.m3u8" && manifestRequests==["medium.m3u8"])
+        mediumOnly=false;allowMedium=true
         mockPlaylist="<html>expired</html>"
+        do { _ = try await resolver.remoteCompatibilityURL(id:"test",original:single,audioKey:"jpn1"); fatalError("Single audio accepted invalid playlist") } catch RDResolverError.invalidStream {}
+        audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"],"eng1":["lang_iso":"eng","codec":"aac"]]
+        expectedAudio="eng1"
         do { _ = try await resolver.remoteCompatibilityURL(id:"test",original:multi,audioKey:"eng1"); fatalError("Invalid playlist accepted") } catch RDResolverError.invalidStream {}
+        print("Remote HLS: bounded single-track validation, compact selection, high fallback, warm audio switch and no video segments fetched")
         audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
         responseHost = "example.com"
         do { _ = try await resolver.prepare(directLink: link); fatalError("Untrusted download accepted") } catch RDResolverError.invalidStream {}

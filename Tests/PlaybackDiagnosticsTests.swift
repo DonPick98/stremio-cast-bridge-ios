@@ -2,6 +2,20 @@ import Foundation
 
 @main struct PlaybackDiagnosticsTests {
     @MainActor static func main() async throws {
+        var energy=PlaybackEnergySummary()
+        energy.begin()
+        func sample(_ time:Double,_ kind:String?=nil) {
+            energy.sample(time:time,mode:"real-debrid",thermal:0,battery:0.5,power:1,buffering:kind != nil,bufferKind:kind ?? "playback")
+        }
+        sample(15);sample(16.938,"load");sample(22.809);sample(23)
+        sample(24.1,"playback");sample(24.2,"playback");sample(24.5)
+        sample(25.21,"seek");sample(25.33);sample(30)
+        let report=energy.report ?? ""
+        precondition(report.contains("real-debrid=15 s") && report.contains("avvio/caricamento 5.87 s"))
+        precondition(report.contains("spostamento 0.12 s") && report.contains("riproduzione 0.40 s"))
+        energy.end()
+        energy.begin();sample(31)
+        precondition(energy.report?.contains("riproduzione 0.00 s")==true)
         var now = Date(timeIntervalSince1970:1_000_000)
         let log = DiagnosticRecorder(retention:600,limit:3,clock:{now})
         log.record(.source,["phase":"start","url":"https://secret.example/key","code":"https://secret.example/key"])

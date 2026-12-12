@@ -125,6 +125,10 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build
 
+      - name: Verify native Cast header on an isolated iPhone simulator
+        if: github.ref == 'refs/heads/test/astra-castbridge-87'
+        run: python3 Tests/verify-cast-header-ui.py --output "$RUNNER_TEMP/cast-header-results"
+
       - name: Package unsigned IPA
         run: |
           set -euo pipefail

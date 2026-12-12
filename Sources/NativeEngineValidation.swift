@@ -10,6 +10,18 @@ import ObjectiveC
 
 /// Exercises the actual iOS binary on synthetic fixtures in CI, without accounts or Cast devices.
 @MainActor enum NativeEngineValidation {
+    /// Simulators do not reliably authorize ActivityKit. Drive only that
+    /// boundary; metadata, commands and the shared audio session remain real.
+    @MainActor private final class ValidationPanel: CastPlaybackPanelPresenting {
+        var onUnavailable:(()->Void)?
+        var available=false
+        var ended=false
+        func publish(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,step:Int) -> Bool {
+            available
+        }
+        func end() { ended=true }
+    }
+
     static func trace(_ text:String) { FileHandle.standardOutput.write(Data("Engine validation: \(text)\n".utf8)) }
     static func log(_ player:VLCMediaPlayer,to url:URL) {
         FileManager.default.createFile(atPath:url.path,contents:nil)
@@ -103,7 +115,8 @@ import ObjectiveC
         result["castSuspendProtocol"]=advertised
         result["castSuspendDelegate"]=suspensionDelegate
         result["castSuspendSelector"]=NSStringFromSelector(suspendSelector)
-        let controls = LockScreenPlayback()
+        let panel = ValidationPanel()
+        let controls = LockScreenPlayback(panel:panel)
         controls.update(title:"Playback validation",device:"Synthetic receiver",position:42,duration:240,playing:true,loading:false,local:true)
         let metadata = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         let nonMixable = AVAudioSession.sharedInstance().category == .playback && !AVAudioSession.sharedInstance().categoryOptions.contains(.mixWithOthers)
@@ -111,9 +124,22 @@ import ObjectiveC
         result["systemMediaControls"] = mediaControls
         result["systemMediaSessionNonMixable"] = nonMixable
         CastAudioSession.shared.acquire("validation-preparation")
+        panel.available=true
+        controls.update(title:"Playback validation",device:"Synthetic receiver",position:43,duration:240,playing:true,loading:false,local:true)
+        let panelOnly = controls.active && MPNowPlayingInfoCenter.default().nowPlayingInfo == nil &&
+            !MPRemoteCommandCenter.shared().playCommand.isEnabled &&
+            !MPRemoteCommandCenter.shared().changePlaybackPositionCommand.isEnabled &&
+            AVAudioSession.sharedInstance().categoryOptions.contains(.mixWithOthers)
+        panel.available=false
+        panel.onUnavailable?()
+        let fallbackRearmed = MPRemoteCommandCenter.shared().playCommand.isEnabled &&
+            (MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? 0) >= 43
         controls.clear()
         let preparationMixes=AVAudioSession.sharedInstance().categoryOptions.contains(.mixWithOthers)
         result["preparationAudioMixesAfterClear"] = preparationMixes
+        let exclusiveControls = panelOnly && fallbackRearmed && panel.ended && !controls.active &&
+            MPNowPlayingInfoCenter.default().nowPlayingInfo == nil
+        result["exclusiveLockScreenControls"] = exclusiveControls
         CastAudioSession.shared.release("validation-preparation")
         do {
             let cadenceInput=documents.appendingPathComponent("CodecSamples/caption-hevc-eac3.mkv")
@@ -171,7 +197,7 @@ import ObjectiveC
             result["tracks"] = tracks
             result["bytes"] = (try FileManager.default.attributesOfItem(atPath:output.path)[.size] as? NSNumber)?.intValue ?? 0
             let decoderPassed=(result["decoder"] as? [String:Any])?["passed"] as? Bool == true
-            result["passed"] = decoderPassed && completionFailure && stoppedProducerQuiet && suspensionDelegate && mediaControls && preparationMixes && cadencePassed && tracks.contains { ($0["codec"] as? String) == "h264" } && tracks.contains { ($0["codec"] as? String) == "mp4a" && ($0["channels"] as? Int) == 2 }
+            result["passed"] = decoderPassed && completionFailure && stoppedProducerQuiet && suspensionDelegate && mediaControls && exclusiveControls && preparationMixes && cadencePassed && tracks.contains { ($0["codec"] as? String) == "h264" } && tracks.contains { ($0["codec"] as? String) == "mp4a" && ($0["channels"] as? Int) == 2 }
             let inspected = try await EmbeddedMediaEngine.inspect(input)
             result["inputAudio"] = inspected.audioCodecsDescription
             result["inputVideoConversion"] = inspected.requiresVideoConversion
@@ -237,13 +263,15 @@ import ObjectiveC
         let attached=try engine.attachCaptionsBeforeLoad([2:caption],delay:30)
         guard attached,let embeddedID=engine.captionID(kind:2,delay:30.5),let embeddedURL=engine.captionURLs[embeddedID] else { throw EmbeddedMediaError.encoder }
         let (embeddedData,embeddedResponse)=try await URLSession.shared.data(from:embeddedURL)
-        let attachedPassed=String(decoding:embeddedData,as:UTF8.self).contains("00:00:33.250") && (embeddedResponse as? HTTPURLResponse)?.statusCode==200 && engine.streamURL==stream && engine.offset==1.25
+        let firstAttached=try WebVTTTimeline.phrases(String(decoding:embeddedData,as:UTF8.self)).first?.start
+        let attachedPassed=abs((firstAttached ?? -1)+engine.offset-34.5)<0.001 && (embeddedResponse as? HTTPURLResponse)?.statusCode==200 && engine.streamURL==stream && (0...1.50).contains(engine.offset)
         var checks:[[String:Any]] = []
-        for (delay,expected) in [(30.0,"00:00:32.750"),(30.5,"00:00:33.250"),(29.5,"00:00:32.250")] {
+        for delay in [30.0,30.5,29.5] {
             guard let id = engine.captionID(kind:1,delay:delay), let url = engine.captionURLs[id] else { throw EmbeddedMediaError.encoder }
             let (data,response) = try await URLSession.shared.data(from:url)
             let text = String(decoding:data,as:UTF8.self)
-            checks.append(["delay":delay,"id":id,"passed":(response as? HTTPURLResponse)?.statusCode == 200 && text.contains(expected) && text.contains("Caption sync sample")])
+            let actual=try WebVTTTimeline.phrases(text).first?.start
+            checks.append(["delay":delay,"id":id,"passed":(response as? HTTPURLResponse)?.statusCode == 200 && abs((actual ?? -1)+engine.offset-4-delay)<0.001 && text.contains("Caption sync sample")])
         }
         let (body,_,eof) = try await NativeStreamCapture().read(stream)
         let lateRejected = !(try engine.attachCaptionsBeforeLoad([2:caption],delay:30))
@@ -277,7 +305,8 @@ import ObjectiveC
                 try body.write(to:documents.appendingPathComponent(file))
                 let source = "quality-input-\(fixture).mkv"
                 if !FileManager.default.fileExists(atPath:documents.appendingPathComponent(source).path) { try FileManager.default.copyItem(at:input,to:documents.appendingPathComponent(source)) }
-                rows.append(["name":name,"file":file,"source":source,"offset":offset,"copyVideo":mode == .copy,"tone":audioIndex == 1 ? 440 : 880,"duration":max(0,original.duration-offset),"passed":eof && body.count > 4096,"bytes":body.count,"eof":eof,"transportError":capture.errorCode])
+                let positionOK = mode == .copy ? (engine.offset<=offset+0.25 && offset-engine.offset<=30) : (engine.offset==offset)
+                rows.append(["name":name,"file":file,"source":source,"offset":engine.offset,"requestedOffset":offset,"copyVideo":mode == .copy,"tone":audioIndex == 1 ? 440 : 880,"duration":max(0,original.duration-engine.offset),"passed":positionOK && eof && body.count > 4096,"bytes":body.count,"eof":eof,"transportError":capture.errorCode])
             } catch { rows.append(["name":name,"passed":false,"error":error.localizedDescription]) }
         }
         return rows

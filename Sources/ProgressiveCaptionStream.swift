@@ -16,6 +16,7 @@ import Foundation
     private let track:CaptionTrack
     private let delay:Double
     private let offset:Double
+    private let packetResume:PacketCopyResume?
     private var process:CaptionProcess?
     private var monitor:Task<Void,Never>?
     private var published:[Published] = []
@@ -26,20 +27,28 @@ import Foundation
     private var previousManifest = ""
     private var publishedEnd = 0.0
     private var cues:[WebVTTTimeline.SegmentCue] = []
+    private var landing:[WebVTTTimeline.SegmentCue] = []
+    private var source:URL?
     private var lastPlaylist = ""
     private var retainedBytes = 0
     private var tracksPublished = false
     var onFailure:(() -> Void)?
 
-    init(localIP:String,peer:String,track:CaptionTrack,delay:Double,offset:Double) throws {
+    init(localIP:String,peer:String,track:CaptionTrack,delay:Double,packetResume:PacketCopyResume?) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CastHLS-" + UUID().uuidString)
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-        self.directory=directory; self.track=track; self.delay=delay; self.offset=offset
+        self.directory=directory; self.track=track; self.delay=delay; self.packetResume=packetResume
+        offset=packetResume?.offset ?? 0
         server=CaptionHTTPServer(localIP:localIP,peer:peer,hlsDirectory:directory)
     }
 
-    func start(input:URL,audioIndex:Int,copyAudio:Bool,hevc:Bool,bandwidth:Int) async throws -> URL {
+    func start(input:URL,audioIndex:Int,copyAudio:Bool,hevc:Bool,bandwidth:Int,preceding:ProgressiveCaptionStream?=nil) async throws -> URL {
         guard input.isFileURL || (input.scheme == "https" && input.user == nil && input.password == nil) else { throw CaptionFailure.input }
+        source=input
+        if offset>0,let previous=preceding,previous.source==input,previous.track==track,previous.delay==delay {
+            landing=WebVTTTimeline.landingCues(previous.cues,from:previous.offset,to:offset,delay:delay)
+            cues=landing
+        }
         let endpoint=try await server.start()
         let codec = track.isASS ? "ass":"webvtt"
         let journal = directory.appendingPathComponent("captions." + (track.isASS ? "ass":"vtt"))
@@ -47,13 +56,17 @@ import Foundation
         let outputs = "[select='v,a':f=hls:hls_time=1:hls_segment_type=fmp4:hls_list_size=60:hls_flags=temp_file+split_by_time]"+video.path
             + "|[select=s:f=\(codec):flush_packets=1]"+journal.path
         var args=["-hide_banner","-nostdin","-loglevel","error","-y","-re"]
-        if offset>0 {args += ["-ss",String(offset)]}
+        if let packetResume {args += packetResume.inputArguments}
         if !input.isFileURL {args += CaptionArguments.networkInputOptions}
         args += ["-i",input.isFileURL ? input.path:input.absoluteString]
-        if offset>0 {args += ["-ss","0"]}
         args += ["-map","0:v:0","-map","0:a:\(audioIndex)","-map","0:\(track.index)","-c:v","copy"]
         if hevc {args += ["-tag:v","hvc1"]}
         args += copyAudio ? ["-c:a","copy"]:["-c:a","aac","-ac","2","-b:a","192k"]
+        if let packetResume {
+            // Text journals are absolute within the new stream. Undo the
+            // CLI seek adjustment once for both tee outputs.
+            args += ["-output_ts_offset",String(format:"%.6f",locale:Locale(identifier:"en_US_POSIX"),packetResume.timestampCorrection)]
+        }
         args += ["-c:s",track.isASS ? "copy":"webvtt","-max_interleave_delta","250000","-flush_packets","1","-f","tee",outputs]
         let producer=try CaptionProcess(args)
         process=producer
@@ -124,7 +137,8 @@ import Foundation
                 } else if complete.starts(with:Data("WEBVTT".utf8)) {
                     document=String(decoding:complete,as:UTF8.self)
                 }
-                cues=try WebVTTTimeline.segmentCues(document,delay:delay)
+                let journalCues=try WebVTTTimeline.segmentCues(document,delay:delay)
+                cues=WebVTTTimeline.withLandingCues(landing,journal:journalCues)
                 journalBytes=bytes.count
                 for item in published where render(item.segment) != item.text {throw CaptionFailure.document}
             }

@@ -183,6 +183,34 @@ enum WebVTTTimeline {
         let block:String
     }
 
+    /// A packet-copy seek drops a phrase that began before the keyframe.
+    /// Carry only locally available cues that span the new origin (including
+    /// a delayed display). Rebase the original blocks, preserving VTT markup.
+    static func landingCues(_ cues:[SegmentCue],from:Double,to:Double,delay:Double) -> [SegmentCue] {
+        guard from.isFinite,to.isFinite,from>=0,to>=from,delay.isFinite,abs(delay)<=3 else{return []}
+        let delta=to-from
+        let crossing=cues.filter{$0.start-delay<delta && $0.end>delta}
+        guard !crossing.isEmpty,crossing.count<=24 else{return []}
+        let text="WEBVTT\n\n"+crossing.map(\.block).joined(separator:"\n\n")+"\n\n"
+        guard text.utf8.count<=65_536,
+              let data=try? rebased(text,offset:delta,droppingEmptyCues:true) else{return []}
+        return (try? segmentCues(String(decoding:data,as:UTF8.self),delay:0)) ?? []
+    }
+
+    static func withLandingCues(_ landing:[SegmentCue],journal:[SegmentCue]) -> [SegmentCue] {
+        guard !landing.isEmpty else{return journal}
+        // Some demuxers do emit the overlapping cue. Never change a block
+        // already advertised in a segment for a few ms of ASS rounding.
+        func payload(_ cue:SegmentCue) -> String {
+            cue.block.split(separator:"\n").drop(while:{!$0.contains(" --> ")}).dropFirst().joined(separator:"\n")
+        }
+        return landing+journal.filter { value in
+            !landing.contains { prior in
+                abs(prior.start-value.start)<0.025 && abs(prior.end-value.end)<0.025 && payload(prior)==payload(value)
+            }
+        }
+    }
+
     static func segmentCues(_ source:String, delay:Double) throws -> [SegmentCue] {
         let adjusted = try rebased(source,offset:0,delay:delay,droppingEmptyCues:true)
         let stamp = try NSRegularExpression(pattern:timing)

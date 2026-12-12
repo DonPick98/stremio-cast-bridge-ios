@@ -69,7 +69,7 @@ struct ContentView: View {
     private var canBrowseSources: Bool {
         guard let source = cast.selectedSource, !cast.sources.isEmpty else { return false }
         if cast.prepared == nil && dashboard.primary != .remote { return true }
-        return cast.sources.contains { $0.id != source.id }
+        return cast.sources.contains { !$0.sameChoice(as: source) }
     }
 
     var body: some View {
@@ -208,7 +208,7 @@ struct ContentView: View {
     }
 
     private var receiverButton: some View {
-        CastButton().frame(width: 44, height: 44)
+        CastButton().castHeaderControl()
             .accessibilityLabel(cast.connected ? "Dispositivo: \(cast.deviceName)" : "Connetti Chromecast")
             .accessibilityIdentifier("cast-device")
     }
@@ -227,9 +227,10 @@ struct ContentView: View {
                            receiver: cast.sourceVideoReceiverModel) { requested in
                     guard sourcePicker?.id == snapshot.id else { return }
                     sourcePicker = nil
-                    if let chosen = CastDashboard.alternative(requested: requested,
+                    if !requested.sameChoice(as: cast.selectedSource),
+                       let chosen = CastDashboard.alternative(requested: requested,
                         selected: cast.selectedSource, choices: cast.sources, revision: snapshot.revision,
-                        currentRevision: cast.sourceRevision, id: { $0.id }) {
+                        currentRevision: cast.sourceRevision, id: { $0.rowID.uuidString }) {
                         cast.choose(chosen)
                     }
                 }
@@ -278,48 +279,70 @@ struct ContentView: View {
         }.castCard()
     }
     private var header: some View {
-        HStack(spacing:12) {
-            VStack(alignment:.leading,spacing:6) {
+        // Increase the text area, not the width of the round controls.
+        let layout = dynamicType.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            VStack(alignment: .leading, spacing: 6) {
                 if !showEmptyState {
                     returnButton
                 } else {
                     Text("Cast Bridge").font(.title2.weight(.semibold)).tracking(-0.6)
                 }
-                HStack(spacing:6) {
-                    Circle().fill(cast.connected ? CastPalette.success : Color.gray).frame(width: 7, height: 7).accessibilityHidden(true)
-                    Text(cast.connected ? cast.deviceName : dashboard.primary == .remote ? "Ricollego i controlli…" : "Collega una TV").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Circle().fill(cast.connected ? CastPalette.success : Color.gray)
+                        .frame(width: 7, height: 7).accessibilityHidden(true)
+                    Text(cast.connected ? cast.deviceName : dashboard.primary == .remote ? "Ricollego i controlli…" : "Collega una TV")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-            }
-            Spacer(minLength: 0)
-            Menu {
-                if let update=updater.available {
-                    if let store=updater.selected {
-                        Button("Aggiorna a \(update.version) con \(store.title)") { updater.install() }.disabled(updater.busy)
-                    } else {
-                        Button("Aggiornamento disponibile · \(update.version)") { showPreferences=true }
-                    }
-                }
-                Button("Preferenze app") { showPreferences=true }
-                Button { showSubtitleAppearance = true } label: { Label("Aspetto sottotitoli",systemImage:"textformat.size") }
-                Button { cast.showSetup = true } label: { Label("Configura sorgenti",systemImage:"link") }
-                Button { cast.copyDiagnostics(); diagnosticsCopied = true } label: {
-                    Label("Copia diagnostica", systemImage: "doc.on.doc")
-                }.accessibilityIdentifier("copy-diagnostics")
-                Link("Componenti open source",destination:URL(string:"https://github.com/DonPick98/stremio-cast-bridge-ios/blob/main/THIRD_PARTY_NOTICES.md")!)
-            } label: {
-                Image(systemName:"slider.horizontal.3").font(.system(size:17)).frame(width:44,height:44).background(.white.opacity(0.045),in:Circle())
-                    .overlay(alignment:.topTrailing) {
-                        if updater.available != nil { Circle().fill(Color.orange).frame(width:10,height:10).padding(3) }
-                    }
-            }.foregroundStyle(.white).accessibilityLabel("Impostazioni")
-            if dashboard.primary != .connect { receiverButton }
+            }.fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 10) {
+                settingsButton
+                if dashboard.primary != .connect { receiverButton }
+            }.fixedSize()
         }
     }
+
+    private var settingsButton: some View {
+        Menu {
+            if let update=updater.available {
+                if let store=updater.selected {
+                    Button("Aggiorna a \(update.version) con \(store.title)") { updater.install() }.disabled(updater.busy)
+                } else {
+                    Button("Aggiornamento disponibile · \(update.version)") { showPreferences=true }
+                }
+            }
+            Button("Preferenze app") { showPreferences=true }
+            Button { showSubtitleAppearance = true } label: { Label("Aspetto sottotitoli",systemImage:"textformat.size") }
+            Button { cast.showSetup = true } label: { Label("Configura sorgenti",systemImage:"link") }
+            Button { cast.copyDiagnostics(); diagnosticsCopied = true } label: {
+                Label("Copia diagnostica", systemImage: "doc.on.doc")
+            }.accessibilityIdentifier("copy-diagnostics")
+            Link("Componenti open source",destination:URL(string:"https://github.com/DonPick98/stremio-cast-bridge-ios/blob/main/THIRD_PARTY_NOTICES.md")!)
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .resizable().scaledToFit().frame(width: 18, height: 18)
+                .foregroundStyle(.white).castHeaderControl()
+                .overlay(alignment: .topTrailing) {
+                    if updater.available != nil {
+                        Circle().fill(Color.orange).frame(width: 10, height: 10).padding(3)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+        }
+        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
+        .accessibilityLabel("Impostazioni")
+        .accessibilityValue(updater.available == nil ? "" : "Aggiornamento disponibile")
+        .accessibilityIdentifier("cast-settings")
+    }
+
     private var initialSources: some View {
         let revision = cast.sourceRevision
         return SourceList(sources: cast.sources, selected: nil, receiver: cast.sourceVideoReceiverModel) { stream in
             guard cast.sourceRevision == revision, cast.selectedSource == nil,
-                  let selected = cast.sources.first(where: { $0.id == stream.id }) else { return }
+                  let selected = cast.sources.first(where: { $0.rowID == stream.rowID }) else { return }
             cast.choose(selected)
         }
     }
@@ -536,6 +559,26 @@ private struct SourcePickerSnapshot: Identifiable {
     let selected: AddonStream
 }
 
+private extension AddonStream {
+    /// Two entries can share a URL and description but provide different
+    /// tracks or file hints. Don't reload an exact copy of the active file.
+    func sameChoice(as other: Self?) -> Bool {
+        guard let other else { return false }
+        if rowID == other.rowID { return true }
+        guard url == other.url, descriptionText == other.descriptionText,
+              name == other.name, infoHash == other.infoHash,
+              behaviorHints?.filename == other.behaviorHints?.filename,
+              behaviorHints?.bingeGroup == other.behaviorHints?.bingeGroup,
+              behaviorHints?.videoSize == other.behaviorHints?.videoSize,
+              behaviorHints?.videoHash == other.behaviorHints?.videoHash,
+              behaviorHints?.proxyHeaders?.request == other.behaviorHints?.proxyHeaders?.request
+        else { return false }
+        return (subtitles ?? []).elementsEqual(other.subtitles ?? []) {
+            $0.url == $1.url && $0.lang == $1.lang && $0.id == $1.id && $0.label == $1.label
+        }
+    }
+}
+
 private struct SourceList: View {
     let sources: [AddonStream]
     let selected: AddonStream?
@@ -544,16 +587,16 @@ private struct SourceList: View {
     @State private var compatibleOnly = false
 
     var body: some View {
-        let compatible = sources.indices.filter { sources[$0].videoCompatibilityHint?.mayCopy(on: receiver) == true }
+        let compatible = sources.filter { $0.videoCompatibilityHint?.mayCopy(on: receiver) == true }
         let canFilter = !compatible.isEmpty && compatible.count < sources.count
         let showingMatches = canFilter && compatibleOnly
-        let indices = showingMatches ? compatible : Array(sources.indices)
+        let visible = showingMatches ? compatible : sources
         LazyVStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(selected == nil ? "Scegli una sorgente" : "Sorgenti disponibili").font(.title3.bold())
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
-                Text("\(indices.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                Text("\(visible.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
             if canFilter {
                 Toggle("Solo video compatibili (\(compatible.count))", isOn: $compatibleOnly)
@@ -565,9 +608,11 @@ private struct SourceList: View {
                  ? "Stima video per Chromecast classico. Audio e sottotitoli esclusi."
                  : "Stima video dai dati della fonte. Audio e sottotitoli esclusi.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            ForEach(indices, id: \.self) { index in
-                let stream = sources[index]
-                let current = selected?.id == stream.id
+            // A network change can re-rank the list mid-tap. Keep each action
+            // attached to the same provider row, never a position or a URL.
+            ForEach(visible, id: \.rowID) { stream in
+                let current = selected?.rowID == stream.rowID
+                let sameFile = stream.sameChoice(as: selected)
                 Button { choose(stream) } label: {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 7) {
@@ -575,6 +620,9 @@ private struct SourceList: View {
                             if current {
                                 Label("Selezionata", systemImage: "checkmark.circle.fill")
                                     .foregroundStyle(CastPalette.accent).font(.caption.bold())
+                            } else if sameFile {
+                                Label("Stesso file", systemImage: "equal.circle")
+                                    .foregroundStyle(.secondary).font(.caption)
                             }
                             if stream.videoCompatibilityHint?.mayCopy(on: receiver) == true {
                                 Label("Video compatibile", systemImage: "checkmark.circle")
@@ -583,14 +631,14 @@ private struct SourceList: View {
                                     .accessibilityLabel("Video probabilmente compatibile")
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                        if !current {
+                        if !sameFile {
                             Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
                                 .foregroundStyle(.secondary).accessibilityHidden(true)
                         }
                     }.multilineTextAlignment(.leading).padding(16).contentShape(Rectangle())
                         .background(CastPalette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }.buttonStyle(.plain)
-                    .accessibilityIdentifier("source-row-\(index)")
+                    .accessibilityIdentifier("source-row-\(stream.rowID.uuidString)")
                     .accessibilityAddTraits(current ? .isSelected : [])
             }
         }.onChange(of: receiver) { _ in compatibleOnly = false }
@@ -629,7 +677,7 @@ private struct SourceInfo: View, Equatable {
         VStack(alignment: .leading, spacing: 5) {
             Text(sourceTitle(source)).font(featured ? .title2.bold() : .headline)
                 .lineLimit(3).fixedSize(horizontal: false, vertical: true)
-            if let provider = source.name, !provider.isEmpty {
+            if let provider = MediaDisplayTitle.safeLabel(source.name) {
                 Text(provider.replacingOccurrences(of: "\n", with: " · "))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
@@ -1011,7 +1059,8 @@ private struct TrackOptionsView: View {
                     } header: { Text("Riproduzione") } footer: { Text("L’app adatta audio, contenitore e video quando necessario. Durante l’adattamento l’iPhone deve restare collegato alla rete Wi-Fi della TV.") }
                     Section {
                         DisclosureGroup("Dettagli sorgente") {
-                            Text(cast.selectedSource?.displayName ?? "Sorgente").font(.caption).textSelection(.enabled)
+                            Text(MediaDisplayTitle.safeLabel(cast.selectedSource?.displayName) ?? "Sorgente")
+                                .font(.caption).textSelection(.enabled)
                             Text(media.videoDescription).font(.caption).foregroundStyle(.secondary)
                             if let source = cast.selectedSource { LabeledContent("Dimensione",value:source.fileSizeLabel) }
                             Button("Esporta sottotitoli dal file") { cast.extractEmbeddedSubtitles() }.disabled(cast.busy || cast.loading)
@@ -1601,6 +1650,17 @@ private struct AddonSetupView: View {
 }
 
 private extension View {
+    /// Share the silhouette and hit area, not the SDK-owned Cast artwork.
+    func castHeaderControl() -> some View {
+        frame(width: CastButton.diameter, height: CastButton.diameter, alignment: .center)
+            .background {
+                Circle().fill(.white.opacity(0.045))
+                    .overlay { Circle().strokeBorder(.white.opacity(0.06), lineWidth: 1) }
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+    }
+
     func castCard() -> some View {
         padding(20).frame(maxWidth:.infinity,alignment:.leading).background(CastPalette.surface,in:RoundedRectangle(cornerRadius:24))
             .overlay(RoundedRectangle(cornerRadius:24).strokeBorder(.white.opacity(0.035),lineWidth:1))
@@ -1711,7 +1771,7 @@ private struct AppPreferencesView:View {
     @AppStorage("cast.preferred.subtitleSource") private var subtitleSource="internal"
     @AppStorage("cast.controls.seekStep") private var seekStep=30.0
     @AppStorage("cast.updates.automatic") private var automaticUpdates=true
-    @AppStorage("cast.sources.order") private var sourceOrder="addon"
+    @AppStorage("cast.sources.order") private var sourceOrder="auto"
     @AppStorage("cast.sources.resolution") private var sourceResolution=0
     @ObservedObject private var updater=AppUpdater.shared
     var body:some View {
@@ -1748,12 +1808,19 @@ private struct AppPreferencesView:View {
                         Text("Fino a 2160p").tag(2160)
                     }
                     Picker("Ordine per dimensione",selection:$sourceOrder) {
+                        Text("Automatico").tag("auto")
                         Text("Dall’add-on").tag("addon")
                         Text("Più piccole prima").tag("small")
                         Text("Più grandi prima").tag("large")
-                    }
+                    }.accessibilityIdentifier("source-order")
                     Button("Ripristina ordine sorgenti"){SourcePreferences.reset()}
-                } header:{Text("Sorgenti")} footer:{Text("Ordina le sorgenti senza nasconderle. Usa risoluzione e dimensione quando riconoscibili; i dati mancanti rimangono visibili. Vale anche per i tentativi automatici equivalenti. Non cambia il video già avviato né la qualità di conversione.")}
+                } header: { Text("Sorgenti") } footer: {
+                    if sourceOrder == "auto" && sourceResolution == 0 {
+                        Text("Su Chromecast classici, reti a consumo o con Risparmio dati, l’ordine automatico privilegia i video più leggeri che sembrano compatibili. Tutte le sorgenti restano disponibili.")
+                    } else {
+                        Text("Le tue preferenze hanno la precedenza. Restano visibili anche le sorgenti senza dati su risoluzione o dimensione. Il video in corso non cambia.")
+                    }
+                }
                 Section("Stremio") {
                     NavigationLink("Libreria e punto di ripresa"){StremioSettingsView()}
                 }

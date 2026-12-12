@@ -20,10 +20,18 @@ export interface SegmentParseResult {
  * Parse the EBML header and Segment element, extracting SeekHead entries and Info.
  */
 export async function parseSegment(reader: RangeReader): Promise<SegmentParseResult> {
-  // Single read from offset 0 — covers EBML header, Segment header, and metadata area.
-  // init() pre-fetches 256KB so this is typically a cache hit.
-  const readSize = Math.min(256 * 1024, reader.size);
-  const data = await reader.read(0, readSize);
+  // Keep the original metadata ceiling without forcing every file to
+  // download 256 KiB before the first progress callback.
+  const maximum=Math.min(256*1024,reader.size);
+  let data=await reader.read(0,Math.min(64*1024,maximum));
+  while(true){
+    const result=parsePrefix(data,reader.size);
+    if(result.complete || data.length>=maximum)return result.segment;
+    data=await reader.extendPrefix(Math.min(data.length+64*1024,maximum));
+  }
+}
+
+function parsePrefix(data:Uint8Array,fileSize:number):{segment:SegmentParseResult,complete:boolean} {
 
   // Parse EBML header
   const ebmlHeader = parseElementHeader(data, 0);
@@ -40,7 +48,7 @@ export async function parseSegment(reader: RangeReader): Promise<SegmentParseRes
 
   const segmentDataOffset = segment.dataOffset;
   const segmentDataSize = segment.unknownSize
-    ? (reader.size - segment.dataOffset)
+    ? (fileSize - segment.dataOffset)
     : segment.dataSize;
 
   // Metadata area starts at segmentDataOffset within the same buffer
@@ -49,6 +57,7 @@ export async function parseSegment(reader: RangeReader): Promise<SegmentParseRes
 
   let seekEntries: SeekEntry[] = [];
   let info: SegmentInfo = { timestampScale: 1000000 };
+  let foundInfo=false,foundCluster=false;
 
   let offset = 0;
   while (offset < metaEnd - 2) {
@@ -59,13 +68,17 @@ export async function parseSegment(reader: RangeReader): Promise<SegmentParseRes
       break;
     }
 
+    if((element.id===IDs.SEEK_HEAD || element.id===IDs.INFO) &&
+       element.dataOffset+element.dataSize>segData.length) break;
     if (element.id === IDs.SEEK_HEAD) {
       const entries = parseSeekHead(segData, element);
       seekEntries.push(...entries);
     } else if (element.id === IDs.INFO) {
       info = parseInfo(segData, element);
+      foundInfo=true;
     } else if (element.id === IDs.CLUSTER) {
       // Stop scanning at first cluster
+      foundCluster=true;
       break;
     }
 
@@ -73,7 +86,8 @@ export async function parseSegment(reader: RangeReader): Promise<SegmentParseRes
     offset = element.dataOffset + element.dataSize;
   }
 
-  return { segmentDataOffset, segmentDataSize, seekEntries, info };
+  const complete=foundCluster || (foundInfo && [0x1654AE6B,0x1254C367,0x1C53BB6B].every(id=>seekEntries.some(e=>e.id===id)));
+  return {segment:{ segmentDataOffset, segmentDataSize, seekEntries, info },complete};
 }
 
 function parseSeekHead(data: Uint8Array, seekHeadEl: EbmlElement): SeekEntry[] {

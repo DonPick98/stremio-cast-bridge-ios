@@ -192,6 +192,57 @@ struct CaptionCatalog {
     }
 }
 
+/// A packet-copy stream must begin on a decodable source frame. Its timeline
+/// and text tracks belong to that frame, not to the requested point in a GOP.
+struct PacketCopyResume {
+    let offset:Double
+    let origin:Double
+    let absoluteSeek:Double
+    let timestampCorrection:Double
+    var inputArguments:[String] {
+        ["-seek_timestamp","1","-ss",String(format:"%.6f",locale:Locale(identifier:"en_US_POSIX"),absoluteSeek),"-noaccurate_seek"]
+    }
+    static let fragmentArguments=["-movflags","frag_keyframe+delay_moov+default_base_moof","-frag_duration","1000000"]
+    init?(_ data:Data) {
+        struct Probe:Decodable {
+            struct Packet:Decodable {let pts_time:String?;let flags:String?}
+            struct Format:Decodable {let start_time:String?;let format_name:String?}
+            struct Stream:Decodable {let has_b_frames:Int?}
+            let packets:[Packet],format:Format,streams:[Stream]
+        }
+        guard let probe=try? JSONDecoder().decode(Probe.self,from:data),
+              let packet=probe.packets.first,packet.flags?.hasPrefix("K")==true,
+              let stamp=packet.pts_time.flatMap(Double.init),stamp.isFinite,
+              let start=probe.format.start_time.flatMap(Double.init),start.isFinite,
+              let name=probe.format.format_name,!name.isEmpty,
+              let delay=probe.streams.first?.has_b_frames,delay>=0,
+              stamp-start >= -0.25,abs(stamp)<1_000_000_000 else{return nil}
+        origin=start;offset=max(0,stamp-start)
+        // ffmpeg_demux.c subtracts 3*AV_TIME_BASE/23 when B frames are
+        // present and the demuxer does not use AVFMT_SEEK_TO_PTS. MOV does
+        // use PTS. Seek just inside the verified keyframe, not one GOP back.
+        let isMOV=name.split(separator:",").contains("mov")
+        timestampCorrection=0.002 + (delay>0 && !isMOV ? 0.130434:0)
+        absoluteSeek=stamp+timestampCorrection
+    }
+    func isNear(_ requested:Double) -> Bool {
+        requested.isFinite && requested>=0 && offset<=requested+0.25 && requested-offset<=30
+    }
+    /// Only explicit forward jumps can look just past the target. A normal
+    /// resume, a backward seek or an audio change must never skip content.
+    static func forwardLimit(from current:Double,to requested:Double,duration:Double) -> Double? {
+        guard current.isFinite,current>=0,requested.isFinite,requested>current+0.25 else{return nil}
+        let upper=requested + min(3,(requested-current)/2)
+        let limit=duration.isFinite && duration>0 ? min(upper,duration-1):upper
+        return limit>requested ? limit:nil
+    }
+    static func adjustment(target:Double,actual:Double) -> String {
+        let delta=actual-target
+        guard delta.isFinite,abs(delta)>1.5,abs(delta)<60 else{return ""}
+        return " · ripresa dal fotogramma disponibile (\(delta>0 ? "+":"−")\(Int(abs(delta).rounded())) s)"
+    }
+}
+
 enum OverlaySeekAnchor {
     static func parse(_ data:Data,requested:Double)->Double? {
         struct Probe: Decodable {

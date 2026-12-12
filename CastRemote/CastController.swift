@@ -194,13 +194,14 @@ import Network
                 try Task.checkCancellation()
                 guard let self,self.episodeRequest==token,self.currentEpisodeID==current.id else{return}
                 self.episodeBusy=false
-                let matching=family.flatMap{group in group.isEmpty ? nil:found.first{$0.behaviorHints?.bingeGroup==group}}
+                let ranked=self.rankedSources(found)
+                let matching=family.flatMap{group in group.isEmpty ? nil:ranked.first{$0.behaviorHints?.bingeGroup==group}}
                 let useMatch=UserDefaults.standard.object(forKey:"cast.series.matchSource") as? Bool ?? true
                 if automatic && useMatch && matching==nil {
                     self.fallbackEpisode=target;self.episodeIssue="Nessuna sorgente equivalente scelta automaticamente. Continua da Stremio o scegli l’episodio manualmente.";self.returnToStremioAutomatically();return
                 }
                 self.capturePosition();self.resetPlayback();self.clearSubtitleChoices()
-                self.sourceResume=nil;self.handoff=next;self.sources=self.rankedSources(found);self.selectedSource=nil;self.prepared=nil
+                self.sourceResume=nil;self.handoff=next;self.providerSources=found;self.sources=ranked;self.selectedSource=nil;self.prepared=nil
                 self.sourceRevision=UUID();self.position=0;self.duration=0;self.hasLoaded=false;self.busy=false
                 if useMatch,let matching {
                     if automatic {
@@ -225,6 +226,7 @@ import Network
     @Published private(set) var sourceRevision = UUID()
     @Published var setupMessage = "Inserisci i tuoi collegamenti personali una sola volta."
     @Published var sources: [AddonStream] = []
+    private var providerSources:[AddonStream]=[]
     @Published var selectedSource: AddonStream?
     @Published var prepared: RDPreparedMedia?
     @Published var selectedAudio = ""
@@ -310,10 +312,33 @@ import Network
     private var sourceResume: (content:PlaybackContent,position:Double,duration:Double,playing:Bool)?
     private var lastPositionSave = Date.distantPast
     private var positionKey: String?
-    private var bufferingSince: Date?
+    private var bufferingKind="playback"
+    private var bufferingStartUptime:TimeInterval?
+    private var bufferingSince: Date? {
+        didSet {
+            guard (oldValue==nil) != (bufferingSince==nil) else{return}
+            let now=ProcessInfo.processInfo.systemUptime
+            if bufferingSince != nil {
+                bufferingStartUptime=now
+                bufferingKind=loadPending || !hasLoaded ? "load":
+                    (timeline.target != nil || timeline.queuedTarget != nil ? "seek":"playback")
+                PlaybackDiagnostics.record(.cast,["phase":"buffer_begin","kind":bufferingKind,"mode":playbackRoute])
+            } else if let began=bufferingStartUptime {
+                PlaybackDiagnostics.record(.cast,["phase":"buffer_end","kind":bufferingKind,
+                                                   "seconds":PlaybackDiagnostics.number(max(0,now-began))])
+                bufferingStartUptime=nil
+            }
+            // Periodic snapshots alone miss an entire short stall. These
+            // transitions need neither a timer nor a network speed test.
+            if playbackEnergy.active {samplePlaybackEnergy()}
+        }
+    }
     @Published private(set) var bufferingConnectionNotice:BufferingConnectionNotice?
     private var bufferingAssessment=BufferingConnectionAssessment()
     private let bufferingPathMonitor=NWPathMonitor()
+    // The phone's Low Data Mode / expensive-path signal is a preference, not
+    // a measurement of the TV link or proof that a stall is network-related.
+    private var constrainedPath=false
     private var bufferingPhoneOffline=false
     private var bufferingMetricsTask:Task<Void,Never>?
     private var lastBufferingMetricsAt:TimeInterval?
@@ -439,6 +464,9 @@ import Network
     private var activeRemoteURL:URL?
     private var remotePlan:RDNativeResolver.RemotePlan?
     private let remoteSlots=RemoteCaptionSlots()
+    private var startupText:RemoteTextStartup?
+    private var startupTextTask:Task<Void,Never>?
+    private var startupDocument:(id:Int,key:RemoteCaptionKey,text:String,language:String)?
     private var fastTextDisabled=false
     private var activeTextID:Int?
     private var pendingTextID:Int?
@@ -500,6 +528,7 @@ import Network
         return "TV autonoma · video originale"
     }
     private func cancelRemotePreparation() {
+        cancelStartupText()
         remoteTextCheck?.cancel();remoteTextCheck=nil
         remoteGeneration=UUID()
         remoteJob?.cancel();remoteJob=nil;remotePreparing=false;remoteCaptionError=false
@@ -572,6 +601,104 @@ import Network
         subtitleIssue="La traccia non è pronta per la TV. Riprova o scegli un altro sottotitolo."
         subtitlePlaybackWarning=subtitleIssue
     }
+    private static let indexRetryMessage="L’indice non basta per i sottotitoli. Riprova può leggere il file intero e consumare più dati. In alternativa scegli una traccia esterna."
+    private var startupContext:RemoteTextStartup.Context? {
+        guard remoteConverted,!forceLocalPlayback,!captionIsIndependent,!fastTextDisabled,
+              let session=castSession,let url=activeRemoteURL,expectedContentID==url.absoluteString,
+              loadedStreamGeneration==streamRequests.generation,loadedSourceInput==prepared?.directURL,
+              loadedAudioKey==selectedAudio,selectedEmbeddedText else{return nil}
+        return .init(source:sourceRequests.generation,stream:streamRequests.generation,choice:subtitleChoices.generation,
+                     session:ObjectIdentifier(session),manifest:url,audio:selectedAudio,subtitle:selectedSubtitle)
+    }
+    private func reserveStartupText() {
+        guard let context=startupContext else{failStartupText(index:false);return}
+        startupText=RemoteTextStartup(context:context)
+        subtitleDownloadBusy=true
+        subtitlePreparation="Prima avvio il video, poi cerco i sottotitoli dal file…"
+        PlaybackDiagnostics.record(.tracks,["phase":"remote_text_deferred","subtitle":selectedSubtitle])
+    }
+    private func cancelStartupText() {
+        guard startupText != nil else{return}
+        startupTextTask?.cancel();startupTextTask=nil;startupText=nil;startupDocument=nil
+        subtitleDownloadBusy=false
+    }
+    private func failStartupText(index:Bool) {
+        cancelStartupText()
+        subtitleIssue=index ? Self.indexRetryMessage:"Il cambio rapido non è disponibile. Riprova per caricare la traccia o scegli un sottotitolo esterno."
+        subtitlePlaybackWarning=subtitleIssue
+        PlaybackDiagnostics.record(.tracks,["phase":"remote_text_wait_user","kind":index ? "index":"receiver"])
+    }
+    /// The first acknowledged movie must be ours. A caption completing after
+    /// a pause or seek waits for its ACK; it never drives the transport itself.
+    private func applyStartupTextIfReady() {
+        guard var state=startupText else{return}
+        let status=client?.mediaStatus
+        let ready=connected && hasLoaded && !loading && !loadPending && !checkingStream && !rejoinStatus.pending
+            && (status?.playerState == .playing || status?.playerState == .paused)
+        let busy=remotePreparing || trackChangePending || userSeeking || commandRequest != nil || intentCorrectionRequest != nil
+            || seekDispatchTask != nil || timeline.target != nil || timeline.queuedTarget != nil
+            || subtitleRequest != nil || bufferingSince != nil || startupTextTask != nil
+        let currentIDs:[NSNumber]?=status?.activeTrackIDs
+        let active=loadedSubtitle != "none" || activeTextID != nil || (ready && currentIDs?.isEmpty==false)
+        let decision=state.decision(current:startupContext,sessionID:status?.mediaSessionID,
+                                    ownsMedia:ownsCurrentMedia,ready:ready,busy:busy,trackAlreadyActive:active)
+        startupText=state
+        switch decision {
+        case .wait:return
+        case .discard:
+            if startupContext==state.context {failStartupText(index:false)}
+            else {cancelStartupText()}
+            return
+        case .activate:break
+        }
+        guard let document=startupDocument else {readStartupText(state.context);return}
+        guard document.key.delay==subtitleDelay,document.key.scale==subtitleTimeScale,
+              document.key.registered(document.id,urls:remoteSlots.urls,loaded:loadedDirectCaptionURLs)==document.id,
+              remoteSlots.id(document.key,peer:castSession?.device.ipAddress)==document.id else {
+            failStartupText(index:false);return
+        }
+        cancelStartupText()
+        extractedCaptionText=document.text;extractedCaptionKey=state.context.subtitle;extractedCaptionLanguage=document.language
+        selectedSubtitle="embedded"
+        guard fastTextID(delay:subtitleDelay)==document.id,applyLoadedSubtitleTrack() else {
+            remoteTextFailure();return
+        }
+        PlaybackDiagnostics.record(.tracks,["phase":"remote_text_no_reload","kind":"startup"])
+    }
+    private func readStartupText(_ context:RemoteTextStartup.Context) {
+        guard let media=prepared,let ordinal=media.subtitles.firstIndex(where:{$0.key==context.subtitle}) else {
+            failStartupText(index:false);return
+        }
+        let track=media.subtitles[ordinal]
+        attemptedEmbeddedCaptions.insert(context.subtitle)
+        subtitlePreparation="Cerco i sottotitoli nell’indice del file…"
+        startupTextTask=Task { [weak self] in
+            guard let self,!Task.isCancelled,self.startupText?.context==context else{return}
+            let lease=CastBackgroundLease(name:"Prepare indexed captions") { [weak self] in
+                if self?.startupText?.context==context {self?.failStartupText(index:true)}
+            }
+            defer {lease.end()}
+            do {
+                let text=try await CaptionExtractor.indexedStartupDocument(input:media.directURL,ordinal:ordinal,track:track)
+                guard !Task.isCancelled,self.startupText?.context==context else{return}
+                guard self.startupContext==context else{self.cancelStartupText();return}
+                self.completeCaptionCache.put(text,key:CaptionDocumentCache.key(input:media.directURL,track:track.key))
+                let key=RemoteCaptionKey(identity:"embedded:"+track.key,delay:self.subtitleDelay,scale:self.subtitleTimeScale)
+                let slot=await self.remoteSlots.bind(key,text:text)
+                guard !Task.isCancelled,self.startupText?.context==context else{return}
+                guard self.startupContext==context else{self.cancelStartupText();return}
+                guard let id=key.registered(slot,urls:self.remoteSlots.urls,loaded:self.loadedDirectCaptionURLs) else {
+                    self.failStartupText(index:false);return
+                }
+                self.startupDocument=(id,key,text,track.language);self.startupTextTask=nil
+                self.applyStartupTextIfReady()
+            } catch {
+                guard !Task.isCancelled,self.startupText?.context==context else{return}
+                guard self.startupContext==context else{self.cancelStartupText();return}
+                self.failStartupText(index:true)
+            }
+        }
+    }
     private func prepareRemotePlayback(reusing existing:URL?,automatic:Bool=false) {
         guard canOfferRemote,!remotePreparing,!loading,!checkingStream,!loadPending,
               connected,let media=prepared,let id=media.downloadID,
@@ -612,12 +739,16 @@ import Network
                 defer {session.invalidateAndCancel()}
                 let resolver=RDNativeResolver(apiKey:key,session:session)
                 do {
-                    let result=try await resolver.remoteSelection(id:id,original:media,audioKey:audio,cached:self.remotePlan)
+                    let receiver=CastReceiverVideoProfile(modelName:self.castSession?.device.modelName)
+                    let compact=self.constrainedPath || !receiver.allowsHEVC
+                    let result=try await resolver.remoteSelection(id:id,original:media,audioKey:audio,cached:self.remotePlan,preferCompact:compact)
                     guard current() else{return}
                     self.remotePlan=result.plan
                     url=result.url
+                    PlaybackDiagnostics.record(.prepare,["phase":"remote_manifest","kind":receiver.rawValue,"mode":result.plan.quality.rawValue,"result":"ready"])
                 } catch {
                     guard current(),self.subtitleIdentity==picked else{return}
+                    PlaybackDiagnostics.record(.prepare,PlaybackDiagnostics.errorFields(error,phase:"remote_manifest_failed"))
                     self.remotePlan=nil
                     if self.hasLoaded,self.remoteConverted,self.loadedAudioKey != audio,
                        let previous=media.audio.first(where:{$0.key==self.loadedAudioKey}) {
@@ -635,18 +766,29 @@ import Network
                 await self.remoteSlots.open(peer:peer,localIP:address)
                 guard current(),self.subtitleIdentity==picked else{return}
             }
-            if self.selectedEmbeddedText && !self.captionIsIndependent {
+            // First automatic LOAD only: keep the original intent, but don't
+            // hold RD video hostage to a full scan of the remote movie.
+            let indexed=RemoteTextStartup.indexCandidate(media,key:self.selectedSubtitle)
+            let deferredText=automatic && !self.hasLoaded && !self.fastTextDisabled && !self.captionIsIndependent
+                && self.selectedEmbeddedText && indexed && !self.remoteSlots.urls.isEmpty
+                && self.embeddedCaptionTask==nil && !self.attemptedEmbeddedCaptions.contains(self.selectedSubtitle)
+            if self.selectedEmbeddedText && !self.captionIsIndependent && !deferredText {
                 if self.extractedCaptionKey != self.selectedSubtitle || self.extractedCaptionText == nil {
-                    await self.extractSelectedTextTrack()
+                    if automatic {
+                        guard self.embeddedCaptionTask==nil,
+                              self.attemptedEmbeddedCaptions.insert(self.selectedSubtitle).inserted else{return}
+                    }
+                    await self.extractSelectedTextTrack(indexOnly:automatic && indexed)
                 }
                 guard current(),self.subtitleIdentity==picked else{return}
                 guard self.extractedCaptionKey==self.selectedSubtitle,self.extractedCaptionText != nil else {
-                    self.remoteTextFailure();return
+                    if !automatic {self.remoteTextFailure()}
+                    return
                 }
                 self.promoteReadyEmbeddedText()
             }
             let identity=self.subtitleIdentity, delay=self.subtitleDelay, scale=self.subtitleTimeScale
-            if self.selectedSubtitle != "none" && !self.captionIsIndependent && (retry || (!self.directCaptionReady && self.reservedTextID==nil)) {
+            if !deferredText && self.selectedSubtitle != "none" && !self.captionIsIndependent && (retry || (!self.directCaptionReady && self.reservedTextID==nil)) {
                 let kind=self.selectedSubtitle=="embedded" ? 2:1
                 do {
                     let text:String
@@ -680,7 +822,7 @@ import Network
             guard self.subtitleDelay==delay,self.subtitleTimeScale==scale else {
                 self.remotePreparing=false;self.prepareRemotePlayback(reusing:url,automatic:automatic);return
             }
-            guard self.selectedSubtitle=="none" || self.captionIsIndependent || self.directCaptionReady || self.reservedTextID != nil else {
+            guard deferredText || self.selectedSubtitle=="none" || self.captionIsIndependent || self.directCaptionReady || self.reservedTextID != nil else {
                 self.remoteTextFailure();return
             }
             guard self.streamRequests.accepts(stream) else{return}
@@ -693,10 +835,11 @@ import Network
             self.stopLocalProcessing()
             self.streamRequests.invalidate()
             self.timeline.begin(at:self.lastGoodPosition)
-            self.processingDetail="Real-Debrid · qualità alta convertita"
+            self.selectedQuality=self.remotePlan?.quality ?? .high
+            self.processingDetail=self.selectedQuality == .medium ? "Real-Debrid · qualità media" : "Real-Debrid · qualità alta"
             self.forceLocalPlayback=false
             self.wantsPlayback=true
-            self.sendLoad(preservePosition:true,autoplay:self.playWhenReady,remoteManifest:url)
+            self.sendLoad(preservePosition:true,autoplay:self.playWhenReady,remoteManifest:url,deferredText:deferredText)
         }
     }
     private var progressiveCaptionFailed = false
@@ -743,9 +886,14 @@ import Network
         super.init()
         bufferingPathMonitor.pathUpdateHandler={ [weak self] path in
             let offline=path.status == .unsatisfied
+            let constrained=path.isExpensive || path.isConstrained
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.bufferingPhoneOffline=offline
+                if self.constrainedPath != constrained {
+                    self.constrainedPath=constrained
+                    self.reorderSources()
+                }
                 self.updateBufferingConnectionNotice(sample:false)
             }
         }
@@ -813,11 +961,15 @@ import Network
             playing:playing && !loadPending && !checkingStream && !loading && timeline.target==nil && timeline.queuedTarget==nil)
     }
     private var playbackEnergy = PlaybackEnergySummary()
+    private var playbackRoute:String {
+        if checkingStream || (!hasLoaded && !loadPending && (remotePreparing || expectedContentID==nil)) {return "preparazione"}
+        if remoteConverted{return "real-debrid"}
+        return nativeEngine.map{String(describing:$0.diagnosticMode)} ?? "diretto"
+    }
     private func samplePlaybackEnergy() {
         let device=UIDevice.current
-        let mode = nativeEngine.map { String(describing:$0.diagnosticMode) } ?? (checkingStream ? "preparazione" : "diretto")
-        playbackEnergy.sample(time:ProcessInfo.processInfo.systemUptime,mode:mode,thermal:ProcessInfo.processInfo.thermalState.rawValue,
-                              battery:device.batteryLevel,power:device.batteryState.rawValue,buffering:bufferingSince != nil)
+        playbackEnergy.sample(time:ProcessInfo.processInfo.systemUptime,mode:playbackRoute,thermal:ProcessInfo.processInfo.thermalState.rawValue,
+                              battery:device.batteryLevel,power:device.batteryState.rawValue,buffering:bufferingSince != nil,bufferKind:bufferingKind)
     }
 
     private func recordEnergySnapshot() {
@@ -828,13 +980,15 @@ import Network
             let subtitle=prepared.subtitles.first(where:{$0.key==selectedSubtitle})
             var format:[String:String]=["phase":"context","codec":video?.codec ?? "unknown",
                 "audio":audio?.codec ?? "unknown","channels":String(audio?.channels ?? 0),
-                "subtitle":subtitle?.codec ?? selectedSubtitle,"mode":nativeEngine.map{String(describing:$0.diagnosticMode)} ?? "direct",
+                "subtitle":subtitle?.codec ?? selectedSubtitle,"mode":playbackRoute,
                 "local":String(localProcessing),"generation":String((nativeEngineGeneration ?? streamRequests.generation).uuidString.prefix(8)),"requestGeneration":String(streamRequests.generation.uuidString.prefix(8)),
                 "session":String(client?.mediaStatus?.mediaSessionID ?? 0),"previousSession":String(loadedMediaSessionID ?? 0)]
             if let video {
                 format["width"]=String(video.width);format["height"]=String(video.height)
                 format["fps"]=PlaybackDiagnostics.number(video.frameRate)
+                if video.bitrate>0 {format["rate"]=String(video.bitrate)}
             }
+            if let bytes=selectedSource?.behaviorHints?.videoSize,bytes>0 {format["bytes"]=String(bytes)}
             format["overlayOriginal"]=overlayOriginalResult
             format["overlayNormalized"]=overlayNormalizedResult
             PlaybackDiagnostics.record(.metadata,format)
@@ -915,6 +1069,7 @@ import Network
         connected = false; updateStatusTimer()
     }
     private func castConnectionLost() {
+        if startupText != nil {failStartupText(index:false)}
         connected = false; clearBufferingConnectionNotice()
         if wantsPlayback && !backgroundServiceStopped {
             if hasLoaded || loadPending || expectedContentID != nil { rejoinStatus.disconnected() }
@@ -927,13 +1082,16 @@ import Network
             subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil; pendingTextID=nil
             finishCommand(false)
             message = "Ricollego i controlli alla TV…"
+            updateActivity(status:"Riconnessione")
             reconnectControls()
         }
         updateStatusTimer()
     }
     func remoteMediaClient(_ client: GCKRemoteMediaClient, didUpdate mediaStatus: GCKMediaStatus?) {
         guard client === observedClient, client === self.client else { return }
-        updateStatus(fresh:mediaStatus != nil)
+        let sameSample=mediaStatus != nil && mediaStatus?.mediaSessionID==client.mediaStatus?.mediaSessionID &&
+            mediaStatus?.playerState==client.mediaStatus?.playerState && mediaStatus?.streamPosition==client.mediaStatus?.streamPosition
+        updateStatus(fresh:mediaStatus != nil,freshClock:sameSample)
     }
     private func updateStatusTimer() {
         let interval = CastStatusCadence.interval(foreground:UIApplication.shared.applicationState == .active,
@@ -947,7 +1105,7 @@ import Network
         }
         timer?.tolerance = interval / 10
     }
-    private func updateStatus(fresh: Bool = false) {
+    private func updateStatus(fresh: Bool = false,freshClock:Bool=false) {
         defer { updateStatusTimer(); updateBufferingConnectionNotice() }
         let isConnected = GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession()
         PlaybackDiagnostics.shared.changed("connection",event:.cast,["connected":String(isConnected)])
@@ -956,7 +1114,9 @@ import Network
             else if wantsPlayback && !backgroundServiceStopped { reconnectControls() }
             return
         }
+        let justConnected = !connected
         connected = true
+        if justConnected {reorderSources()}
         guard !backgroundServiceStopped else { return }
         reconnectTask?.cancel(); reconnectTask = nil
         if rejoinStatus.pending {
@@ -1035,6 +1195,7 @@ import Network
             // Receivers can reuse mediaSessionID across LOAD calls. Match the
             // expected content instead; never copy another video's position.
             guard ownsCurrentMedia else {
+                bufferingSince=nil
                 if hasLoaded && !loadPending && status.mediaInformation != nil {
                     abandonDelivery(); message = "La TV sta riproducendo un altro contenuto."
                 }
@@ -1042,6 +1203,7 @@ import Network
                 return
             }
             if loadPending && !loadAccepted { return }
+            if status.playerState != .buffering {bufferingSince=nil}
             if loadPending && status.playerState == .idle && status.idleReason != .error { return }
             if (status.playerState == .playing || status.playerState == .paused) && !playbackIntent.accepts(status.playerState == .playing) {
                 if intentCorrection != playWhenReady {
@@ -1058,7 +1220,6 @@ import Network
             if (status.playerState == .playing && (!loadPending || playWhenReady)) || (status.playerState == .paused && (!loadPending || !playWhenReady)) { nativeEngine?.setReceiverPaused(status.playerState == .paused) }
             if loadPending && loadAccepted && playWhenReady && status.playerState == .paused { _ = client.play() }
             if loadPending && loadAccepted && !playWhenReady && status.playerState == .playing { _ = client.pause() }
-            if status.playerState != .buffering { bufferingSince = nil }
             let observed = client.approximateStreamPosition() + streamOffset
             if !loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil {
                 let relative = playing ? observed-streamOffset : status.streamPosition
@@ -1092,11 +1253,16 @@ import Network
             let d = localProcessing ? (known > 0 ? known : (reported > 0 ? reported + streamOffset : duration)) : (reported.isFinite && reported > 0 ? reported : (known > 0 ? known : duration))
             if d.isFinite && d > 0 { duration = d }
             let currentLoad = !loadPending || loadAccepted
-            if localProcessing,!loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil,
-               progress.observe(position:status.streamPosition+streamOffset,now:Date(),expectedToAdvance:playWhenReady) {
-                progress.reset()
-                PlaybackDiagnostics.record(.recovery,["phase":"clock_stalled","position":PlaybackDiagnostics.number(lastConfirmedPosition ?? lastGoodPosition)])
-                if recoverPlayback(allowVideoConversion:false) { return }
+            if localProcessing,!loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil {
+                let expected=playWhenReady && (status.playerState == .playing || status.playerState == .buffering)
+                if progress.observe(position:reportedTime,now:Date(),expectedToAdvance:expected,fresh:freshClock) {
+                    progress.reset()
+                    PlaybackDiagnostics.record(.recovery,["phase":"clock_stalled","position":PlaybackDiagnostics.number(lastConfirmedPosition ?? lastGoodPosition)])
+                    if recoverPlayback(allowVideoConversion:false) { return }
+                } else if progress.shouldProbe {
+                    PlaybackDiagnostics.record(.cast,["phase":"clock_probe","position":PlaybackDiagnostics.number(reportedTime)])
+                    client.requestStatus()
+                }
             }
             if progress.stable && (!localProcessing || nativeEngine?.failed != true) { recovery.reset() }
             if ready && confirmed && currentLoad && (!localProcessing || nativeEngine?.failed != true) {
@@ -1118,13 +1284,14 @@ import Network
                 prepareDirectControls()
                 flushQueuedSeek()
                 applyPendingTrackChange()
+                applyStartupTextIfReady()
                 applyPendingSubtitleAppearance()
                 applySubtitleTiming()
                 applyAutomaticSubtitleTimingIfSafe()
             } else if status.playerState == .buffering {
                 if bufferingSince == nil { bufferingSince = Date() }
                 let stalled = Date().timeIntervalSince(bufferingSince!) >= 45
-                if stalled && localProcessing {
+                if stalled && localProcessing && freshClock {
                     if recoverPlayback(allowVideoConversion:false) { return }
                     playbackIssue = "Il flusso è fermo. La posizione è conservata: puoi riprovare o cambiare sorgente."
                     hasLoaded = false; loading = false; loadPending = false
@@ -1181,6 +1348,7 @@ import Network
     }
     private func finishOwnedPlayback() {
         guard wantsPlayback || hasLoaded else{return}
+        bufferingSince=nil
         samplePlaybackEnergy()
         playbackEnergy.end()
         PlaybackDiagnostics.record(.load,["phase":"finished","position":PlaybackDiagnostics.number(lastConfirmedPosition ?? lastGoodPosition)])
@@ -1223,7 +1391,7 @@ import Network
         clearSubtitleChoices()
         sourceResume = nil
         resetPlayback()
-        sources = []; selectedSource = nil; prepared = nil; handoff = nil; configuration = nil; originalURL = nil; hasLoaded = false; lastGoodPosition = 0
+        providerSources=[];sources = []; selectedSource = nil; prepared = nil; handoff = nil; configuration = nil; originalURL = nil; hasLoaded = false; lastGoodPosition = 0
         do {
             let ticket = try BridgeClient.shared.ticket(from:url)
             let sourceToken = sourceRequests.generation
@@ -1259,7 +1427,7 @@ import Network
                 do {
                     let found = try await BridgeClient.shared.sources(data,manifest:saved.manifest)
                     try validateSource(sourceToken)
-                    sources = rankedSources(found); busy = false; work = nil
+                    providerSources=found;sources = rankedSources(found); busy = false; work = nil
                     if let wanted = data.selection, let selected = found.first(where: { $0.identity == wanted }) {
                         choose(selected)
                     } else {
@@ -1302,9 +1470,13 @@ import Network
     }
     private func rankedSources(_ sources:[AddonStream]) -> [AddonStream] {
         let receiver = castSession.map { CastReceiverVideoProfile(modelName:$0.device.modelName) }
-        return BridgeClient.orderedSources(sources,receiver:receiver)
+        return BridgeClient.orderedSources(sources,receiver:receiver,constrained:constrainedPath)
     }
-    func reorderSources(){sources=rankedSources(sources)}
+    func reorderSources(){
+        guard !providerSources.isEmpty else{return}
+        let next=rankedSources(providerSources)
+        if !sources.elementsEqual(next,by:{$0.rowID==$1.rowID}) {sources=next}
+    }
     func changeSource() {
         clearSubtitleChoices()
         PlaybackDiagnostics.record(.source,["phase":"chooser","position":PlaybackDiagnostics.number(position)])
@@ -1466,7 +1638,7 @@ import Network
         transportRetries = 0; recovery.reset()
         startPlayback(requestedPosition:nil,autoplay:playWhenReady)
     }
-    private func startPlayback(requestedPosition: Double?, autoplay: Bool) {
+    private func startPlayback(requestedPosition: Double?, autoplay: Bool, explicitSeek:Bool = false) {
         clearUpcomingEpisode()
         guard let prepared, client != nil else { message = "Collega prima il Chromecast e scegli un file."; return }
         guard !loading, !loadPending, !remotePreparing, subtitleRequest == nil else { return }
@@ -1508,6 +1680,7 @@ import Network
         let burnedSubtitle = !separateCaption && (overlayText || (!selectedEmbeddedText && subtitle.hasPrefix("vlc_"))) ? subtitle : "none"
         let textSelected = !separateCaption && ["external","embedded"].contains(subtitle)
         playbackEnergy.begin()
+        samplePlaybackEnergy()
         let receiverProfile = CastReceiverVideoProfile(modelName:castSession?.device.modelName)
         let direct = receiverProfile.supportsOriginal(prepared,audioKey:audio,modelName:castSession?.device.modelName)
         PlaybackDiagnostics.record(.prepare,["phase":"route_plan","kind":receiverProfile.rawValue,
@@ -1527,7 +1700,9 @@ import Network
             return
         }
         awaitingQualityChoice=false
-        if hlsTrack==nil,!overlayText,!captionIsIndependent,selectedEmbeddedText,!attemptedEmbeddedCaptions.contains(selectedSubtitle){beginEmbeddedTextPreparation()}
+        if hlsTrack==nil,!overlayText,!captionIsIndependent,selectedEmbeddedText,!attemptedEmbeddedCaptions.contains(selectedSubtitle){
+            beginEmbeddedTextPreparation(indexOnly:!hasLoaded && RemoteTextStartup.indexCandidate(prepared,key:subtitle))
+        }
         if !needsLocal {
             if textSelected { prepareDirectCaption() }
             // Preparing text must not reload an already playing direct movie.
@@ -1565,6 +1740,18 @@ import Network
         let previousDetail=processingDetail
         let previousChoice=confirmedChoice
         let previousEngine=nativeEngine
+        // The dashboard already shows the requested position. Use only a
+        // sample from our previous receiver to identify a real forward jump.
+        let forwardFrom:Double? = {
+            guard explicitSeek,previousLoaded,localProcessing,copyable,localFallbackLevel==0,
+                  previousEngine?.diagnosticMode == .copy,previousEngine?.running==true,
+                  selection==nativeSelection,burnedSubtitle=="none",
+                  let client,let status=client.mediaStatus,status.mediaSessionID==loadedMediaSessionID,
+                  status.playerState == .playing || status.playerState == .paused else{return nil}
+            let relative=status.playerState == .paused ? status.streamPosition:client.approximateStreamPosition()
+            let current=relative+streamOffset
+            return current.isFinite && current>=0 && start>current+0.25 ? current:nil
+        }()
         streamRequests.invalidate()
         let streamToken = streamRequests.generation
         timeline.begin(at:start); progress.reset(); position = start; lastGoodPosition = start
@@ -1575,6 +1762,7 @@ import Network
             _ = client?.pause()
         }
         checkingStream = true; loading = true; playbackIssue = nil
+        bufferingSince=nil;samplePlaybackEnergy()
         processingDetail = "Preparazione del flusso…"
         message = "Preparo il flusso sull’iPhone…"
         updateActivity(status:"Caricamento")
@@ -1585,8 +1773,16 @@ import Network
             }
             defer {background.end()}
             var missingDocument=false
+            var progressiveResume:PacketCopyResume?
             do {
                 guard let self else { return }
+                if let forwardFrom {
+                    // This is the normal copy probe, shared with both engines,
+                    // not an additional download or a hidden transcode.
+                    progressiveResume=try await CaptionExtractor.packetCopyResume(input:prepared.directURL,position:start,
+                        sourceStartTime:nil,forwardFrom:forwardFrom,duration:self.duration)
+                    try self.validateStream(source:sourceToken,stream:streamToken)
+                }
                 if let hlsTrack,let video=prepared.video {
                     let engine=EmbeddedMediaEngine()
                     do {
@@ -1596,7 +1792,9 @@ import Network
                         let audioIndex=prepared.audio.firstIndex(where:{$0.key==audio}) ?? 0
                         let audioTrack=prepared.audio.first(where:{$0.key==audio})
                         let copyAudio=audioTrack?.codec.lowercased()=="aac" && audioTrack?.canCopyForCast==true
-                        let url=try await engine.startProgressiveCaptions(input:prepared.directURL,deviceIP:host,start:start,video:video,audioIndex:audioIndex,copyAudio:copyAudio,track:track,delay:delay)
+                        let url=try await engine.startProgressiveCaptions(input:prepared.directURL,deviceIP:host,
+                            start:max(start,progressiveResume?.offset ?? 0),video:video,audioIndex:audioIndex,copyAudio:copyAudio,
+                            track:track,delay:delay,reusingResume:progressiveResume,preceding:previousEngine?.progressiveCaptions)
                         try self.validateStream(source:sourceToken,stream:streamToken)
                         guard self.selectedAudio==audio,self.selectedSubtitle==subtitle,self.subtitleDelay==delay else {throw CaptionFailure.cancelled}
                         if let latest=self.timeline.queuedTarget,abs(latest-start)>0.001 {
@@ -1606,14 +1804,15 @@ import Network
                         self.nativeEngine?.stop();self.nativeEngine=engine
                         self.nativeEngineGeneration=streamToken;self.nativeSelection=selection
                         self.localProcessing=true;self.compatibilityMode=true;CastActivityCommands.usesLocalStream=true
-                        self.processingDetail="Video originale · sottotitoli progressivi"
+                        self.processingDetail="Video originale · sottotitoli progressivi"+PacketCopyResume.adjustment(target:start,actual:engine.offset)
                         self.subtitleIssue=nil;self.subtitlePlaybackWarning=nil
                         engine.onFailure={ [weak self,weak engine] _ in
                             guard let self,let engine,self.nativeEngine===engine,!self.checkingStream else{return}
                             self.clearLoadRequest()
                             if !self.recoverPlayback(allowVideoConversion:false) {self.playbackIssue="Il flusso HLS si è interrotto. La posizione è conservata."}
                         }
-                        self.lastGoodPosition=start;self.position=start
+                        if engine.offset != start {self.timeline.begin(at:engine.offset)}
+                        self.lastGoodPosition=engine.offset;self.position=engine.offset
                         self.checkingStream=false;self.loading=false
                         self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady)
                         return
@@ -1625,12 +1824,15 @@ import Network
                             self.startPlayback(requestedPosition:start,autoplay:self.playWhenReady);return
                         }
                         self.progressiveCaptionFailed=true
-                        PlaybackDiagnostics.record(.tracks,["phase":"caption_hls_fallback"])
+                        progressiveResume=engine.progressiveResume ?? progressiveResume
+                        PlaybackDiagnostics.record(.tracks,PlaybackDiagnostics.errorFields(error,phase:"caption_hls_fallback"))
                         if self.usesStreamingTextOverlay {
                             self.checkingStream=false;self.loading=false;self.timeline.cancelActive()
                             self.startPlayback(requestedPosition:start,autoplay:self.playWhenReady);return
                         }
-                        if !self.attemptedEmbeddedCaptions.contains(subtitle) {self.beginEmbeddedTextPreparation()}
+                        if !self.attemptedEmbeddedCaptions.contains(subtitle) {
+                            self.beginEmbeddedTextPreparation(indexOnly:!previousLoaded && RemoteTextStartup.indexCandidate(prepared,key:subtitle))
+                        }
                     }
                 }
                 var captions: [Int:String] = [:]
@@ -1679,7 +1881,8 @@ import Network
                             resolvedCaption=try catalog.selected(ordinal:subtitleIndex,vlcID:subtitleID,language:sourceSubtitle.language,codec:sourceSubtitle.codec)
                             try self.validateStream(source:sourceToken,stream:streamToken)
                         }
-                        let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:start,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:sourceSubtitle,expectsHEVC:expectsHEVC,normalizeOverlayInput:normalizeOverlay,resolvedCaption:resolvedCaption)
+                        let resolvedStart=mode == .copy ? max(start,progressiveResume?.offset ?? 0):start
+                        let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:resolvedStart,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:sourceSubtitle,expectsHEVC:expectsHEVC,normalizeOverlayInput:normalizeOverlay,resolvedCaption:resolvedCaption,reusingResume:progressiveResume)
                         try self.validateStream(source:sourceToken,stream:streamToken)
                         guard self.prepared?.directURL == prepared.directURL, self.selectedAudio == audio, separateCaption ? self.captionIsIndependent:self.selectedSubtitle == subtitle,
                               separateCaption || (self.externalSubtitleURL == selection.external && self.subtitleIdentity == selection.captionIdentity),
@@ -1755,6 +1958,7 @@ import Network
                         }
                         if engine.offset != start {
                             self.timeline.begin(at:engine.offset)
+                            if mode == .copy {self.processingDetail += PacketCopyResume.adjustment(target:start,actual:engine.offset)}
                         }
                         self.lastGoodPosition = engine.offset; self.position = engine.offset
                         self.checkingStream = false; self.loading = false
@@ -1792,6 +1996,17 @@ import Network
                     let latestChoiceChanged=self.selectedAudio != audio || self.selectedSubtitle != subtitle
                     self.streamRequests=previousRequests;self.timeline=self.timeline.restoring(previousTimeline)
                     self.hasLoaded=true;self.processingDetail=previousDetail;self.localFallbackLevel=previousFallback
+                    if let forwardFrom,progressiveResume==nil {
+                        // We could not verify an advancing frame. Keep the
+                        // existing stream and never report the target as real.
+                        self.lastGoodPosition=forwardFrom;self.position=forwardFrom
+                        self.nativeEngine?.setReceiverPaused(!self.playWhenReady)
+                        _ = self.playWhenReady ? self.client?.play():self.client?.pause()
+                        self.playbackIssue="Non ho trovato un fotogramma utile per il salto. Prova più avanti."
+                        PlaybackDiagnostics.record(.seek,["phase":"copy_no_advance","target":PlaybackDiagnostics.number(start),"position":PlaybackDiagnostics.number(forwardFrom)])
+                        self.updateActivity(status:self.playWhenReady ? "In riproduzione":"In pausa")
+                        self.flushQueuedSeek();self.applyPendingTrackChange();return
+                    }
                     if !blockedConversion,!latestChoiceChanged,let previousChoice {
                         self.selectedAudio=previousChoice.audio;self.selectedSubtitle=previousChoice.subtitle
                         self.selectedOnlineSubtitle=previousChoice.online;self.subtitleDelay=previousChoice.delay
@@ -1835,8 +2050,8 @@ import Network
         try validateSource(source)
         guard streamRequests.accepts(stream) else { throw CancellationError() }
     }
-    private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true, remoteManifest:URL? = nil) {
-        PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay),"mode":urlOverride == nil ? "direct":nativeEngine?.progressiveCaptions != nil ? "hls":"buffered"])
+    private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true, remoteManifest:URL? = nil, deferredText:Bool = false) {
+        PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay),"mode":remoteManifest != nil ? "remote":urlOverride == nil ? "direct":nativeEngine?.progressiveCaptions != nil ? "hls":"buffered"])
         guard let prepared else { return }
         guard let client, GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
             castConnectionLost()
@@ -1917,7 +2132,17 @@ import Network
                 }
             }
             let registeredActiveID = activeID.flatMap { registeredCaptions[$0] == nil ? nil : $0 }
-            if remoteManifest != nil && !CastQualityPolicy.canSendRemote(subtitle:selectedSubtitle,registeredID:registeredActiveID,independent:captionIsIndependent) {
+            if deferredText {
+                guard remoteManifest != nil,!hls,!hasLoaded,!fastTextDisabled,!captionIsIndependent,
+                      selectedEmbeddedText,registeredActiveID==nil,castSession != nil,
+                      RemoteTextStartup.indexCandidate(prepared,key:selectedSubtitle),
+                      RemoteTextStartup.registered(slots:remoteSlots.urls,loaded:registeredCaptions) else {
+                    timeline.cancelActive()
+                    awaitingQualityChoice=true;remoteTextFailure()
+                    return
+                }
+            }
+            if remoteManifest != nil && !CastQualityPolicy.canSendRemote(subtitle:deferredText ? "none":selectedSubtitle,registeredID:registeredActiveID,independent:captionIsIndependent) {
                 timeline.cancelActive()
                 if !hasLoaded {awaitingQualityChoice=true}
                 remoteTextFailure();return
@@ -1929,6 +2154,8 @@ import Network
             load.mediaInformation = info.build()
             if urlOverride != nil { load.startTime = 0 }
             else if preservePosition || lastGoodPosition > 0 { load.startTime = max(0, lastGoodPosition) }
+            cancelStartupText()
+            bufferingSince=nil
             subtitleSwitchFailed = false
             loadPending = true
             loadStartPosition = urlOverride == nil ? max(0,lastGoodPosition) : loadOffset
@@ -1946,7 +2173,7 @@ import Network
             remoteConverted = remoteManifest != nil
             loadedSignature = signature
             loadedStreamGeneration = streamRequests.generation
-            loadedSubtitle = captionKind != nil && registeredActiveID == nil ? "none" : selectedSubtitle
+            loadedSubtitle = deferredText || (captionKind != nil && registeredActiveID == nil) ? "none" : selectedSubtitle
             loadedDirectCaptionURLs = urlOverride == nil ? registeredCaptions : [:]
             loadedDirectCaptionIdentity = urlOverride == nil ? standardCaptions.identity : ""
             loadedAudioKey=selectedAudio;loadedSourceInput=prepared.directURL
@@ -1958,6 +2185,7 @@ import Network
             timeline.dispatchedLoad(now:Date.timeIntervalSinceReferenceDate)
             let request = client.loadMedia(with:load.build())
             loadRequest = request; request.delegate = self
+            if deferredText {reserveStartupText()}
             message = "Invio il video al Chromecast…"
             updateActivity(status: "Caricamento")
             armLoadTimeout()
@@ -1965,6 +2193,8 @@ import Network
         } catch { message = "Non riesco a preparare il video con queste tracce." }
     }
     private func clearLoadRequest() {
+        cancelStartupText()
+        bufferingSince=nil
         loadTimeout?.cancel(); loadTimeout = nil; loadPending = false
         loading = false; loadAccepted = false; loadRequest = nil
     }
@@ -2087,6 +2317,7 @@ import Network
     }
     var defaultSubtitleLanguage:String { PlaybackPreferences.subtitleLanguage(handoff:handoff?.subtitleLanguage) }
     private func clearSubtitleChoices() {
+        cancelStartupText()
         subtitleSwitchFailed = false
         cancelAutomaticSubtitleTiming(clearAttempts:true)
         autoSyncBestSubtitle = nil; autoSyncUndo = nil
@@ -2954,18 +3185,19 @@ import Network
     var canRetryEmbeddedText:Bool {selectedEmbeddedText && subtitleIssue != nil && !subtitleDownloadBusy}
     func retryEmbeddedText() {
         guard canRetryEmbeddedText else{return}
+        cancelStartupText()
         if remoteCaptionError {retryIndependentCaptions();return}
         subtitleChoices.invalidate();embeddedCaptionTask?.cancel();embeddedCaptionTask=nil
         cachedCaptionCatalog=nil;attemptedEmbeddedCaptions.remove(selectedSubtitle)
         beginEmbeddedTextPreparation()
     }
-    private func beginEmbeddedTextPreparation(){
+    private func beginEmbeddedTextPreparation(indexOnly:Bool=false){
         guard selectedEmbeddedText else{return}
         embeddedCaptionTask?.cancel();attemptedEmbeddedCaptions.insert(selectedSubtitle)
         let source=sourceRequests.generation,choice=subtitleChoices.generation
         embeddedCaptionTask=Task{
             guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice) else{return}
-            await extractSelectedTextTrack()
+            await extractSelectedTextTrack(indexOnly:indexOnly)
             guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice) else{return}
             embeddedCaptionTask=nil
             if hasLoaded,!loading,!loadPending,!checkingStream,extractedCaptionKey==selectedSubtitle,extractedCaptionText != nil{
@@ -2987,7 +3219,7 @@ import Network
         cachedCaptionCatalog=(input,catalog)
         return catalog
     }
-    private func extractSelectedTextTrack() async {
+    private func extractSelectedTextTrack(indexOnly:Bool=false) async {
         guard let prepared,let ordinal=prepared.subtitles.firstIndex(where:{$0.key==selectedSubtitle}) else{return}
         let track=prepared.subtitles[ordinal],selected=selectedSubtitle,token=sourceRequests.generation,choice=subtitleChoices.generation
         subtitleDownloadBusy=true;subtitleIssue=nil
@@ -2999,6 +3231,12 @@ import Network
             if let cached=completeCaptionCache.get(cacheKey){
                 text=cached
                 PlaybackDiagnostics.record(.tracks,["phase":"full_caption_cache","subtitle":selected])
+            }
+            else if indexOnly {
+                subtitlePreparation="Cerco i sottotitoli nell’indice del file…"
+                text=try await CaptionExtractor.indexedStartupDocument(input:prepared.directURL,ordinal:ordinal,track:track)
+                try validateSource(token);try Task.checkCancellation()
+                completeCaptionCache.put(text,key:cacheKey)
             }
             else{
                 subtitlePreparation="Leggo i sottotitoli dal file. Il video può continuare…"
@@ -3024,7 +3262,7 @@ import Network
             PlaybackDiagnostics.record(.tracks,["phase":"full_caption_ready","subtitle":selected,"codec":track.codec,"bytes":String(text.utf8.count)])
         }catch{
             guard !Task.isCancelled,sourceRequests.accepts(token),subtitleChoices.accepts(choice),selectedSubtitle==selected else{return}
-            subtitleIssue="Non riesco a preparare questa traccia testuale. Il video continua: puoi riprovare o scegliere i sottotitoli da Stremio e OpenSubtitles."
+            subtitleIssue=indexOnly ? Self.indexRetryMessage:"Non riesco a preparare questa traccia testuale. Il video continua: puoi riprovare o scegliere i sottotitoli da Stremio e OpenSubtitles."
             subtitlePlaybackWarning=subtitleIssue
             PlaybackDiagnostics.record(.tracks,["phase":"full_caption_failed","subtitle":selected,"kind":String(describing:type(of:error)),"code":(error as? CaptionFailure).map{String(describing:$0)} ?? "other"])
         }
@@ -3095,7 +3333,7 @@ import Network
             timeline.begin(at:target)
             if seekRebuildPending || localProcessing {
                 seekRebuildPending=false;seekDispatchTask=nil
-                startPlayback(requestedPosition:target,autoplay:playWhenReady)
+                startPlayback(requestedPosition:target,autoplay:playWhenReady,explicitSeek:true)
                 return
             }
             var success = false
@@ -3365,7 +3603,7 @@ import Network
                 self.playing = playing; self.playWhenReady = playing
                 self.nativeEngine?.setReceiverPaused(!playing)
             }
-            self.updateActivity(status:playing ? "In riproduzione" : "In pausa")
+            self.updateActivity(status:playing ? "In riproduzione" : "In pausa",fromDirectControl:true)
         }
         guard sourceRequests.accepts(sourceToken) else { return false }
         if success && command == "stop" {
@@ -3487,9 +3725,11 @@ import Network
         timeline.reset(); playWhenReady = true; playing = false; transportRetries = 0
         updateStatusTimer()
     }
-    private func updateActivity(status: String) {
+    private func updateActivity(status: String,fromDirectControl:Bool=false) {
         if wantsPlayback && (hasLoaded || loadPending || localProcessing) {
-            lockScreen.update(title:displayTitle,device:deviceName,position:lastGoodPosition,duration:duration,playing:playing,loading:loading || timeline.target != nil || timeline.queuedTarget != nil,local:localProcessing)
+            let waiting=loading || timeline.target != nil || timeline.queuedTarget != nil ||
+                (!fromDirectControl && (bufferingSince != nil || rejoinStatus.pending || !connected))
+            lockScreen.update(title:displayTitle,device:deviceName,position:lastGoodPosition,duration:duration,playing:playing,loading:waiting,local:localProcessing)
         }
     }
 }

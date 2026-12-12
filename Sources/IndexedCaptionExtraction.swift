@@ -1,6 +1,26 @@
 import Foundation
 import JavaScriptCore
 
+/// One strict interpretation in both the URLSession delegate and the reader.
+/// The script accesses positions as JavaScript Numbers, so larger offsets
+/// cannot be represented exactly.
+struct IndexedContentRange {
+    let start:Int,end:Int,total:Int
+    init?(_ raw:String?) {
+        guard let raw,raw.utf8.count<=96,raw.prefix(6).lowercased()=="bytes " else{return nil}
+        let parts=raw.dropFirst(6).split(separator:"/",omittingEmptySubsequences:false)
+        guard parts.count==2 else{return nil}
+        let interval=parts[0].split(separator:"-",omittingEmptySubsequences:false)
+        func number(_ text:Substring) -> Int? {
+            guard !text.isEmpty,text.utf8.allSatisfy({(48...57).contains($0)}) else{return nil}
+            return Int(text)
+        }
+        guard interval.count==2,let first=number(interval[0]),let last=number(interval[1]),
+              let size=number(parts[1]),first<=last,last<size,size<=9_007_199_254_740_991 else{return nil}
+        start=first;end=last;total=size
+    }
+}
+
 /// Complete indexed Matroska extraction. No movie URL or subtitle text is logged.
 @MainActor final class IndexedCaptionExtraction {
     enum Failure:LocalizedError {
@@ -154,9 +174,9 @@ import JavaScriptCore
         request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
         if let validator{request.setValue(validator,forHTTPHeaderField:"If-Range")}
         let (data,http)=try await transport.read(request:request,start:start,end:requestedEnd,size:size,validator:validator)
-        let value=http.value(forHTTPHeaderField:"Content-Range")!
-        let total=Int(value.split(separator:"/").last!)!
-        guard size==nil || size==total else{throw Failure.range}
+        guard let range=IndexedContentRange(http.value(forHTTPHeaderField:"Content-Range")),
+              size==nil || size==range.total else{throw Failure.range}
+        let total=range.total
         size=total
         let identity=http.value(forHTTPHeaderField:"ETag") ?? http.value(forHTTPHeaderField:"Last-Modified")
         if let validator,identity != validator{throw Failure.range}
@@ -216,11 +236,10 @@ private final class IndexedRangeTransport:NSObject,URLSessionDataDelegate,@unche
     func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,completionHandler:@escaping(URLSession.ResponseDisposition)->Void){
         lock.lock();let entry=entries[dataTask.taskIdentifier];lock.unlock()
         guard let entry,let http=response as? HTTPURLResponse,http.statusCode==206,
-              let value=http.value(forHTTPHeaderField:"Content-Range"),value.hasPrefix("bytes ") else{completionHandler(.cancel);fail(dataTask,IndexedCaptionExtraction.Failure.range);return}
-        let p=value.dropFirst(6).split(whereSeparator:{$0=="-" || $0=="/"})
+              let range=IndexedContentRange(http.value(forHTTPHeaderField:"Content-Range")) else{completionHandler(.cancel);fail(dataTask,IndexedCaptionExtraction.Failure.range);return}
+        let start=range.start,end=range.end,total=range.total
         let identity=http.value(forHTTPHeaderField:"ETag") ?? http.value(forHTTPHeaderField:"Last-Modified")
-        guard p.count==3,let start=Int(p[0]),let end=Int(p[1]),let total=Int(p[2]),
-              start==entry.start,total>start,end==min(entry.end,total-1),end>=start,
+        guard start==entry.start,total>start,end==min(entry.end,total-1),end>=start,
               entry.size==nil || entry.size==total,entry.validator==nil || entry.validator==identity,
               end-start+1<=1_048_576 else{completionHandler(.cancel);fail(dataTask,IndexedCaptionExtraction.Failure.range);return}
         entry.response=http;entry.expected=end-start+1;entry.data.reserveCapacity(entry.expected)

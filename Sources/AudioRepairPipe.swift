@@ -71,7 +71,7 @@ struct CaptionBurnDocument {
     }
 #endif
 
-    func start(input:URL,position:Double,audioIndex:Int,subtitleIndex:Int?,plainTextSubtitle:Bool = false,preserveSeekPreroll:Bool = false,outputFD:Int32? = nil,copyAudio:Bool = false,transcodeVideo:VideoFormat? = nil,bitmapSubtitleIndex:Int? = nil,subtitleDelay:Double = 0,textCaption:CaptionBurnDocument? = nil,softwareVideo:Bool=false,copyHEVC:Bool=false) async throws -> URL {
+    func start(input:URL,position:Double,audioIndex:Int,subtitleIndex:Int?,plainTextSubtitle:Bool = false,preserveSeekPreroll:Bool = false,outputFD:Int32? = nil,copyAudio:Bool = false,transcodeVideo:VideoFormat? = nil,bitmapSubtitleIndex:Int? = nil,subtitleDelay:Double = 0,textCaption:CaptionBurnDocument? = nil,softwareVideo:Bool=false,copyHEVC:Bool=false,packetResume:PacketCopyResume?=nil) async throws -> URL {
         _ = Self.initialized
         diagnosticPhase=outputFD==nil ? "normalize":transcodeVideo==nil ? "remux":"encode"
         var networkInputAllowed = input.scheme == "https"
@@ -124,8 +124,13 @@ struct CaptionBurnDocument {
 #if CAST_ENGINE_TESTING
         args[3] = "error"
 #endif
-        if position > 0 { args += ["-ss",String(position)] }
-        if preserveSeekPreroll {args += ["-noaccurate_seek"]}
+        if let packetResume {
+            guard outputFD != nil,transcodeVideo==nil,!softwareVideo,subtitleIndex==nil else{throw EmbeddedMediaError.encoder}
+            args += packetResume.inputArguments
+        } else {
+            if position > 0 { args += ["-ss",String(position)] }
+            if preserveSeekPreroll {args += ["-noaccurate_seek"]}
+        }
         if !input.isFileURL {
             args += ["-rw_timeout","15000000"]
             if input.scheme == "https" { args += ["-tls_verify","1"] }
@@ -142,10 +147,9 @@ struct CaptionBurnDocument {
             args += ["-t",String(testingDuration)]
         }
 #endif
-        // Input seeking retains video packets from the preceding keyframe.
-        // Discard negative preroll before rebasing, or an audio change can
-        // replay seconds before the requested point and shift its timeline.
-        if position > 0 && !preserveSeekPreroll { args += ["-ss","0"] }
+        // An output -ss would discard a copied GOP's first decodable frame,
+        // sometimes leaving no video at all after the last keyframe.
+        if position > 0 && !preserveSeekPreroll && packetResume==nil { args += ["-ss","0"] }
         let scale="scale=w=min(1920\\,iw):h=min(1080\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2"
         if let bitmapSubtitleIndex {
             guard bitmapSubtitleIndex>=0,transcodeVideo != nil,subtitleDelay.isFinite,abs(subtitleDelay)<=300 else { throw EmbeddedMediaError.encoder }
@@ -196,6 +200,11 @@ struct CaptionBurnDocument {
         else {args += ["-c:a","aac","-b:a","192k","-ac","2"]}
         args += ["-max_muxing_queue_size","2048","-avoid_negative_ts","make_zero"]
         if softwareVideo {args += ["-f","webm","-live","1","-cluster_time_limit","500","-flush_packets","1"]}
+        else if packetResume != nil {
+            // Delay the init box until both track clocks are known. The one
+            // second fragment cap avoids waiting an entire long GOP for it.
+            args += ["-f","mp4"] + PacketCopyResume.fragmentArguments + ["-flush_packets","1"]
+        }
         else if outputFD != nil { args += ["-f","mp4","-movflags","frag_keyframe+empty_moov+default_base_moof","-flush_packets","1"] }
         else { args += ["-f","matroska","-live","1","-cluster_time_limit","500","-flush_packets","1"] }
         if useHTTP { args += ["-listen","1"] }

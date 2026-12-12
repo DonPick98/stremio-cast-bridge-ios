@@ -28,6 +28,20 @@ struct SubtitleAppearance: Codable, Equatable {
 }
 
 enum SourceFileSize {
+    /// Advisory ordering only. An add-on may expose file size in its display
+    /// text instead of behaviorHints. Never mistake the whole batch for a file.
+    static func estimate(bytes:Int64?,description:String)->Int64? {
+        if let bytes,bytes>0 {return bytes}
+        guard description.utf8.count<=4096,
+              let label=label(bytes:nil,description:description)?.replacingOccurrences(of:",",with:"."),
+              let split=label.firstIndex(where:{$0.isLetter}),
+              let number=Double(label[..<split].trimmingCharacters(in:.whitespacesAndNewlines)),
+              let exponent=["KB":1,"KIB":1,"MB":2,"MIB":2,"GB":3,"GIB":3,"TB":4,"TIB":4][String(label[split...])] else{return nil}
+        let value=number*pow(label.hasSuffix("IB") ? 1024.0:1000.0,Double(exponent))
+        guard value.isFinite,value>=1,value<Double(Int64.max) else{return nil}
+        return Int64(value)
+    }
+
     static func label(bytes: Int64?, description: String) -> String? {
         if let bytes, bytes > 0 {
             let formatter = ByteCountFormatter(); formatter.countStyle = .file
@@ -56,7 +70,7 @@ enum SourcePreferences {
     static let keys=["cast.sources.order","cast.sources.resolution"]
     static func reset(defaults:UserDefaults = .standard){keys.forEach{defaults.removeObject(forKey:$0)}}
     static func resolution(_ text:String)->Int? {
-        guard let regex=try? NSRegularExpression(pattern:"(?i)(?<![A-Za-z0-9])(480|720|1080|1440|2160|4320)p(?![A-Za-z0-9])") else{return nil}
+        guard let regex=try? NSRegularExpression(pattern:#"(?i)(?<![A-Za-z0-9])(480|720|1080|1440|2160|4320)p(?:[0-9]{2,3}(?:[.,][0-9]+)?(?:fps)?)?(?![A-Za-z0-9])"#) else{return nil}
         let ns=text as NSString
         let heights=Set(regex.matches(in:text,range:NSRange(location:0,length:ns.length)).compactMap{Int(ns.substring(with:$0.range(at:1)))})
         return heights.count==1 ? heights.first:nil

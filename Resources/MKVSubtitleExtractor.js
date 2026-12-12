@@ -97,6 +97,25 @@ class RangeReader {
     return this._requestCount;
   }
 
+  /** Exact reads do not replace the cache. Avoid counting any potential
+   * cache hit when proving the lower bound on outstanding requests. */
+  intersectsCache(start       , length       )         {
+    return this.fullBuffer!==null || (this.cacheBuffer!==null && start<this.cacheOffset+this.cacheBuffer.length
+      && start+length>this.cacheOffset);
+  }
+
+  /** Expand the initial prefix only when the Segment's SeekHead/Info needs it. */
+  async extendPrefix(end       )                     {
+    if(this.cacheOffset!==0 || !this.cacheBuffer || end>this.fileSize || end>256*1024 || end<=this.cacheBuffer.length)throw Error('range');
+    const offset=this.cacheBuffer.length;
+    const more=await this.read(offset,end-offset,true);
+    if(more.length!==end-offset)throw Error('truncated');
+    const data=new Uint8Array(end);
+    data.set(this.cacheBuffer,0);data.set(more,offset);
+    this.cacheBuffer=data;
+    return data;
+  }
+
   /**
    * Initialize the reader: check Range support and get file size.
    * Pre-fetches a chunk to prime the cache for subsequent reads.
@@ -104,7 +123,7 @@ class RangeReader {
    */
   async init()                {
     // Fetch an initial chunk to detect Range support, get file size, and prime cache
-    const probeSize = 256 * 1024; // 256KB — covers EBML header + Segment metadata
+    const probeSize = 64 * 1024; // ~0.52s on a 1 Mbit/s link, before RTT
     this._requestCount++;
     const response = await this.fetchFn(this.url, {
       method: 'GET',
@@ -150,7 +169,7 @@ class RangeReader {
   /**
    * Read `length` bytes starting at `offset` from the file.
    */
-  async read(offset        , length        )                      {
+  async read(offset        , length        , exact = false)                      {
     if (this.fullBuffer) {
       return this.fullBuffer.slice(offset, offset + length);
     }
@@ -168,7 +187,9 @@ class RangeReader {
 
     // Fetch with read-ahead
     this._requestCount++;
-    const readAheadLength = Math.max(length, RangeReader.READ_AHEAD_SIZE);
+    // Sparse subtitle reads jump to known offsets. Fetching 32 KiB around
+    // every 12-byte header wastes most of the movie's caption byte budget.
+    const readAheadLength = exact ? length : Math.max(length, RangeReader.READ_AHEAD_SIZE);
     const end = Math.min(offset + readAheadLength - 1, this.fileSize - 1);
 
     const response = await this.fetchFn(this.url, {
@@ -178,7 +199,7 @@ class RangeReader {
       },
     });
 
-    if (response.status !== 206 && response.status !== 200) {
+    if (response.status !== 206 && !(response.status === 200 && this.allowFullDownload)) {
       throw new Error(`HTTP ${response.status} fetching range ${offset}-${end}`);
     }
 
@@ -187,8 +208,10 @@ class RangeReader {
     this._bytesDownloaded += data.length;
 
     // Cache the read-ahead buffer
-    this.cacheOffset = offset;
-    this.cacheBuffer = data;
+    if (!exact) {
+      this.cacheOffset = offset;
+      this.cacheBuffer = data;
+    }
 
     return data.slice(0, Math.min(length, data.length));
   }
@@ -573,10 +596,18 @@ const { MkvParseError }=require("src/errors.ts");
  * Parse the EBML header and Segment element, extracting SeekHead entries and Info.
  */
 async function parseSegment(reader             )                              {
-  // Single read from offset 0 — covers EBML header, Segment header, and metadata area.
-  // init() pre-fetches 256KB so this is typically a cache hit.
-  const readSize = Math.min(256 * 1024, reader.size);
-  const data = await reader.read(0, readSize);
+  // Keep the original metadata ceiling without forcing every file to
+  // download 256 KiB before the first progress callback.
+  const maximum=Math.min(256*1024,reader.size);
+  let data=await reader.read(0,Math.min(64*1024,maximum));
+  while(true){
+    const result=parsePrefix(data,reader.size);
+    if(result.complete || data.length>=maximum)return result.segment;
+    data=await reader.extendPrefix(Math.min(data.length+64*1024,maximum));
+  }
+}
+
+function parsePrefix(data           ,fileSize       )                                               {
 
   // Parse EBML header
   const ebmlHeader = parseElementHeader(data, 0);
@@ -593,7 +624,7 @@ async function parseSegment(reader             )                              {
 
   const segmentDataOffset = segment.dataOffset;
   const segmentDataSize = segment.unknownSize
-    ? (reader.size - segment.dataOffset)
+    ? (fileSize - segment.dataOffset)
     : segment.dataSize;
 
   // Metadata area starts at segmentDataOffset within the same buffer
@@ -602,6 +633,7 @@ async function parseSegment(reader             )                              {
 
   let seekEntries              = [];
   let info              = { timestampScale: 1000000 };
+  let foundInfo=false,foundCluster=false;
 
   let offset = 0;
   while (offset < metaEnd - 2) {
@@ -612,13 +644,17 @@ async function parseSegment(reader             )                              {
       break;
     }
 
+    if((element.id===IDs.SEEK_HEAD || element.id===IDs.INFO) &&
+       element.dataOffset+element.dataSize>segData.length) break;
     if (element.id === IDs.SEEK_HEAD) {
       const entries = parseSeekHead(segData, element);
       seekEntries.push(...entries);
     } else if (element.id === IDs.INFO) {
       info = parseInfo(segData, element);
+      foundInfo=true;
     } else if (element.id === IDs.CLUSTER) {
       // Stop scanning at first cluster
+      foundCluster=true;
       break;
     }
 
@@ -626,7 +662,8 @@ async function parseSegment(reader             )                              {
     offset = element.dataOffset + element.dataSize;
   }
 
-  return { segmentDataOffset, segmentDataSize, seekEntries, info };
+  const complete=foundCluster || (foundInfo && [0x1654AE6B,0x1254C367,0x1C53BB6B].every(id=>seekEntries.some(e=>e.id===id)));
+  return {segment:{ segmentDataOffset, segmentDataSize, seekEntries, info },complete};
 }
 
 function parseSeekHead(data            , seekHeadEl             )              {
@@ -1183,8 +1220,9 @@ async function readTargetedBlocks(
   // Probe one cluster header to learn the header size.
   // Cast Bridge supplies verified sizes per cluster: VINT widths may differ.
   const firstClusterPos = cueEntries[0].clusterPosition;
-  const probeBuf = await reader.read(segmentDataOffset + firstClusterPos, HEADER_READ_SIZE);
-  const clusterHeaderSize = parseElementHeader(probeBuf, 0).dataOffset;
+  const sparse = clusterHeaderSizes !== undefined;
+  const clusterHeaderSize = clusterHeaderSizes?.get(firstClusterPos) ??
+    parseElementHeader(await reader.read(segmentDataOffset + firstClusterPos, HEADER_READ_SIZE), 0).dataOffset;
 
   // Compute absolute file positions for all blocks with CueRelativePosition.
   // Blocks without it fall back to full-cluster scanning.
@@ -1213,7 +1251,9 @@ async function readTargetedBlocks(
   // tracks), a single larger read is cheaper than many individual HTTP
   // round-trips. The threshold adapts to the file's block distribution.
   if (directTargets.length > 0) {
-    const batchThreshold = computeBatchThreshold(directTargets);
+    // Cast Bridge validates every cluster header before this stage. Avoid
+    // merging across large A/V payloads on a metered connection.
+    const batchThreshold = sparse ? 4096 : computeBatchThreshold(directTargets);
     const batches = groupIntoBatches(directTargets, batchThreshold);
 
     log?.(`[mkv-extract] Batch heuristic: ${directTargets.length} blocks → ${batches.length} read(s) (gap threshold: ${formatSize(batchThreshold)})${workers > 1 ? `, concurrency=${workers}` : ''}`);
@@ -1222,8 +1262,8 @@ async function readTargetedBlocks(
     async function processBatch(batch               )                           {
       const batchBlocks                  = [];
       const readStart = batch[0].absPos;
-      const readEnd = batch[batch.length - 1].absPos + BLOCK_SIZE_ESTIMATE;
-      const batchData = await reader.read(readStart, readEnd - readStart);
+      const readEnd = batch[batch.length - 1].absPos + (sparse ? 1024 : BLOCK_SIZE_ESTIMATE);
+      const batchData = await reader.read(readStart, readEnd - readStart, sparse);
 
       for (const target of batch) {
         const localOffset = target.absPos - readStart;
@@ -1244,7 +1284,7 @@ async function readTargetedBlocks(
           } else {
             // Block extends beyond batch — individual read fallback
             const elementSize = headerEl.dataOffset - localOffset + headerEl.dataSize;
-            elementData = await reader.read(target.absPos, elementSize);
+            elementData = await reader.read(target.absPos, elementSize, sparse);
             el = parseElementHeader(elementData, 0);
           }
         } catch {
@@ -1787,9 +1827,22 @@ async function indexedText(url       ,ordinal       ,language       ,format     
   // Upstream targeted reads assume equal cluster header lengths. Verify it.
   const headerSizes=new Map               ();let next=0;
   const positions=Array.from(new Set(cues.map(c=>c.clusterPosition)));
+  // Native reads stop at 2,048 requests. Abort before the first cluster
+  // when even an optimistic cache-aware request count cannot fit. A cluster
+  // header spans 5...12 bytes, so a nominal gap >4096+7 is never merged.
+  if(reader.requestCount+positions.length+cues.length>2048){
+    const headers=positions.filter(p=>!reader.intersectsCache(seg.segmentDataOffset+p,12)).length;
+    const targets=cues.map(c=>seg.segmentDataOffset+c.clusterPosition+c.relativePosition ).sort((a,b)=>a-b);
+    let groups=0,charged=false;
+    for(let i=0;i<targets.length;i++){
+      if(i>0 && targets[i]-targets[i-1]>4096+7)charged=false;
+      if(!charged && !reader.intersectsCache(targets[i]+5,8)){groups++;charged=true;}
+    }
+    if(reader.requestCount+headers+groups>2048)throw Error('limit');
+  }
   async function verifyHeaders(){while(next<positions.length){
     const pos=positions[next++];
-    const h=parseElementHeader(await reader.read(seg.segmentDataOffset+pos,12),0);
+    const h=parseElementHeader(await reader.read(seg.segmentDataOffset+pos,12,true),0);
     if(h.id!==0x1F43B675||h.unknownSize)throw Error('cluster');
     headerSizes.set(pos,h.dataOffset);
   }}

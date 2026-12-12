@@ -174,6 +174,19 @@ import Foundation
         precondition(MediaDisplayTitle.clean("[Provider] Example.Movie.2025.1080p.WEB-DL.AC3.mkv") == "Example Movie 2025")
         precondition(MediaDisplayTitle.clean("Example.Series.S02E03.1080p.mkv") == "Example Series · S2 E3")
         precondition(MediaDisplayTitle.clean("...") == "Video da Stremio")
+        for label in ["HTTPS://example.invalid/a.mkv", "Title\nhttps://example.invalid/watch",
+                      "https%3A%2F%2Fexample.invalid%2Fa", "magnet:?xt=demo", "//example.invalid/a",
+                      "File.mkv?access_token=demo", "apiKey%3Ddemo", "X-Amz-Signature=demo",
+                      "Authorization: Basic demo", "Bearer example-demo-123", "eyJdemo.abcd.efgh"] {
+            precondition(MediaDisplayTitle.safeLabel(label) == nil)
+            precondition(MediaDisplayTitle.clean(label) == "Video da Stremio")
+        }
+        for label in ["The Key", "The Last Token: Roma", "Password", "Bearer of Dreams", "Mr. Robot",
+                      "100% Wolf", "Add-on +\n4K · 2,8 GB", "The Secret – 夢"] {
+            precondition(MediaDisplayTitle.safeLabel(label) == label)
+        }
+        precondition(MediaDisplayTitle.safeLabel(nil) == nil)
+        precondition(MediaDisplayTitle.safeLabel(String(repeating: "a", count: 4_097)) == nil)
         defaults.set(15,forKey:"cast.controls.seekStep")
         defaults.set(false,forKey:"cast.activity.enabled")
         precondition(PlaybackPreferences.seekStep(defaults:defaults)==15)

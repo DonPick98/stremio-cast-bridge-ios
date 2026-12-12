@@ -142,7 +142,25 @@ struct CastControlDrag {
 }
 
 enum MediaDisplayTitle {
+    // Providers sometimes put a signed URL in a filename or description.
+    // Match before title cleanup can turn it into ordinary-looking words.
+    // Leave the original metadata untouched for matching and playback.
+    private static let privateMarker = try? NSRegularExpression(pattern: #"""
+        (?ix) :// | %3a%2f%2f | \bmagnet:\? | \bwww\.[\w-]+\. | (?:^|\s)//[\w.-]+\.[\w-]+
+        | (?<![\p{L}\d])(?:api[_-]?key|key|token|(?:access|refresh)[_-]?token|password|secret|sig(?:nature)?|auth)\s*=\s*\S
+        | \bauthorization\s*[:=]\s*\S | \bbearer\s+[\w.~+/=-]{12,}
+        | \beyJ[\w-]{4,}\.[\w-]{4,}\.[\w-]{4,}
+        """#)
+
+    static func safeLabel(_ value: String?) -> String? {
+        guard let value, !value.isEmpty, value.utf8.count <= 4_096, let privateMarker else { return nil }
+        let text = value.contains("%") ? value.removingPercentEncoding ?? value : value
+        let range = NSRange(text.startIndex..., in: text)
+        return privateMarker.firstMatch(in: text, range: range) == nil ? value : nil
+    }
+
     static func clean(_ value:String) -> String {
+        guard let value = safeLabel(value) else { return "Video da Stremio" }
         var text = value.replacingOccurrences(of:#"\.(mkv|mp4|m4v|avi|webm|mov|ts)$"#,with:"",options:[.regularExpression,.caseInsensitive])
         text = text.replacingOccurrences(of:#"^\[[^\]]+\]\s*"#,with:"",options:.regularExpression)
         let episode = try? NSRegularExpression(pattern:#"(?i)\bS(\d{1,2})E(\d{1,3})\b"#)

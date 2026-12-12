@@ -48,5 +48,46 @@ current=fixture(2,false,0,2000);
 await assert.rejects(()=>CastMKV.indexedASS('native',0,'eng'),/blocks/);
 current=fixture(2,false,3000,2000);
 await assert.rejects(()=>CastMKV.indexedASS('native',0,'eng'),/blocks/);
+// A/V payloads sit between cluster headers and between consecutive cues.
+// One large cue forces an exact second read. Never truncate its text or
+// give up earlier/later cues just to fit the budget.
+function sparseFixture(count,prefixBytes=0,compact=false) {
+  const tracks=track('vtt'), tags=tag(count), chunks=[], entries=[];
+  const prefix=prefixBytes ? el(0xec,Buffer.alloc(prefixBytes)):Buffer.alloc(0);
+  let head=seek([[0x1549a966,0],[0x1654ae6b,0],[0x1254c367,0],[0x1c53bb6b,0]]);
+  const infoPosition=prefix.length+head.length;
+  let pos=infoPosition+info.length+tracks.length+tags.length;
+  for(let i=0;i<count;i++) {
+    const time=1000+3000*i, pad=el(0xec,Buffer.alloc(compact ? 6200:141000+i*23)), t=u(0xe7,time);
+    const text='CAPTION '+i+(i===17?' '+'a'.repeat(2600)+' LONG END':'');
+    const cluster=el(0x1f43b675,concat(t,pad,group(i,0,text,1900,'vtt')));
+    entries.push(el(0xbb,concat(u(0xb3,time),el(0xb7,concat(u(0xf7,2),u(0xf1,pos),u(0xf0,t.length+pad.length))))));
+    chunks.push(cluster);pos+=cluster.length;
+  }
+  head=seek([[0x1549a966,infoPosition],[0x1654ae6b,infoPosition+info.length],[0x1254c367,infoPosition+info.length+tracks.length],[0x1c53bb6b,pos]]);
+  const signature=Buffer.from('1a45dfa3a34286810142f7810142f2810442f381084282886d6174726f736b614287810442858102','hex');
+  return concat(signature,el(0x18538067,concat(prefix,head,info,tracks,tags,...chunks,el(0x1c53bb6b,concat(...entries)))));
+}
+current=sparseFixture(48);bytes=0;requests=0;
+if(process.argv[2])fs.writeFileSync(path.join(process.argv[2],'sparse-caption.mkv'),current);
+const sparse=await CastMKV.indexedText('native',0,'eng','vtt');
+assert.equal(sparse.frames,48);assert.match(sparse.text,/CAPTION 0\n/);
+assert.match(sparse.text,/LONG END/);assert.match(sparse.text,/CAPTION 47/);
+assert.equal(sparse.text.split(' --> ').length-1,48);
+report.sparse={fileBytes:current.length,readBytes:bytes,requests};
+assert(bytes<180_000,JSON.stringify(report.sparse));
+assert(requests<=100,JSON.stringify(report.sparse));
+current=sparseFixture(48,96*1024);bytes=0;requests=0;
+const extended=await CastMKV.indexedText('native',0,'eng','vtt');
+assert.equal(extended.text,sparse.text);
+assert(bytes<220_000 && requests<=101);
+current=sparseFixture(1024,0,true);bytes=0;requests=0;
+await assert.rejects(()=>CastMKV.indexedText('native',0,'eng','vtt'),/limit/);
+assert(requests<10);
+report.overBudget={readBytes:bytes,requests};
+// A server accepting the probe but ignoring Range afterwards is unsafe.
+const rangeFetch=globalThis.fetch;
+globalThis.fetch=async(url,options)=>options.headers.Range.startsWith('bytes=0-')?rangeFetch(url,options):{status:200};
+await assert.rejects(()=>CastMKV.indexedText('native',0,'eng','vtt'));
 globalThis.fetch=async()=>({status:200});await assert.rejects(()=>CastMKV.indexedASS('native',0,'eng'));
 console.log(JSON.stringify(report));

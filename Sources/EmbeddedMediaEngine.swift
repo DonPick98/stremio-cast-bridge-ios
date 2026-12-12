@@ -47,6 +47,7 @@ enum EmbeddedMediaError: LocalizedError {
     private var rewindInput:RewindableInputStream?
     private var proxy: LocalStreamProxy?
     private(set) var progressiveCaptions:ProgressiveCaptionStream?
+    private(set) var progressiveResume:PacketCopyResume?
     private let audioOwner = "engine-" + UUID().uuidString
     private var observers: [NSObjectProtocol] = []
     private(set) var streamURL: URL?
@@ -160,26 +161,45 @@ enum EmbeddedMediaError: LocalizedError {
         let processing = conversion.isEmpty ? "" : "transcode{\(conversion)}:"
         return "#\(processing)std{access=\(access),mux=\(mux),dst=\(target)}"
     }
-    func startProgressiveCaptions(input:URL,deviceIP:String,start:Double,video:VideoFormat,audioIndex:Int,copyAudio:Bool,track:CaptionTrack,delay:Double,selfTest:Bool=false) async throws -> URL {
+    func startProgressiveCaptions(input:URL,deviceIP:String,start:Double,video:VideoFormat,audioIndex:Int,copyAudio:Bool,track:CaptionTrack,delay:Double,selfTest:Bool=false,reusingResume:PacketCopyResume?=nil,preceding:ProgressiveCaptionStream?=nil) async throws -> URL {
         guard selfTest || CastWire.localIPv4(deviceIP) else {throw EmbeddedMediaError.address}
         let address=selfTest ? "127.0.0.1":try Self.localAddress(to:deviceIP)
-        offset=max(0,start)
-        let stream=try ProgressiveCaptionStream(localIP:address,peer:deviceIP,track:track,delay:delay,offset:offset)
+        if start>0 {
+            if let reusingResume,reusingResume.isNear(start) {progressiveResume=reusingResume}
+            else {progressiveResume=try await CaptionExtractor.packetCopyResume(input:input,position:start,sourceStartTime:track.sourceStartTime)}
+            try Task.checkCancellation()
+        } else {progressiveResume=nil}
+        offset=progressiveResume?.offset ?? 0
+        let stream=try ProgressiveCaptionStream(localIP:address,peer:deviceIP,track:track,delay:delay,packetResume:progressiveResume)
         progressiveCaptions=stream
         contentType="application/x-mpegURL"
         running=true;updateBackground()
         do {
-            let url=try await stream.start(input:input,audioIndex:audioIndex,copyAudio:copyAudio,hevc:video.isHEVC,bandwidth:max(5_000_000,video.bitrate+384_000))
+            let url=try await stream.start(input:input,audioIndex:audioIndex,copyAudio:copyAudio,hevc:video.isHEVC,bandwidth:max(5_000_000,video.bitrate+384_000),preceding:preceding)
             try Task.checkCancellation()
             stream.onFailure={ [weak self] in self?.failProducer(allowVideoConversion:false) }
             streamURL=url;startedStream=true
             return url
         } catch {stop();throw error}
     }
-    func start(input:URL, deviceIP:String, start:Double, videoMode:VideoMode, audioID:Int?, subtitleID:Int?, style:SubtitleAppearance, copyAudio:Bool = false, repairAudio:Bool = false, audioIndex:Int = 0, subtitleIndex:Int? = nil, captions:[Int:String] = [:], subtitleDelay:Double = 0, captionTimeScale:Double = 1, video:VideoFormat? = nil, selfTest:Bool = false,bitmapSubtitle:Bool = false,audioCodec:String = "",subtitleTrack:RDTrack? = nil, expectsHEVC:Bool = false, normalizeOverlayInput:Bool = false,resolvedCaption:CaptionTrack? = nil) async throws -> URL {
+    func start(input:URL, deviceIP:String, start:Double, videoMode:VideoMode, audioID:Int?, subtitleID:Int?, style:SubtitleAppearance, copyAudio:Bool = false, repairAudio:Bool = false, audioIndex:Int = 0, subtitleIndex:Int? = nil, captions:[Int:String] = [:], subtitleDelay:Double = 0, captionTimeScale:Double = 1, video:VideoFormat? = nil, selfTest:Bool = false,bitmapSubtitle:Bool = false,audioCodec:String = "",subtitleTrack:RDTrack? = nil, expectsHEVC:Bool = false, normalizeOverlayInput:Bool = false,resolvedCaption:CaptionTrack? = nil,reusingResume:PacketCopyResume? = nil) async throws -> URL {
         guard selfTest || CastWire.localIPv4(deviceIP) else { throw EmbeddedMediaError.address }
         diagnosticMode = videoMode
         offset = start.isFinite ? max(0,start) : 0
+        var packetResume:PacketCopyResume?
+        if videoMode == .copy,subtitleID==nil,offset>0 {
+            // Caption renderers capture offset. Establish the source frame
+            // before registering their URLs or opening a local stream.
+            do {
+                let resume:PacketCopyResume
+                if let reusingResume,reusingResume.isNear(offset) {resume=reusingResume}
+                else {resume=try await CaptionExtractor.packetCopyResume(input:input,position:offset,sourceStartTime:resolvedCaption?.sourceStartTime)}
+                try Task.checkCancellation()
+                packetResume=resume;offset=resume.offset
+                PlaybackDiagnostics.record(.seek,["phase":"copy_keyframe","target":PlaybackDiagnostics.number(start),"offset":PlaybackDiagnostics.number(offset)])
+            } catch is CancellationError {throw CancellationError()}
+            catch {startupFailureCode="copy_seek_anchor";throw EmbeddedMediaError.output}
+        }
         PlaybackDiagnostics.record(.producer,["phase":"start","mode":String(describing:videoMode),"offset":PlaybackDiagnostics.number(offset),"burn":String(subtitleID != nil),"copyAudio":String(copyAudio)])
         let localIP = selfTest ? "127.0.0.1" : try Self.localAddress(to:deviceIP)
         let port = try Self.freeLoopbackPort()
@@ -235,7 +255,7 @@ enum EmbeddedMediaError: LocalizedError {
                 channel.endWriting()
                 if failed { self.failProducer(allowVideoConversion:code != -32) }
             }
-            _ = try await repair.start(input:input,position:offset,audioIndex:audioIndex,subtitleIndex:nil,outputFD:channel.writer,copyAudio:copyAudio,transcodeVideo:format,bitmapSubtitleIndex:usesBitmapOverlay ? subtitleIndex:nil,subtitleDelay:subtitleDelay,textCaption:textCaption,softwareVideo:videoMode == .softwareVP8,copyHEVC:expectsHEVC)
+            _ = try await repair.start(input:input,position:offset,audioIndex:audioIndex,subtitleIndex:nil,outputFD:channel.writer,copyAudio:copyAudio,transcodeVideo:format,bitmapSubtitleIndex:usesBitmapOverlay ? subtitleIndex:nil,subtitleDelay:subtitleDelay,textCaption:textCaption,softwareVideo:videoMode == .softwareVP8,copyHEVC:expectsHEVC,packetResume:packetResume)
             do { try await withTaskCancellationHandler(operation:{try await bridge.prepare()},onCancel:{bridge.stop()}) }
             catch { let failure:EmbeddedMediaError = repair.failed ? .encoder : .output; stop(); throw failure }
             try Task.checkCancellation()

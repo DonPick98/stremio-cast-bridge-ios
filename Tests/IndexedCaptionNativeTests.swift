@@ -8,7 +8,8 @@ private final class RangeFixture:URLProtocol {
         let range=request.value(forHTTPHeaderField:"Range")!.dropFirst(6).split(separator:"-").compactMap{Int($0)}
         let start=range[0],end=min(range[1],Self.bytes.count-1)
         let bad=request.url?.path=="/bad",ignored=request.url?.path=="/ignore"
-        let headers=["Content-Range":"bytes \(bad ? start+1:start)-\(end)/\(Self.bytes.count)","ETag":request.url?.path=="/changed" && start>0 ? "changed":"fixture","Content-Length":String(end-start+1)]
+        let separator=request.url?.path=="/badDelimiter" ? "-":"/"
+        let headers=["Content-Range":"bytes \(bad ? start+1:start)-\(end)\(separator)\(Self.bytes.count)","ETag":request.url?.path=="/changed" && start>0 ? "changed":"fixture","Content-Length":String(end-start+1)]
         client?.urlProtocol(self,didReceive:HTTPURLResponse(url:request.url!,statusCode:ignored ? 200:206,httpVersion:"HTTP/1.1",headerFields:headers)!,cacheStoragePolicy:.notAllowed)
         var body=Self.bytes.subdata(in:start..<(end+1))
         if request.url?.path=="/oversize"{body.append(0)}
@@ -20,6 +21,12 @@ private final class RangeFixture:URLProtocol {
 }
 @main struct IndexedCaptionNativeTests {
     @MainActor static func main() async throws {
+        precondition(IndexedContentRange("bytes 0-9/10")?.total==10)
+        precondition(IndexedContentRange("BYTES 0-0/1")?.end==0)
+        for value in ["bytes 0-9-10","bytes 0/9/10","bytes -1-9/10","bytes 1--9/10","bytes 1-9/10/",
+                      "bytes 9-8/10","bytes 1-10/10","bytes 1-9/*","bytes 0-9/9007199254740992","bytes 0-9/+10",""] {
+            precondition(IndexedContentRange(value)==nil)
+        }
         let file=URL(fileURLWithPath:CommandLine.arguments[1])
         let script=URL(fileURLWithPath:CommandLine.arguments[2])
         let start=Date()
@@ -33,7 +40,7 @@ private final class RangeFixture:URLProtocol {
         let remote=try await IndexedCaptionExtraction.extract(input:URL(string:"https://range.example/ok")!,ordinal:0,language:"eng",script:script,configuration:config)
         print("Indexed JSC timing: local=\(localSeconds) remote=\(Date().timeIntervalSince(remoteStart))")
         precondition(remote.text==output.text && remote.bytes<1_048_576)
-        for path in ["bad","ignore","changed","oversize","truncated"] {
+        for path in ["bad","badDelimiter","ignore","changed","oversize","truncated"] {
             do{_=try await IndexedCaptionExtraction.extract(input:URL(string:"https://range.example/"+path)!,ordinal:0,language:"eng",script:script,configuration:config);preconditionFailure("Invalid range accepted")}
             catch is IndexedCaptionExtraction.Failure{}
         }

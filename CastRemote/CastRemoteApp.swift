@@ -35,6 +35,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 }
 
 struct CastButton: UIViewRepresentable {
+    static let diameter: CGFloat = 44
+
+    // Size the actual UIKit hit target as well as its SwiftUI background.
+    // Keep Google Cast's native glyphs, animation and tap handling.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: GCKUICastButton, context: Context) -> CGSize? {
+        CGSize(width: Self.diameter, height: Self.diameter)
+    }
+
     func makeUIView(context: Context) -> GCKUICastButton {
         let button = GCKUICastButton(frame: .zero)
         button.tintColor = .white

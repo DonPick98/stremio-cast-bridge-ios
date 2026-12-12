@@ -62,6 +62,45 @@ import AVFAudio
     private var task:Task<Void,Never>?
     private var directory:URL?
     private var generation = UUID()
+    static func packetCopyResume(input:URL,position:Double,sourceStartTime:Double?,forwardFrom:Double?=nil,duration:Double=0) async throws -> PacketCopyResume {
+        guard position.isFinite,position>0,
+              input.isFileURL || (input.scheme=="https" && input.user==nil && input.password==nil) else {throw CaptionFailure.input}
+        let began=ProcessInfo.processInfo.systemUptime
+        var origin=sourceStartTime ?? 0,point=position
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            let absolute=point+origin
+            guard absolute.isFinite,abs(absolute)<1_000_000_000 else{throw CaptionFailure.probe}
+            let interval=String(format:"%.6f",locale:Locale(identifier:"en_US_POSIX"),absolute)+"%+#1"
+            var args=["-v","error","-probesize","786432","-analyzeduration","800000","-select_streams","v:0",
+                      "-read_intervals",interval,"-show_packets","-show_format","-show_streams",
+                      "-show_entries","packet=pts_time,flags:format=start_time,format_name:stream=codec_type,has_b_frames","-of","json"]
+            if !input.isFileURL {args += ["-rw_timeout","4000000","-tls_verify","1"]}
+            args += [input.isFileURL ? input.path:input.absoluteString]
+            let remaining=4-(ProcessInfo.processInfo.systemUptime-began)
+            guard remaining>0 else{throw CaptionFailure.timeout}
+            let probe=try CaptionProcess(args,kind:.probe)
+            defer{probe.stop()}
+            try await probe.wait(seconds:remaining)
+            try Task.checkCancellation()
+            guard let resume=PacketCopyResume(try probe.probeOutput()) else{throw CaptionFailure.probe}
+            // MPEG and some edited files start well after timestamp zero.
+            // At most one corrected interval, within the same overall deadline.
+            if attempt==0,abs(resume.origin-origin)>0.25 {origin=resume.origin;continue}
+            guard resume.isNear(point) else {throw CaptionFailure.probe}
+            if let current=forwardFrom,resume.offset<=current+0.25 {
+                // Long GOP: +10 should not silently jump back to zero. At
+                // most two one-packet probes total, including origin repair.
+                guard attempt==0,let next=PacketCopyResume.forwardLimit(from:current,to:position,duration:duration) else {
+                    throw CaptionFailure.probe
+                }
+                point=next;origin=resume.origin;continue
+            }
+            guard point==position || resume.offset<=point else{throw CaptionFailure.probe}
+            return resume
+        }
+        throw CaptionFailure.probe
+    }
     static func overlaySeekAnchor(input:URL,position:Double,sourceStartTime:Double?) async throws -> Double {
         // FFmpeg -ss is relative to the beginning of the file. FFprobe's
         // absolute interval must include the container's original start PTS.
@@ -99,6 +138,14 @@ import AVFAudio
     }
     /// Optional Auto Sync reference: no linear demux fallback and no A/V decode.
     static func indexedAutoSyncReference(input:URL,ordinal:Int,track:RDTrack) async throws -> String {
+        try await indexedDocument(input:input,ordinal:ordinal,track:track,autoSync:true)
+    }
+    /// Playback may explicitly select a forced track. Unlike Auto Sync, this
+    /// is not a language reference, but it must still be a complete document.
+    static func indexedStartupDocument(input:URL,ordinal:Int,track:RDTrack) async throws -> String {
+        try await indexedDocument(input:input,ordinal:ordinal,track:track,autoSync:false)
+    }
+    private static func indexedDocument(input:URL,ordinal:Int,track:RDTrack,autoSync:Bool) async throws -> String {
         guard input.isFileURL || (input.scheme == "https" && input.user == nil && input.password == nil)
         else { throw CaptionFailure.input }
         // Matroska header-only probing does not expose format.start_time.
@@ -109,16 +156,27 @@ import AVFAudio
         let probe = try CaptionProcess(args,kind:.probe)
         defer { probe.stop() }
         try await probe.wait(seconds:4)
-        let catalog = try CaptionCatalog.parse(probe.information())
+        let metadata=try probe.information()
+        if !autoSync {
+            guard let object=try JSONSerialization.jsonObject(with:metadata) as? [String:Any],
+                  let format=object["format"] as? [String:Any],let name=format["format_name"] as? String,
+                  name.split(separator:",").contains("matroska") else {throw CaptionFailure.unsupported}
+        }
+        let catalog = try CaptionCatalog.parse(metadata)
         let selected = try catalog.selected(ordinal:ordinal,vlcID:Int(track.key.dropFirst(4)),
                                             language:track.language,codec:track.codec)
         // The indexed reader exposes container time, not an arbitrary non-zero
         // origin. Leave the current playback untouched if it cannot be verified.
         guard let origin = selected.sourceStartTime, abs(origin)<0.05,
               ["subrip","ass","ssa"].contains(selected.codec),
-              !selected.isForced, SubtitleAutoSync.usableLabel(selected.title) else { throw CaptionFailure.input }
+              !autoSync || (!selected.isForced && SubtitleAutoSync.usableLabel(selected.title)) else { throw CaptionFailure.input }
+        try Task.checkCancellation()
         let result = try await IndexedCaptionExtraction.extract(input:input,ordinal:selected.ordinal,
-            language:selected.language,format:selected.isASS ? "ass":"vtt",byteLimit:8_388_608,timeLimit:8)
+            language:selected.language,format:selected.isASS ? "ass":"vtt",byteLimit:8_388_608,timeLimit:autoSync ? 8:12)
+        if !autoSync {
+            PlaybackDiagnostics.record(.tracks,["phase":"caption_index_ready","bytes":String(result.bytes),
+                                               "request":String(result.requests),"tracks":String(result.frames)])
+        }
         let isASS = selected.isASS
         return try await Task.detached(priority:.utility) {
             let data = Data(result.text.utf8)

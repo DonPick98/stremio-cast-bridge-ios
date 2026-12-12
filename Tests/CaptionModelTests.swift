@@ -1,6 +1,42 @@
 import Foundation
 @main struct CaptionModelTests{
+    static func checkLandingCues()throws{
+        let prior="""
+        WEBVTT
+
+        00:00:00.500 --> 00:00:01.100
+        Old
+
+        01
+        00:00:01.605 --> 00:00:02.405 align:start
+        <i>Testo</i>
+
+        00:00:02.600 --> 00:00:03.100
+        Next
+
+        00:00:07.705 --> 00:00:08.505
+        Altro
+
+        """
+        let cues=try WebVTTTimeline.segmentCues(prior,delay:0)
+        let first=WebVTTTimeline.landingCues(cues,from:0,to:2.007,delay:0)
+        precondition(first.count==1 && first[0].start==0 && abs(first[0].end-0.398)<0.001)
+        precondition(first[0].block.contains("align:start\n<i>Testo</i>"))
+        let second=WebVTTTimeline.landingCues(cues,from:5.32,to:13.333,delay:0)
+        precondition(second.count==1 && second[0].start==0 && abs(second[0].end-0.492)<0.001)
+        precondition(WebVTTTimeline.landingCues(cues,from:5.32,to:2.007,delay:0).isEmpty)
+        precondition(WebVTTTimeline.landingCues(cues,from:0,to:2.405,delay:0).isEmpty)
+        let fresh=try WebVTTTimeline.segmentCues("WEBVTT\n\n00:00:00.000 --> 00:00:00.400\n<i>Testo</i>\n\n00:00:00.000 --> 00:00:00.400\nVoce diversa\n\n00:00:00.593 --> 00:00:01.093\nNext\n",delay:0)
+        let merged=WebVTTTimeline.withLandingCues(first,journal:fresh)
+        precondition(merged.count==3 && merged[0].block==first[0].block && merged[1].block.contains("Voce diversa"))
+        let delayed=try WebVTTTimeline.segmentCues(prior,delay:0.6)
+        let shifted=WebVTTTimeline.landingCues(delayed,from:0,to:2.007,delay:0.6)
+        precondition(shifted.count==1 && abs(shifted[0].start-0.198)<0.001 && abs(shifted[0].end-0.998)<0.001)
+        let early=try WebVTTTimeline.segmentCues(prior,delay:-0.6)
+        precondition(WebVTTTimeline.landingCues(early,from:0,to:2.007,delay:-0.6).isEmpty)
+    }
     static func main()throws{
+        try checkLandingCues()
         precondition(CaptionTrack.canonicalCodec("SSA ") == "ass")
         precondition(CaptionTrack.canonicalCodec("srt\0") == "subrip")
         precondition(CaptionTrack.canonicalCodec("WEBV") == "webvtt")
@@ -82,6 +118,31 @@ import Foundation
         precondition(OverlaySeekAnchor.parse(anchorData,requested:530)==nil)
         precondition(OverlaySeekAnchor.parse(anchorData,requested:580)==nil)
         precondition(OverlaySeekAnchor.parse(Data(#"{"packets":[{"pts_time":"536.500","flags":"___"}]}"#.utf8),requested:539.325)==nil)
+        func resume(_ stamp:String,_ origin:String,_ name:String,_ delay:Int,_ flags:String="K__") -> PacketCopyResume? {
+            let payload:[String:Any]=["packets":[["pts_time":stamp,"flags":flags]],"streams":[["has_b_frames":delay]],
+                                      "format":["start_time":origin,"format_name":name]]
+            return PacketCopyResume(try! JSONSerialization.data(withJSONObject:payload))
+        }
+        let mkv=resume("8.008","-0.005","matroska,webm",2)!
+        precondition(abs(mkv.offset-8.013)<0.00001 && mkv.isNear(8.225))
+        precondition(mkv.inputArguments==["-seek_timestamp","1","-ss","8.140434","-noaccurate_seek"])
+        precondition(!mkv.isNear(5) && !mkv.isNear(40) && !mkv.isNear(.nan))
+        precondition(PacketCopyResume.forwardLimit(from:0,to:10,duration:120)==13)
+        precondition(PacketCopyResume.forwardLimit(from:9,to:10,duration:120)==10.5)
+        precondition(PacketCopyResume.forwardLimit(from:2,to:12,duration:14)==13)
+        precondition(PacketCopyResume.forwardLimit(from:2,to:13,duration:14)==nil)
+        precondition(PacketCopyResume.forwardLimit(from:3,to:2,duration:120)==nil)
+        precondition(PacketCopyResume.forwardLimit(from:.nan,to:10,duration:120)==nil)
+        precondition(PacketCopyResume.adjustment(target:10,actual:12.017).contains("+2 s"))
+        precondition(PacketCopyResume.adjustment(target:10,actual:7.9).contains("−2 s"))
+        precondition(PacketCopyResume.adjustment(target:10,actual:9.9).isEmpty)
+        let mov=resume("13.258","5.228","mov,mp4,m4a,3gp,3g2,mj2",2)!
+        precondition(abs(mov.offset-8.030)<0.00001 && mov.inputArguments[3]=="13.260000")
+        precondition(resume("8.008","0","matroska",0)?.inputArguments[3]=="8.010000")
+        precondition(resume("8.008","0","matroska",2,"___")==nil)
+        precondition(resume("nan","0","matroska",2)==nil && resume("1","nan","matroska",2)==nil)
+        precondition(resume("3.000","6","matroska",2)==nil)
+        precondition(PacketCopyResume.fragmentArguments==["-movflags","frag_keyframe+delay_moov+default_base_moof","-frag_duration","1000000"])
         do{_=try catalog.selected(ordinal:0,vlcID:4,language:"ita",codec:"ssa");preconditionFailure("Wrong track accepted")}catch{}
         let window=CaptionWindow(position:100,duration:150)
         precondition(window.start==85&&window.end==150)

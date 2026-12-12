@@ -332,8 +332,9 @@ export async function readTargetedBlocks(
   // Probe one cluster header to learn the header size.
   // Cast Bridge supplies verified sizes per cluster: VINT widths may differ.
   const firstClusterPos = cueEntries[0].clusterPosition;
-  const probeBuf = await reader.read(segmentDataOffset + firstClusterPos, HEADER_READ_SIZE);
-  const clusterHeaderSize = parseElementHeader(probeBuf, 0).dataOffset;
+  const sparse = clusterHeaderSizes !== undefined;
+  const clusterHeaderSize = clusterHeaderSizes?.get(firstClusterPos) ??
+    parseElementHeader(await reader.read(segmentDataOffset + firstClusterPos, HEADER_READ_SIZE), 0).dataOffset;
 
   // Compute absolute file positions for all blocks with CueRelativePosition.
   // Blocks without it fall back to full-cluster scanning.
@@ -362,7 +363,9 @@ export async function readTargetedBlocks(
   // tracks), a single larger read is cheaper than many individual HTTP
   // round-trips. The threshold adapts to the file's block distribution.
   if (directTargets.length > 0) {
-    const batchThreshold = computeBatchThreshold(directTargets);
+    // Cast Bridge validates every cluster header before this stage. Avoid
+    // merging across large A/V payloads on a metered connection.
+    const batchThreshold = sparse ? 4096 : computeBatchThreshold(directTargets);
     const batches = groupIntoBatches(directTargets, batchThreshold);
 
     log?.(`[mkv-extract] Batch heuristic: ${directTargets.length} blocks → ${batches.length} read(s) (gap threshold: ${formatSize(batchThreshold)})${workers > 1 ? `, concurrency=${workers}` : ''}`);
@@ -371,8 +374,8 @@ export async function readTargetedBlocks(
     async function processBatch(batch: BlockTarget[]): Promise<SubtitleBlock[]> {
       const batchBlocks: SubtitleBlock[] = [];
       const readStart = batch[0].absPos;
-      const readEnd = batch[batch.length - 1].absPos + BLOCK_SIZE_ESTIMATE;
-      const batchData = await reader.read(readStart, readEnd - readStart);
+      const readEnd = batch[batch.length - 1].absPos + (sparse ? 1024 : BLOCK_SIZE_ESTIMATE);
+      const batchData = await reader.read(readStart, readEnd - readStart, sparse);
 
       for (const target of batch) {
         const localOffset = target.absPos - readStart;
@@ -393,7 +396,7 @@ export async function readTargetedBlocks(
           } else {
             // Block extends beyond batch — individual read fallback
             const elementSize = headerEl.dataOffset - localOffset + headerEl.dataSize;
-            elementData = await reader.read(target.absPos, elementSize);
+            elementData = await reader.read(target.absPos, elementSize, sparse);
             el = parseElementHeader(elementData, 0);
           }
         } catch {

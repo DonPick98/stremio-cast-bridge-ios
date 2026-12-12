@@ -14,6 +14,9 @@ struct BridgeHandoff: Decodable {
 
 struct AddonResponse: Decodable { let streams: [AddonStream] }
 struct AddonStream: Decodable, Identifiable {
+    // Opaque per-response identity for list diffs. Unlike the matching key
+    // below it contains no URLs, survives sorting, and distinguishes twins.
+    let rowID = UUID()
     var id: String { url + "|" + descriptionText }
     let url: String
     let name: String?
@@ -154,24 +157,41 @@ final class BridgeClient {
             return !s.descriptionText.localizedCaseInsensitiveContains("Comet public rate-limit exceeded")
         }
         guard !sources.isEmpty else { throw BridgeError.noSources }
-        return Self.orderedSources(Array(sources.prefix(150)))
+        return Array(sources.prefix(150))
     }
-    static func orderedSources(_ sources:[AddonStream],receiver:CastReceiverVideoProfile?=nil)->[AddonStream] {
-        let compatibility:((AddonStream)->Int)?
-        if let receiver,!receiver.allowsHEVC {
-            let avc = try? NSRegularExpression(pattern:#"(?i)(?<![a-z0-9])(?:h[ .]?264|x264|avc)(?![a-z0-9])"#)
-            let hevc = try? NSRegularExpression(pattern:#"(?i)(?<![a-z0-9])(?:h[ .]?265|x265|hevc)(?![a-z0-9])"#)
-            compatibility = { source in
-                let text = source.filename ?? source.descriptionText
-                let range = NSRange(text.startIndex...,in:text)
-                let h264 = avc?.firstMatch(in:text,range:range) != nil
-                let h265 = hevc?.firstMatch(in:text,range:range) != nil
-                if h264 == h265 { return 1 }
-                return h264 ? 0 : 2
+    // Rank only the provider metadata already on the device. Never probe a
+    // list of URLs, filter results, or replace a handoff's explicit selection.
+    static func orderedSources(_ sources:[AddonStream],receiver:CastReceiverVideoProfile?=nil,
+                               constrained:Bool=false,defaults:UserDefaults = .standard)->[AddonStream] {
+        let order = defaults.string(forKey:"cast.sources.order") ?? "auto"
+        let automatic = order == "auto" &&
+            ![720,1080,2160].contains(defaults.integer(forKey:"cast.sources.resolution"))
+        // The disconnected source badge estimates a classic Chromecast. Match
+        // that estimate on constrained paths, not an imaginary HEVC receiver.
+        let profile:CastReceiverVideoProfile? = receiver ?? (automatic && constrained ? .classic:nil)
+        let legacy = profile?.allowsHEVC == false
+        func compatibility(_ source:AddonStream)->Int {
+            if let video=source.videoCompatibilityHint?.video {
+                if let profile,!profile.canCopy(video) {return 3}
+                if video.height>1080 || video.width>1920 {return 2}
+                return video.height>=720 ? 0:1
             }
-        } else { compatibility = nil }
-        return SourcePreferences.ordered(sources,compatibility:compatibility){source in
-            (SourcePreferences.resolution(source.filename ?? source.descriptionText),source.behaviorHints?.videoSize)
+            // Ambiguous labels are not evidence of compatibility. In particular
+            // a 4K file containing "x264" must not beat a playable 1080p24.
+            let label=String((source.filename ?? source.descriptionText).prefix(4096))
+            if legacy,label.range(of:#"(?i)(?<![a-z0-9])(?:4k|uhd|2160p|4320p|x265|h[ ._-]?265|hevc|av0?1|vp0?[89]|hi10p|10[ ._-]?bit)(?![a-z0-9])"#,options:.regularExpression) != nil {return 3}
+            return 2
+        }
+        if automatic && (legacy || constrained) {
+            let rows=sources.enumerated().map { index,source in
+                let bytes=SourceFileSize.estimate(bytes:source.behaviorHints?.videoSize,description:source.descriptionText)
+                return (value:source,key:(compatibility(source),bytes ?? Int64.max,index))
+            }
+            return rows.sorted{$0.key<$1.key}.map(\.value)
+        }
+        return SourcePreferences.ordered(sources,defaults:defaults,compatibility:legacy && order != "addon" ? compatibility:nil){source in
+            (SourcePreferences.resolution(source.filename ?? source.descriptionText),
+             SourceFileSize.estimate(bytes:source.behaviorHints?.videoSize,description:source.descriptionText))
         }
     }
     func resolveDirect(_ stream: AddonStream) async throws -> URL {

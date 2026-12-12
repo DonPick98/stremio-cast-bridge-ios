@@ -28,6 +28,43 @@ final class HandoffStub: URLProtocol {
         let descriptionPayload=Data(#"{"url":"https://example.test/stream","description":"1080p x264"}"#.utf8)
         let describedSource=try JSONDecoder().decode(AddonStream.self,from:descriptionPayload)
         precondition(describedSource.videoCompatibilityHint?.mayCopy(on:nil) == true)
+        func source(_ label:String,_ bytes:Int64?=nil) throws -> AddonStream {
+            var json:[String:Any]=["url":"https://example.test/stream","description":label]
+            if let bytes {json["behaviorHints"]=["videoSize":bytes]}
+            return try JSONDecoder().decode(AddonStream.self,from:JSONSerialization.data(withJSONObject:json))
+        }
+        let suite="bridge-ranking-"+UUID().uuidString
+        let defaults=UserDefaults(suiteName:suite)!
+        defer {defaults.removePersistentDomain(forName:suite)}
+        let rows=try [source("2160p x264",8_000_000_000),source("1080p60 H264",400_000_000),
+                      source("1080p24 x264 2,7 GB"),source("1080p x265",300_000_000),
+                      source("720p x264 650 MB"),source("1080p H.264"),source("720p x264 650 MB alternate")]
+        func order(_ receiver:CastReceiverVideoProfile?,constrained:Bool=false)->[String] {
+            BridgeClient.orderedSources(rows,receiver:receiver,constrained:constrained,defaults:defaults).map(\.descriptionText)
+        }
+        let labels=rows.map(\.descriptionText)
+        let twins=try [source("1080p x264"),source("1080p x264")]
+        precondition(twins[0].rowID != twins[1].rowID)
+        precondition(BridgeClient.orderedSources(twins,receiver:.classic,defaults:defaults).map(\.rowID)==twins.map(\.rowID))
+        precondition(order(nil)==labels && order(.googleTV)==labels)
+        precondition(order(nil,constrained:true)==order(.classic,constrained:true))
+        precondition(order(.classic)==[4,6,2,5,3,1,0].map{labels[$0]})
+        precondition(order(.thirdGeneration).first==labels[1])
+        precondition(order(.googleTV,constrained:true).first==labels[3])
+        precondition(order(.classic).count==rows.count && HandoffStub.requests==0)
+        defaults.set("addon",forKey:"cast.sources.order")
+        precondition(order(.classic)==labels && order(.classic,constrained:true)==labels)
+        defaults.set(1080,forKey:"cast.sources.resolution")
+        precondition(order(.classic)==[1,2,3,5,4,6,0].map{labels[$0]})
+        defaults.removeObject(forKey:"cast.sources.resolution")
+        defaults.set("auto",forKey:"cast.sources.order")
+        precondition(order(.classic).first==labels[4])
+        defaults.set("large",forKey:"cast.sources.order")
+        precondition(order(.classic).first==labels[0])
+        defaults.set("small",forKey:"cast.sources.order")
+        defaults.set(720,forKey:"cast.sources.resolution")
+        precondition(order(.classic).first==labels[4])
+        print("Metadata-only ranking: legacy cadence, HD before unsupported 4K, stable ties, no size cap or hidden sources, preferences preserved")
         let key=String(repeating:"A",count:32)
         let torrentio="https://torrentio.strem.fun/language=english%7Crealdebrid=\(key)/manifest.json"
         let parsed=try AddonConfigStore.parse(torrentio,provider:"torrentio")

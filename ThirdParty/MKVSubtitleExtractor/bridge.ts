@@ -72,9 +72,22 @@ export async function indexedText(url:string,ordinal:number,language:string,form
   // Upstream targeted reads assume equal cluster header lengths. Verify it.
   const headerSizes=new Map<number,number>();let next=0;
   const positions=Array.from(new Set(cues.map(c=>c.clusterPosition)));
+  // Native reads stop at 2,048 requests. Abort before the first cluster
+  // when even an optimistic cache-aware request count cannot fit. A cluster
+  // header spans 5...12 bytes, so a nominal gap >4096+7 is never merged.
+  if(reader.requestCount+positions.length+cues.length>2048){
+    const headers=positions.filter(p=>!reader.intersectsCache(seg.segmentDataOffset+p,12)).length;
+    const targets=cues.map(c=>seg.segmentDataOffset+c.clusterPosition+c.relativePosition!).sort((a,b)=>a-b);
+    let groups=0,charged=false;
+    for(let i=0;i<targets.length;i++){
+      if(i>0 && targets[i]-targets[i-1]>4096+7)charged=false;
+      if(!charged && !reader.intersectsCache(targets[i]+5,8)){groups++;charged=true;}
+    }
+    if(reader.requestCount+headers+groups>2048)throw Error('limit');
+  }
   async function verifyHeaders(){while(next<positions.length){
     const pos=positions[next++];
-    const h=parseElementHeader(await reader.read(seg.segmentDataOffset+pos,12),0);
+    const h=parseElementHeader(await reader.read(seg.segmentDataOffset+pos,12,true),0);
     if(h.id!==0x1F43B675||h.unknownSize)throw Error('cluster');
     headerSizes.set(pos,h.dataOffset);
   }}
