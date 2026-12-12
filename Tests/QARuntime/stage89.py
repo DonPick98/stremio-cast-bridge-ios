@@ -290,7 +290,7 @@ def main():
             record.update(patch(out,server.server_port,media))
             record['parsedSwiftFiles']=preflight(out)
             record['phase']='preflight'
-            if args.ios:ios(out,server,record)
+            if args.ios:ios(out,server,record,args.diagnose)
     except Exception as exc:
         record.update(result='blocked',failure=type(exc).__name__)
         # Deliberately omit the raw exception text from public CI.
