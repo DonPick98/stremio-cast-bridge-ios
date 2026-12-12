@@ -1,3 +1,7 @@
+# 0.8.21 (82) · FT-005 · fix/castbridge-reliability-75
+
+Base 81 66d16235. Rilevamento AltStore Classic e SideStore in primo piano e prima del passaggio allo store. Preferenza persistente in Aggiornamenti e nell’avviso. Automatico dà priorità ad AltStore. Se manca lo store scelto non aprire automaticamente un altro. Test su selezione e link. Verificare su iPhone con entrambi gli store, AltServer raggiungibile, firma, estensione e dati dopo aggiornamento.
+
 # 0.8.20 (81) · FT-005 · fix/castbridge-reliability-75
 
 Base 80 3f18f3d4. Controllo attivo in assenza di scelta esplicita, all’apertura e in primo piano con intervallo minimo di 90 secondi tra verifiche riuscite. Avviso e apertura SideStore dopo 10 secondi solo a riproduzione ferma. Rinvio per versione per 24 ore anche al passaggio a SideStore. Firma e installazione da verificare su dispositivo fisico.

@@ -35,13 +35,29 @@ struct AppUpdateManifest:Decodable {
     let asset:String
     let sha256:String
 }
+enum UpdateStore:String,CaseIterable {
+    case automatic, altstore, sidestore
+    var title:String {
+        switch self {
+        case .automatic:return "Automatico"
+        case .altstore:return "AltStore Classic"
+        case .sidestore:return "SideStore"
+        }
+    }
+    func resolved(in installed:Set<UpdateStore>)->UpdateStore? {
+        if self != .automatic {return installed.contains(self) ? self:nil}
+        return [UpdateStore.altstore,.sidestore].first {installed.contains($0)}
+    }
+}
+
 struct AvailableAppUpdate {
     let version:String
     let build:Int
     let ipa:URL
     let notes:String
-    var sideStoreURL:URL? {
-        var components=URLComponents();components.scheme="sidestore";components.host="install"
+    func installURL(for store:UpdateStore)->URL? {
+        guard store != .automatic else{return nil}
+        var components=URLComponents();components.scheme=store.rawValue;components.host="install"
         components.queryItems=[URLQueryItem(name:"url",value:ipa.absoluteString)]
         return components.url
     }
@@ -85,6 +101,25 @@ enum AppUpdatePolicy {
 #if canImport(UIKit)
 @MainActor final class AppUpdater:ObservableObject {
     static let shared=AppUpdater()
+    @Published var preference=UpdateStore(rawValue:UserDefaults.standard.string(forKey:"cast.updates.store") ?? "") ?? .automatic {
+        didSet { UserDefaults.standard.set(preference.rawValue,forKey:"cast.updates.store") }
+    }
+    @Published private(set) var installed=Set<UpdateStore>()
+    var selected:UpdateStore? { preference.resolved(in:installed) }
+    var storeHint:String {
+        guard let selected else {
+            return installed.isEmpty ? "Nessuno store rilevato. Puoi scaricare l’IPA da GitHub." : "\(preference.title) non disponibile. Scegli un altro store."
+        }
+        let status=installed.count>1 ? "Entrambi rilevati. Uso \(selected.title)." : "Rilevato \(selected.title)."
+        return selected == .altstore ? status+" Assicurati che AltServer sia raggiungibile." : status
+    }
+    func detectStores() {
+        let found=Set(UpdateStore.allCases.filter { store in
+            guard store != .automatic,let url=URL(string:store.rawValue+"://install") else{return false}
+            return UIApplication.shared.canOpenURL(url)
+        })
+        if found != installed { installed=found }
+    }
     @Published private(set) var busy=false
     @Published private(set) var available:AvailableAppUpdate?
     @Published private(set) var message="Controlla le nuove versioni pubblicate."
@@ -104,6 +139,7 @@ enum AppUpdatePolicy {
         return "\(info["CFBundleShortVersionString"] as? String ?? "—") (\(info["CFBundleVersion"] as? String ?? "—"))"
     }
     func checkIfNeeded() async {
+        detectStores()
         guard automaticEnabled else{automaticOffer=nil;return}
         guard !busy,UIApplication.shared.applicationState == .active else{return}
         if Date().timeIntervalSince(lastAutomaticCheck)>=90 {
@@ -155,10 +191,16 @@ enum AppUpdatePolicy {
         return (data,http.statusCode)
     }
     func install() {
-        guard !busy,let url=available?.sideStoreURL,UIApplication.shared.applicationState == .active else{return}
+        guard !busy,UIApplication.shared.applicationState == .active else{return}
+        let expected=selected
+        detectStores()
+        guard let store=selected,store==expected,let url=available?.installURL(for:store) else{
+            message=storeHint
+            return
+        }
         deferUpdate()
         UIApplication.shared.open(url,options:[:]){[weak self] success in
-            Task { @MainActor in self?.message=success ? "Continua in SideStore per firmare e installare l’aggiornamento.":"SideStore non è disponibile. Installa SideStore oppure usa l’installazione manuale." }
+            Task { @MainActor in self?.message=success ? "Continua in \(store.title) per firmare e installare l’aggiornamento.":"Impossibile aprire \(store.title). Seleziona un altro store oppure scarica l’IPA." }
         }
     }
 }

@@ -26,7 +26,20 @@ import Foundation
         }
         let good=try candidate(release())!
         precondition(good.version=="0.8.2" && good.build==36)
-        let components=URLComponents(url:good.sideStoreURL!,resolvingAgainstBaseURL:false)!
+        let both:Set<UpdateStore>=[.sidestore,.altstore]
+        precondition(UpdateStore.automatic.resolved(in:both) == .altstore)
+        precondition(UpdateStore.automatic.resolved(in:[.sidestore]) == .sidestore)
+        precondition(UpdateStore.automatic.resolved(in:[.altstore]) == .altstore)
+        precondition(UpdateStore.automatic.resolved(in:[]) == nil)
+        precondition(UpdateStore.altstore.resolved(in:both) == .altstore)
+        precondition(UpdateStore.sidestore.resolved(in:both) == .sidestore)
+        precondition(UpdateStore.altstore.resolved(in:[.sidestore]) == nil)
+        precondition(UpdateStore.sidestore.resolved(in:[.altstore]) == nil)
+        precondition(good.installURL(for:.automatic) == nil)
+        let alt=URLComponents(url:good.installURL(for:.altstore)!,resolvingAgainstBaseURL:false)!
+        precondition(alt.scheme=="altstore" && alt.host=="install")
+        precondition(alt.queryItems == [URLQueryItem(name:"url",value:base+"CastBridge.ipa")])
+        let components=URLComponents(url:good.installURL(for:.sidestore)!,resolvingAgainstBaseURL:false)!
         precondition(components.scheme=="sidestore" && components.host=="install")
         precondition(components.queryItems?.first?.value==base+"CastBridge.ipa")
         let equal=try candidate(release(),version:"0.8.2",build:36)
@@ -48,6 +61,6 @@ import Foundation
         let encoded=Data(#"{"version":"0.8.2","build":36,"minimumIOS":"16.1","bundleIdentifier":"app.example.castbridge","asset":"CastBridge.ipa","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.utf8)
         let decoded=try JSONDecoder().decode(AppUpdateManifest.self,from:encoded)
         precondition(decoded.build==36)
-        print("App updates passed: numeric version/build order, OS compatibility, exact release/asset/bundle, digest coherence, duplicate rejection and SideStore URL round-trip")
+        print("App updates passed: numeric version/build order, OS compatibility, exact release/asset/bundle, digest coherence, duplicate rejection and store selection, AltStore Classic and SideStore URL round-trip")
     }
 }

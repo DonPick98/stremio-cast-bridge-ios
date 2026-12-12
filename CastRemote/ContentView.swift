@@ -183,7 +183,11 @@ struct ContentView: View {
             }.foregroundStyle(.white).accessibilityLabel("Codex: copia diagnostica")
             Menu {
                 if let update=updater.available {
-                    Button("Aggiorna a \(update.version) con SideStore") { updater.install() }.disabled(updater.busy)
+                    if let store=updater.selected {
+                        Button("Aggiorna a \(update.version) con \(store.title)") { updater.install() }.disabled(updater.busy)
+                    } else {
+                        Button("Aggiornamento disponibile · \(update.version)") { showPreferences=true }
+                    }
                 }
                 Button("Preferenze app") { showPreferences=true }
                 Button { showSubtitleAppearance = true } label: { Label("Aspetto sottotitoli",systemImage:"textformat.size") }
@@ -1135,6 +1139,28 @@ private func playbackTime(_ seconds: Double) -> String {
 
 
 
+private struct UpdateStorePicker:View {
+    @ObservedObject var updater:AppUpdater
+    var compact=false
+    var body:some View {
+        if compact && updater.installed.count>1 {
+            Picker("Store preferito",selection:$updater.preference) {
+                Text("Auto").tag(UpdateStore.automatic)
+                Text("AltStore").tag(UpdateStore.altstore)
+                Text("SideStore").tag(UpdateStore.sidestore)
+            }.pickerStyle(.segmented)
+        } else {
+        Picker("Store preferito",selection:$updater.preference) {
+            ForEach(UpdateStore.allCases,id:\.rawValue) { store in
+                Text(store.title).tag(store)
+                    .disabled(store != .automatic && !updater.installed.contains(store))
+            }
+        }.pickerStyle(.menu)
+        }
+        Text(updater.storeHint).font(.footnote).foregroundStyle(.secondary)
+    }
+}
+
 private struct AutomaticUpdatePrompt:View {
     let version:String
     @ObservedObject var cast:CastController
@@ -1152,16 +1178,21 @@ private struct AutomaticUpdatePrompt:View {
             VStack(spacing:16) {
                 Image(systemName:"arrow.down.app.fill").font(.largeTitle).foregroundStyle(CastPalette.accent)
                 Text("Cast Bridge " + version).font(.title2.bold())
-                Text(seconds>0 ? "Aggiornamento disponibile. SideStore si aprirà tra \(seconds) s per firmare e installare la nuova versione." : "Aggiornamento disponibile. Apri SideStore per completare l’installazione.")
-                    .multilineTextAlignment(.center).monospacedDigit()
-                Button("Aggiorna ora"){ start() }.buttonStyle(.borderedProminent).tint(CastPalette.accent).foregroundStyle(.black)
+                UpdateStorePicker(updater:updater,compact:true)
+                if let store=updater.selected {
+                    Text(seconds>0 ? "\(store.title) si aprirà tra \(seconds) s." : "Apri \(store.title) per completare l’installazione.")
+                        .multilineTextAlignment(.center).monospacedDigit()
+                    Button("Aggiorna ora"){ start() }.buttonStyle(.borderedProminent).tint(CastPalette.accent).foregroundStyle(.black)
+                } else if let update=updater.available {
+                    Link("Scarica IPA da GitHub",destination:update.ipa)
+                }
                 Button("Ricordamelo domani"){updater.deferUpdate()}.buttonStyle(.bordered)
             }
             .padding(24).frame(maxWidth:350).background(CastPalette.surface,in:RoundedRectangle(cornerRadius:24))
             .padding().foregroundStyle(.white).accessibilityAddTraits(.isModal)
-        }.task {
+        }.task(id:updater.preference) {
             do {
-                guard !UIAccessibility.isVoiceOverRunning else {seconds=0;return}
+                guard updater.selected != nil,!UIAccessibility.isVoiceOverRunning else {seconds=0;return}
                 for remaining in (1...10).reversed() {
                     seconds=remaining
                     try await Task.sleep(nanoseconds:1_000_000_000)
@@ -1280,6 +1311,7 @@ private struct AppPreferencesView:View {
                 Section {
                     LabeledContent("Versione installata",value:updater.currentLabel)
                     Toggle("Aggiornamenti automatici",isOn:$automaticUpdates)
+                    UpdateStorePicker(updater:updater).onAppear {updater.detectStores()}
                     Button {Task{await updater.check()}} label:{
                         HStack{Text("Controlla aggiornamenti");if updater.busy{Spacer();ProgressView()}}
                     }.disabled(updater.busy)
@@ -1287,10 +1319,12 @@ private struct AppPreferencesView:View {
                     if let update=updater.available {
                         Text("Versione \(update.version) (\(update.build))").font(.headline)
                         if !update.notes.isEmpty {DisclosureGroup("Novità"){Text(update.notes).font(.footnote)}}
-                        Button("Aggiorna con SideStore"){updater.install()}.disabled(updater.busy)
+                        if let store=updater.selected {
+                            Button("Aggiorna con \(store.title)"){updater.install()}.disabled(updater.busy)
+                        }
                         Link("Scarica IPA da GitHub",destination:update.ipa)
                     }
-                } header:{Text("Aggiornamenti")} footer:{Text("All’apertura cerco nuove versioni. Quando la TV è ferma, hai 10 secondi per rimandare prima che si apra SideStore. Firma e installazione si completano in SideStore.")}
+                } header:{Text("Aggiornamenti")} footer:{Text("In modalità automatica, AltStore Classic ha la precedenza su SideStore. A riproduzione ferma hai 10 secondi per rimandare. Completa la firma e l’installazione nello store scelto.")}
                 Section("Memoria locale") {
                     LabeledContent("Cache sottotitoli",value:ByteCountFormatter.string(fromByteCount:Int64(cast.captionCacheBytes),countStyle:.file))
                     Button("Svuota cache sottotitoli",role:.destructive){confirmCacheClear=true}
