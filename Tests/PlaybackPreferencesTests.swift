@@ -168,6 +168,19 @@ import Foundation
         defaults.set("it",forKey:"cast.preferred.subtitle")
         defaults.set("internal",forKey:"cast.preferred.subtitleSource")
         precondition(PlaybackPreferences.subtitle(changed,external:true,handoff:"ita",defaults:defaults)=="new")
+        let full=RDTrack(key:"vlc_5",language:"it",label:"Italiano · SDH",codec:"subt")
+        let other=RDTrack(key:"vlc_4",language:"en",label:"English",codec:"subt")
+        for label in ["Forced","FORZATI","forzato","forzate","sign","signs","Cartelli","Songs","Commentary","Commento"] {
+            let partial=RDTrack(key:"vlc_3",language:"ita",label:"Italiano [\(label)]",codec:"subt")
+            let choices=[partial,other,full]
+            precondition(PlaybackPreferences.subtitle(choices,external:true,handoff:"ita",defaults:defaults)==full.key)
+            precondition(PlaybackPreferences.subtitle([full,partial],external:false,handoff:"it",defaults:defaults)==full.key)
+            precondition(PlaybackPreferences.subtitle([partial,other],external:false,handoff:"it",defaults:defaults)==partial.key)
+            precondition(choices.first?.key==partial.key)
+        }
+        defaults.set("externalOnly",forKey:"cast.preferred.subtitleSource")
+        precondition(PlaybackPreferences.subtitle([full],external:true,handoff:"it",defaults:defaults)=="external")
+        precondition(PlaybackPreferences.subtitle([full],external:false,handoff:"it",defaults:defaults)=="none")
         defaults.set("invalid",forKey:"cast.preferred.subtitleSource")
         precondition(PlaybackPreferences.subtitle(changed,external:true,handoff:"ita",defaults:defaults)=="new")
         defaults.removeObject(forKey:"cast.preferred.subtitleSource")

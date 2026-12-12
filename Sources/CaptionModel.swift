@@ -16,6 +16,13 @@ final class CaptionDocumentCache {
     static func key(input:URL,track:String)->String{
         SHA256.hash(data:Data(("v3\n"+input.absoluteString+"\n"+track).utf8)).map{String(format:"%02x",$0)}.joined()
     }
+    // Older, manually selected documents may have matched by VLC id alone.
+    // Only the indexed reader can populate this source/track-specific namespace.
+    static func startupKey(input:URL,downloadID:String?,ordinal:Int,track:RDTrack)->String {
+        let fields=["indexed4",downloadID ?? "",String(ordinal),track.key,track.language.lowercased(),
+                    CaptionTrack.canonicalCodec(track.codec),track.label]
+        return key(input:input,track:fields.joined(separator:"\n"))
+    }
     private func file(_ key:String)->URL?{
         guard key.count==64,key.allSatisfy({$0.isHexDigit}) else{return nil}
         return directory.appendingPathComponent(key+".vtt")
@@ -126,7 +133,58 @@ enum CaptionPlaylistWindow {
     }
 }
 
-enum CaptionFailure:Error { case input,probe,track,unsupported,limit,timeout,process,empty,document,network,cancelled }
+enum CaptionFailure:Error {
+    case input,probe,track,unsupported,limit,timeout,process,empty,document,network,cancelled
+    case metadataParse,metadataUnavailable
+}
+/// Retry is explicit. Never turn a metadata race, wrong track or unknown
+/// timeline into a linear demux; offer that cost only for a missing index.
+enum CaptionStartupIssue:String {
+    enum Retry {case bounded,manualScan,unavailable}
+    case metadata,track,timing,index,format,receiver,interrupted
+    init(_ failure:CaptionFailure?) {
+        switch failure {
+        case .metadataParse,.metadataUnavailable,.probe,.timeout,.process:self = .metadata
+        case .track:self = .track
+        case .input:self = .timing
+        case .unsupported:self = .format
+        case .network:self = .receiver
+        default:self = .index
+        }
+    }
+    var retry:Retry {
+        switch self {
+        case .metadata,.interrupted:return .bounded
+        case .index,.format:return .manualScan
+        case .track,.timing,.receiver:return .unavailable
+        }
+    }
+    var message:String {
+        switch self {
+        case .metadata:return "Non ho potuto leggere i dati della traccia. Riprova: controllerò solo i metadati e l’indice."
+        case .interrupted:return "Preparazione dei sottotitoli interrotta. Riprova: controllerò solo i metadati e l’indice."
+        case .track:return "Non posso confermare la lingua o la traccia completa. Scegli un altro sottotitolo."
+        case .timing:return "Non posso verificare i tempi di questa traccia. Scegli un altro sottotitolo."
+        case .index:return "L’indice non basta per i sottotitoli. Riprova può leggere il file intero e consumare più dati. In alternativa scegli una traccia esterna."
+        case .format:return "Questa traccia non supporta la lettura rapida. Riprova può leggere il file intero e consumare più dati. In alternativa scegli una traccia esterna."
+        case .receiver:return "Il cambio rapido sulla TV non è disponibile. Scegli un’altra traccia."
+        }
+    }
+}
+
+/// FFmpegKit v0.11.2 posts state 2 and return code 0 *before* parsing
+/// and publishing media information. A parser error can then leave state
+/// 3 and the previous 0 return code. This gate is only for metadata jobs;
+/// packet-only probes have their own bounded, unparsed output.
+enum CaptionMetadataGate {
+    enum Action:Equatable {case wait,read,parseFailed,processFailed,expired,unavailable}
+    static func action(state:Int,code:Int64,remaining:TimeInterval)->Action {
+        if state==3 {return code==0 ? .parseFailed:.processFailed}
+        if state==2,code != 0 {return .processFailed}
+        guard remaining.isFinite,remaining>0 else{return state==2 ? .unavailable:.expired}
+        return state==2 ? .read:.wait
+    }
+}
 enum CaptionFormat:String,Codable { case vtt,ass }
 struct CaptionTrack:Equatable {
     let index:Int
@@ -170,6 +228,18 @@ struct CaptionCatalog {
             }
         }
         return Self(tracks:tracks,fonts:fonts)
+    }
+    /// An automatic choice must not move to a similarly named track or treat
+    /// unknown language as a match. VLC ids are not FFmpeg stream indices.
+    func startupTrack(ordinal:Int,track:RDTrack) throws -> CaptionTrack {
+        guard tracks.indices.contains(ordinal),let wanted=CastQualityPolicy.languageID(track.language)
+        else {throw CaptionFailure.track}
+        let actual=tracks[ordinal]
+        guard actual.ordinal==ordinal,CastQualityPolicy.languageID(actual.language)==wanted,
+              actual.isText,CaptionTrack.canonicalCodec(actual.codec)==CaptionTrack.canonicalCodec(track.codec),
+              !SubtitleAutoSync.usableLabel(track.label) || (!actual.isForced && SubtitleAutoSync.usableLabel(actual.title))
+        else {throw CaptionFailure.track}
+        return actual
     }
     func selected(ordinal:Int,vlcID:Int?,language:String,codec:String) throws -> CaptionTrack {
         // A VLC ID can collide with an unrelated FFmpeg stream index.

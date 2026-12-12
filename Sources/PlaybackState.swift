@@ -24,6 +24,11 @@ struct RemoteTextStartup {
     enum Decision {case wait, discard, activate}
     let context:Context
     private(set) var receiverID:Int?
+    // Text eligible for remote delivery is broader than the subset we can
+    // index without walking the movie. MP4 mov_text needs explicit opt-in.
+    static func remoteText(_ media:RDPreparedMedia,key:String)->Bool {
+        key.hasPrefix("vlc_") && media.subtitles.contains{$0.key==key && $0.isRemoteText}
+    }
     static func indexCandidate(_ media:RDPreparedMedia,key:String) -> Bool {
         guard key.hasPrefix("vlc_"),media.directContentType=="video/x-matroska",
               let track=media.subtitles.first(where:{$0.key==key}) else{return false}

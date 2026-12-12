@@ -1,5 +1,59 @@
 import Foundation
 @main struct CaptionModelTests{
+    static func checkStartupIdentity()throws{
+        for label in ["Italiano · SDH","Italiano [Forced]","FORZATI","forzato","forzate","sign","signs",
+                      "Cartelli","Songs","Commentary","Commento","Consign","significato"] {
+            precondition(PlaybackPreferences.partialSubtitle(label) == !SubtitleAutoSync.usableLabel(label))
+        }
+        func vlc(_ language:String="it",_ label:String="Italiano") -> RDTrack {
+            RDTrack(key:"vlc_5",language:language,label:label,codec:"subt")
+        }
+        func track(_ language:String="ita",_ codec:String="subrip",ordinal:Int=0,forced:Bool=false)->CaptionTrack {
+            CaptionTrack(index:ordinal+3,ordinal:ordinal,codec:codec,language:language,title:"",sourceStartTime:0,isForced:forced)
+        }
+        func match(_ tracks:[CaptionTrack],_ requested:RDTrack=vlc())->CaptionTrack? {
+            try? CaptionCatalog(tracks:tracks,fonts:[]).startupTrack(ordinal:0,track:requested)
+        }
+        precondition(match([track()])==track())
+        precondition(match([track("eng"),track(ordinal:1)])==nil)
+        precondition(match([track(ordinal:1)])==nil && match([track("ita","ass")])==nil)
+        precondition(match([track(forced:true)])==nil)
+        precondition(match([track(forced:true)],vlc("it","Forced")) != nil)
+        for language in ["","und","zxx","mul","mis","unknown","-","en","off","unk","xxx"] {
+            precondition(match([track(language)])==nil && match([track()],vlc(language))==nil)
+            precondition(language=="en" || match([track(language)],vlc(language))==nil)
+        }
+        let a=URL(string:"https://example.invalid/a.mkv")!,b=URL(string:"https://example.invalid/b.mkv")!
+        let key=CaptionDocumentCache.startupKey(input:a,downloadID:"a",ordinal:0,track:vlc())
+        precondition(key != CaptionDocumentCache.key(input:a,track:vlc().key))
+        precondition(key != CaptionDocumentCache.startupKey(input:a,downloadID:"b",ordinal:0,track:vlc()))
+        precondition(key != CaptionDocumentCache.startupKey(input:b,downloadID:"a",ordinal:0,track:vlc()))
+        precondition(key != CaptionDocumentCache.startupKey(input:a,downloadID:"a",ordinal:1,track:vlc()))
+        precondition(key != CaptionDocumentCache.startupKey(input:a,downloadID:"a",ordinal:0,track:vlc("en")))
+    }
+    static func checkMetadataGate(){
+        precondition(CaptionStartupIssue.interrupted.retry == .bounded)
+        for error in [CaptionFailure.metadataParse,.metadataUnavailable,.probe,.process,.timeout] {
+            let issue=CaptionStartupIssue(error)
+            precondition(issue.retry == .bounded && !issue.message.contains("file intero"))
+        }
+        for error in [CaptionFailure.track,.input,.network] {
+            precondition(CaptionStartupIssue(error).retry == .unavailable)
+        }
+        for error in [CaptionFailure.document,.unsupported,.limit] {
+            let issue=CaptionStartupIssue(error)
+            precondition(issue.retry == .manualScan && issue.message.contains("file intero"))
+        }
+        // Native completion may precede media-info publication. Re-read only
+        // the same completed session; a parser failure is terminal even with 0.
+        let gate=CaptionMetadataGate.action
+        precondition(gate(0,-1,4) == .wait && gate(1,-1,1) == .wait)
+        precondition(gate(2,0,1) == .read && gate(2,0,0.01) == .read)
+        precondition(gate(2,0,0) == .unavailable && gate(2,0,-0.01) == .unavailable)
+        precondition(gate(3,0,3) == .parseFailed && gate(3,-1,3) == .processFailed)
+        precondition(gate(2,1,1) == .processFailed && gate(1,-1,0) == .expired)
+        precondition(gate(2,0,.nan) == .unavailable)
+    }
     static func checkLandingCues()throws{
         let prior="""
         WEBVTT
@@ -36,6 +90,8 @@ import Foundation
         precondition(WebVTTTimeline.landingCues(early,from:0,to:2.007,delay:-0.6).isEmpty)
     }
     static func main()throws{
+        try checkStartupIdentity()
+        checkMetadataGate()
         try checkLandingCues()
         precondition(CaptionTrack.canonicalCodec("SSA ") == "ass")
         precondition(CaptionTrack.canonicalCodec("srt\0") == "subrip")

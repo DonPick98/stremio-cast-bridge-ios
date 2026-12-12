@@ -49,7 +49,11 @@ enum PlaybackPreferences {
         return language(handoff=="off" ? "en":handoff ?? "en")
     }
     static func partialSubtitle(_ label:String)->Bool {
-        label.range(of:#"\b(forced|signs|songs)\b"#,options:[.regularExpression,.caseInsensitive]) != nil
+        // Same word boundaries and labels as SubtitleAutoSync.usableLabel.
+        // These files also build in separate host targets; parity is tested.
+        let words=label.lowercased().components(separatedBy:CharacterSet.alphanumerics.inverted)
+        return words.contains { ["forced","forzati","forzato","forzate","sign","signs",
+                                  "cartelli","songs","commentary","commento"].contains($0) }
     }
     static func subtitleDetail(_ track:RDTrack)->String? {
         let text=String(track.label.trimmingCharacters(in:.whitespacesAndNewlines).prefix(160))

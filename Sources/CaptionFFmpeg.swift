@@ -20,19 +20,50 @@ import AVFAudio
         else { media_information_session_execute_async(handle,10000) }
     }
     var finished:Bool { guard let handle else { return true }; return [2,3].contains(Int(ffmpeg_kit_session_get_state(handle))) }
-    var successful:Bool { guard let handle else { return false }; return finished && ffmpeg_kit_session_get_return_code(handle) == 0 }
+    var successful:Bool { guard let handle else { return false }; return ffmpeg_kit_session_get_state(handle) == 2 && ffmpeg_kit_session_get_return_code(handle) == 0 }
     func recordFailure(_ phase:String) {
         guard let handle else{return}
         PlaybackDiagnostics.record(.error,["phase":phase,"code":String(ffmpeg_kit_session_get_return_code(handle)),
             "status":String(ffmpeg_kit_session_get_state(handle)),"kind":kind == .probe ? "probe":"ffmpeg"])
     }
-    func information() throws -> Data {
-        guard let handle, successful, let info = media_information_session_get_media_information(handle) else {recordFailure("caption_probe_json");throw CaptionFailure.probe}
-        defer { ffmpeg_kit_handle_release(info) }
-        guard let pointer = media_information_get_all_properties_json(info) else {recordFailure("caption_probe_properties");throw CaptionFailure.probe}
-        defer { ffmpeg_kit_free(pointer) }
-        let count = strnlen(pointer,2_097_153); guard count <= 2_097_152 else { throw CaptionFailure.limit }
-        return Data(bytes:pointer,count:count)
+    func information(seconds:Double) async throws -> Data {
+        guard kind == .probe,seconds.isFinite,seconds>0 else{throw CaptionFailure.input}
+        let deadline=ProcessInfo.processInfo.systemUptime+seconds
+        var retry:TimeInterval=0.01
+        while true {
+            try Task.checkCancellation()
+            guard let handle else{throw CancellationError()}
+            let remaining=deadline-ProcessInfo.processInfo.systemUptime
+            let state=Int(ffmpeg_kit_session_get_state(handle))
+            let code=state==2 || state==3 ? ffmpeg_kit_session_get_return_code(handle):-1
+            var delay:TimeInterval=0.05
+            switch CaptionMetadataGate.action(state:state,code:code,remaining:remaining) {
+            case .processFailed:recordFailure("caption_probe_exit");throw CaptionFailure.process
+            case .parseFailed:recordFailure("caption_metadata_parse");throw CaptionFailure.metadataParse
+            case .expired:recordFailure("caption_probe_timeout");throw CaptionFailure.timeout
+            case .unavailable:recordFailure("caption_metadata_unavailable");throw CaptionFailure.metadataUnavailable
+            case .wait:break
+            case .read:
+                // Same handle, same deadline, no second network request. The
+                // C wrapper's get_output returns logs, not a pure JSON buffer.
+                if let info=media_information_session_get_media_information(handle) {
+                    defer {ffmpeg_kit_handle_release(info)}
+                    guard let pointer=media_information_get_all_properties_json(info) else {
+                        recordFailure("caption_probe_properties");throw CaptionFailure.metadataParse
+                    }
+                    defer {ffmpeg_kit_free(pointer)}
+                    let count=strnlen(pointer,2_097_153)
+                    guard count<=2_097_152 else{throw CaptionFailure.limit}
+                    guard count>0,successful else{throw CaptionFailure.metadataParse}
+                    try Task.checkCancellation()
+                    guard ProcessInfo.processInfo.systemUptime<deadline else{throw CaptionFailure.metadataUnavailable}
+                    if retry>0.01 {PlaybackDiagnostics.record(.tracks,["phase":"caption_metadata_ready_after_exit"])}
+                    return Data(bytes:pointer,count:count)
+                }
+                delay=retry;retry=min(0.1,retry*2)
+            }
+            try await Task.sleep(nanoseconds:UInt64(min(delay,remaining)*1_000_000_000))
+        }
     }
     func probeOutput() throws -> Data {
         guard let handle,successful,let pointer=ffmpeg_kit_session_get_output(handle) else{throw CaptionFailure.probe}
@@ -126,8 +157,8 @@ import AVFAudio
             let process=try CaptionProcess(CaptionArguments.catalog(input:input,headerOnly:headerOnly),kind:.probe)
             defer{process.stop()}
             do {
-                try await process.wait(seconds:12)
-                let catalog=try CaptionCatalog.parse(process.information())
+                let metadata=try await process.information(seconds:12)
+                let catalog=try CaptionCatalog.parse(metadata)
                 if headerOnly && catalog.tracks.isEmpty{continue}
                 PlaybackDiagnostics.record(.tracks,["phase":"caption_catalog","kind":headerOnly ? "header":"analyzed","tracks":String(catalog.tracks.count)])
                 return catalog
@@ -155,24 +186,35 @@ import AVFAudio
         if let index = args.firstIndex(of:"-analyzeduration") { args[index+1] = "800000" }
         let probe = try CaptionProcess(args,kind:.probe)
         defer { probe.stop() }
-        try await probe.wait(seconds:4)
-        let metadata=try probe.information()
+        let metadata=try await probe.information(seconds:4)
         if !autoSync {
             guard let object=try JSONSerialization.jsonObject(with:metadata) as? [String:Any],
                   let format=object["format"] as? [String:Any],let name=format["format_name"] as? String,
                   name.split(separator:",").contains("matroska") else {throw CaptionFailure.unsupported}
         }
         let catalog = try CaptionCatalog.parse(metadata)
-        let selected = try catalog.selected(ordinal:ordinal,vlcID:Int(track.key.dropFirst(4)),
-                                            language:track.language,codec:track.codec)
+        let selected:CaptionTrack
+        if autoSync {
+            selected=try catalog.selected(ordinal:ordinal,vlcID:Int(track.key.dropFirst(4)),
+                                          language:track.language,codec:track.codec)
+        } else {
+            selected=try catalog.startupTrack(ordinal:ordinal,track:track)
+        }
         // The indexed reader exposes container time, not an arbitrary non-zero
         // origin. Leave the current playback untouched if it cannot be verified.
         guard let origin = selected.sourceStartTime, abs(origin)<0.05,
               ["subrip","ass","ssa"].contains(selected.codec),
               !autoSync || (!selected.isForced && SubtitleAutoSync.usableLabel(selected.title)) else { throw CaptionFailure.input }
         try Task.checkCancellation()
-        let result = try await IndexedCaptionExtraction.extract(input:input,ordinal:selected.ordinal,
-            language:selected.language,format:selected.isASS ? "ass":"vtt",byteLimit:8_388_608,timeLimit:autoSync ? 8:12)
+        let result:IndexedCaptionExtraction.Output
+        do {
+            result=try await IndexedCaptionExtraction.extract(input:input,ordinal:selected.ordinal,
+                language:selected.language,format:selected.isASS ? "ass":"vtt",byteLimit:8_388_608,timeLimit:autoSync ? 8:12)
+        } catch where IndexedCaptionExtraction.failureCode(error)=="track" {
+            // The MKV index disagrees with the metadata. Scanning the movie
+            // cannot prove that the selected language is the requested one.
+            throw CaptionFailure.track
+        }
         if !autoSync {
             PlaybackDiagnostics.record(.tracks,["phase":"caption_index_ready","bytes":String(result.bytes),
                                                "request":String(result.requests),"tracks":String(result.frames)])
@@ -194,9 +236,9 @@ import AVFAudio
         let owner="cadence-"+UUID().uuidString
         CastAudioSession.shared.acquire(owner);defer{CastAudioSession.shared.release(owner)}
         let process=try CaptionProcess(args,kind:.probe);defer{process.stop()}
-        try await process.wait(seconds:8)
+        let metadata=try await process.information(seconds:8)
         try Task.checkCancellation()
-        return VideoCadenceProbe.parse(try process.information(),codec:codec,width:width,height:height)
+        return VideoCadenceProbe.parse(metadata,codec:codec,width:width,height:height)
     }
     /// A standard Cast text track must be a complete document. Never serve a
     /// ninety-second extraction window as if it covered the whole movie.

@@ -66,6 +66,15 @@ import Foundation
         precondition(RemoteTextStartup.indexCandidate(indexed,key:"vlc_4"))
         for key in ["external","embedded","none","vlc_0"] {precondition(!RemoteTextStartup.indexCandidate(indexed,key:key))}
         precondition(!RemoteTextStartup.indexCandidate(single,key:"vlc_4"))
+        precondition(RemoteTextStartup.remoteText(indexed,key:"vlc_4"))
+        for codec in ["mov_text","tx3g","webvtt","ttml","pgs","dvd_subtitle"] {
+            let t=RDTrack(key:"vlc_3",language:"it",label:"Italiano",codec:codec)
+            let mp4=RDPreparedMedia.native(audio:[a],subtitles:[t],defaultAudio:a.key,url:single.directURL,
+                contentType:"video/mp4",direct:false,videoConversion:false,description:"fixture",duration:300)
+            precondition(!RemoteTextStartup.indexCandidate(mp4,key:t.key))
+            precondition(RemoteTextStartup.remoteText(mp4,key:t.key)==t.isRemoteText)
+            precondition(!RemoteTextStartup.remoteText(mp4,key:"external"))
+        }
         let endpoint=URL(string:"http://example.invalid/slot.vtt")!
         precondition(RemoteTextStartup.registered(slots:[71001:endpoint],loaded:[71001:endpoint]))
         precondition(!RemoteTextStartup.registered(slots:[:],loaded:[:]))

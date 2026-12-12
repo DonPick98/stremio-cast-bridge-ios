@@ -67,6 +67,13 @@ import Foundation
         precondition(SubtitleCatalog.sourceURL([fr],language:"off",fallback:fr.url,fallbackLanguage:"fr")==nil)
         precondition(SubtitleLanguage.code("English")=="en")
         precondition(SubtitleCatalog.sourceURL([],language:"en",fallback:wrong.url,fallbackLanguage:nil)==wrong.url)
+        precondition(SubtitleCatalog.sourceURL([],language:"en",fallback:wrong.url,fallbackLanguage:nil,automatic:true)==nil)
+        precondition(SubtitleCatalog.sourceURL([wrong],language:"en",fallback:fr.url,fallbackLanguage:nil,automatic:true)==wrong.url)
+        precondition(SubtitleCatalog.sourceURL([],language:"en",fallback:wrong.url,fallbackLanguage:"eng",automatic:true)==wrong.url)
+        precondition(SubtitleCatalog.sourceURL([],language:"en",fallback:fr.url,fallbackLanguage:"fra",automatic:true)==nil)
+        for label in ["und","off","unknown","unk","mul","xxx","auto","mis","zxx",""] {
+            precondition(SubtitleCatalog.sourceURL([],language:label,fallback:wrong.url,fallbackLanguage:label,automatic:true)==nil)
+        }
         print("Subtitle catalogue, exact episode ranking, transport, hash, encodings, SRT/ASS and timing-window tests passed")
     }
 }

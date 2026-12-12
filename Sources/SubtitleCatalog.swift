@@ -59,13 +59,17 @@ enum SubtitleCatalogError:LocalizedError {
 }
 
 enum SubtitleCatalog {
-    static func sourceURL(_ subtitles:[OnlineSubtitle],language:String,fallback:URL?,fallbackLanguage:String?) -> URL? {
+    static func sourceURL(_ subtitles:[OnlineSubtitle],language:String,fallback:URL?,fallbackLanguage:String?,automatic:Bool=false) -> URL? {
         let wanted=SubtitleLanguage.code(language)
         guard !["none","off","und", ""].contains(wanted) else{return nil}
+        if automatic,["auto","unk","unknown","xxx","mis","mul","zxx"].contains(wanted) {return nil}
         for subtitle in subtitles where SubtitleLanguage.code(subtitle.lang)==wanted {
             if let url=OnlineSubtitle.safeURL(subtitle.url){return url}
         }
-        guard let fallback,SubtitleLanguage.code(fallbackLanguage ?? "en")==wanted else{return nil}
+        // A legacy manual handoff may omit the language. This is not
+        // evidence of English for an automatic selection.
+        guard let fallback,let label=fallbackLanguage ?? (automatic ? nil:"en"),
+              SubtitleLanguage.code(label)==wanted else{return nil}
         return OnlineSubtitle.safeURL(fallback)
     }
     static func requestURL(type:String,id:String,filename:String?,size:Int64?,hash:String?) throws -> URL {

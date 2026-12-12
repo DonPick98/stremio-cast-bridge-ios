@@ -1033,7 +1033,9 @@ private struct TrackOptionsView: View {
                         if cast.subtitleDownloadBusy { HStack { ProgressView(); Text(cast.subtitlePreparation).font(.footnote) } }
                         if let issue = cast.subtitleIssue {
                             Text(issue).font(.footnote).foregroundStyle(.orange)
-                            Button("Riprova sottotitoli"){cast.retryIndependentCaptions()}
+                            if cast.canRetryCaptionIssue {
+                                Button("Riprova sottotitoli"){cast.retryIndependentCaptions()}
+                            }
                         }
                         if cast.canTrySeparateText {
                             Button { cast.trySeparateText() } label: {
@@ -1538,9 +1540,9 @@ private struct SubtitleBrowserView:View {
                 }
                 Section {
                     if cast.subtitleSearchBusy { HStack { ProgressView(); Text("Cerco le versioni disponibili…") } }
-                    if let issue = cast.subtitleIssue { Text(issue).font(.footnote).foregroundStyle(.orange) }
+                    if let issue = cast.subtitleBrowserIssue { Text(issue).font(.footnote).foregroundStyle(.orange) }
                     ForEach(visible(cast.onlineSubtitles)) { subtitleRow($0) }
-                    if !cast.subtitleSearchBusy && visible(cast.onlineSubtitles).isEmpty { Text("Nessuna versione in questa lingua. Prova un’altra lingua o aggiorna l’elenco.").font(.footnote).foregroundStyle(.secondary) }
+                    if !cast.subtitleSearchBusy && cast.subtitleBrowserIssue == nil && visible(cast.onlineSubtitles).isEmpty { Text("Nessuna versione in questa lingua. Prova un’altra lingua o aggiorna l’elenco.").font(.footnote).foregroundStyle(.secondary) }
                 } header: { Text("OpenSubtitles") } footer: { Text("Lo stesso add-on ufficiale usato da Stremio. Controlla il nome della versione; edizioni diverse possono avere tempi diversi.") }
             }.navigationTitle("Scegli sottotitoli").navigationBarTitleDisplayMode(.inline)
                 .searchable(text:$query,prompt:"Cerca versione o gruppo")
@@ -1564,7 +1566,7 @@ private struct SubtitleBrowserView:View {
                     autoNotice = nil
                 }
                 .onChange(of:cast.selectedOnlineSubtitleID) { id in if let chosenID, id == chosenID { dismiss() } }
-                .onChange(of:cast.subtitleDownloadBusy) { active in if !active, chosenID != nil, cast.selectedOnlineSubtitleID == chosenID, cast.subtitleIssue == nil { dismiss() } }
+                .onChange(of:cast.subtitleDownloadBusy) { active in if !active, chosenID != nil, cast.selectedOnlineSubtitleID == chosenID, cast.subtitleBrowserIssue == nil { dismiss() } }
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
     }
     @MainActor private func runAutoSync() async {
