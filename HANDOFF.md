@@ -1,3 +1,7 @@
+# 0.8.25 (86) · FT-007 / CB-011 · fix/castbridge-reliability-75
+
+Base 85 3ad81ba6. Chromecast senza telecomando. Profilo prudente per nome generico, H.264 High 4.1 a 1080p30 o 720p60, profili distinti per terza generazione e Ultra. Priorità al diretto, poi Real-Debrid automaticamente su sorgenti e tracce compatibili senza dipendere da preferenze precedenti. Comandi per singolo film e lingua mantenuti. Telecomando automatico se autorizzato da iOS. Nessuna richiesta di elaborazione prolungata, restano le attività UIKit brevi. Test di instradamento, profili, mancato secondo tentativo e compatibilità generica errata. Da verificare su iPhone e Chromecast reale dopo blocco e cambio tracce.
+
 # 0.8.24 (85) · FT-007 · fix/castbridge-reliability-75
 
 Base 84 5a6c566b. Avvio Real-Debrid facoltativo quando la TV non può leggere il video direttamente. Cambio audio con piano temporaneo per account e file, URL verificato prima del LOAD. Sul ricevitore standard si dichiarano sei URL WebVTT monouso. Ogni lingua e sincronizzazione viene elaborata su richiesta. Nessun riuso di URL già richiesti dalla TV per un altro documento. Esaurimento o incompatibilità consentono il percorso precedente. Test di rete loopback e resolver simulato. Verificare su TV reale tracce esterne e incorporate, ritorno a una lingua precedente, cambio audio da pausa e sotto blocco, tempi e consumi.

@@ -4,7 +4,6 @@ import MediaPlayer
 import UIKit
 import AVFAudio
 import MobileVLCKit
-import BackgroundTasks
 
 /// Finite UIKit assertion. Expiration always ends the assertion immediately;
 /// cancellation work may finish asynchronously without risking a watchdog kill.
@@ -25,110 +24,6 @@ import BackgroundTasks
     func end() {
         let id=identifier;identifier = .invalid
         if id != .invalid {UIApplication.shared.endBackgroundTask(id)}
-    }
-}
-
-/// A user-started, finite video delivery job. iOS 26+ owns the execution
-/// assertion; audio ownership alone is not a hardware-encoder assertion.
-/// No GPU entitlement is requested by the sideload build. VideoToolbox can
-/// still invalidate its own session and must retain the bounded recovery path.
-@MainActor final class CastBackgroundProcessing {
-    private var state=BackgroundPlaybackWork()
-    private var identifier:String?
-    private var baseIdentifier:String?
-    private var task:BGTask?
-    private var onExpiration:(()->Void)?
-    private var registered=false
-    private var available=false
-    private var attempted=false
-    private var lastProgressAt:TimeInterval?
-    var active:Bool {state.active}
-    func register() {
-        guard !registered else{return};registered=true
-        guard #available(iOS 26.0,*),let bundle=Bundle.main.bundleIdentifier else{return}
-        let id=bundle+".caststream"
-        let permitted=Bundle.main.object(forInfoDictionaryKey:"BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
-        guard permitted.contains(where:{$0==id || ($0.hasSuffix(".*") && id.hasPrefix(String($0.dropLast())))}) else {
-            PlaybackDiagnostics.record(.app,["phase":"continued_unavailable","code":"bundle_mismatch"]);return
-        }
-        baseIdentifier=id
-        available=true
-    }
-    func begin(duration:Double,position:Double,onExpiration:@escaping ()->Void) {
-        if state.active {rebase(duration:duration,position:position);return}
-        guard !state.active,!attempted else{return}
-        // Respect the choice for the entire local job, including rejoin.
-        guard UserDefaults.standard.bool(forKey:"cast.background.extended") else {
-            attempted=true
-            PlaybackDiagnostics.record(.app,["phase":"continued_disabled"])
-            return
-        }
-        // No deferred queue or automatic resubmission after system cancellation.
-        guard #available(iOS 26.0,*),UIApplication.shared.applicationState == .active else{return}
-        register();attempted=true
-        guard available,let base=baseIdentifier,state.begin(duration:duration,position:position) else{return}
-        let id=base+"."+UUID().uuidString
-        identifier=id;self.onExpiration=onExpiration
-        let accepted=BGTaskScheduler.shared.register(forTaskWithIdentifier:id,using:.main) { [weak self] delivered in
-            Task { @MainActor [weak self] in
-                guard let self,let continued=delivered as? BGContinuedProcessingTask,
-                      self.identifier==id,self.state.active,self.task==nil else {delivered.setTaskCompleted(success:false);return}
-                self.task=continued
-                continued.expirationHandler={ [weak self,weak continued] in
-                    Task { @MainActor [weak self,weak continued] in
-                        guard let self,let continued,self.task === continued else{return}
-                        let handler=self.onExpiration
-                        self.recordSnapshot(phase:"continued_expired")
-                        self.finish(success:false)
-                        handler?()
-                    }
-                }
-                self.applyProgress()
-                PlaybackDiagnostics.record(.app,["phase":"continued_active"])
-            }
-        }
-        guard accepted else {
-            state.finish();self.onExpiration=nil
-            PlaybackDiagnostics.record(.app,["phase":"continued_unavailable","code":"registration"]);return
-        }
-        let request=BGContinuedProcessingTaskRequest(identifier:id,title:"Trasmissione al Chromecast",subtitle:"Preparazione e invio del video")
-        request.strategy = .fail
-        do {
-            try BGTaskScheduler.shared.submit(request)
-            PlaybackDiagnostics.record(.app,["phase":"continued_submitted"])
-        } catch {
-            state.finish();self.onExpiration=nil
-            let e=error as NSError
-            PlaybackDiagnostics.record(.app,["phase":"continued_unavailable","code":String(e.code)])
-        }
-    }
-    func update(position:Double?) {
-        let before=state.completed
-        state.update(position:position)
-        if state.completed>before {lastProgressAt=ProcessInfo.processInfo.systemUptime}
-        applyProgress()
-    }
-    func rebase(duration:Double,position:Double) {
-        state.rebase(duration:duration,position:position);applyProgress()
-        recordSnapshot(phase:"continued_rebase")
-    }
-    func recordSnapshot(phase:String="continued_progress") {
-        guard state.active else{return}
-        PlaybackDiagnostics.record(.app,["phase":phase,"completed":String(state.completed),"total":String(state.total),
-            "seconds":lastProgressAt.map{PlaybackDiagnostics.number(max(0,ProcessInfo.processInfo.systemUptime-$0))} ?? "unknown"])
-    }
-    private func applyProgress() {
-        guard #available(iOS 26.0,*),let task=task as? BGContinuedProcessingTask else{return}
-        if task.progress.totalUnitCount != state.total { task.progress.totalUnitCount=state.total }
-        if task.progress.completedUnitCount != state.completed { task.progress.completedUnitCount=state.completed }
-    }
-    func finish(success:Bool=false) {
-        let current=task;task=nil;onExpiration=nil;state.finish();lastProgressAt=nil
-        if let identifier {BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:identifier)}
-        identifier=nil
-        current?.expirationHandler=nil;current?.setTaskCompleted(success:success)
-        // A new source or explicit retry may make a new foreground request.
-        attempted=false
     }
 }
 
@@ -239,7 +134,7 @@ import BackgroundTasks
 }
 
 /// The system media card provides the draggable Lock Screen/Control Center
-/// scrubber. It is the only playback surface on the Lock Screen.
+/// scrubber alongside the interactive remote.
 @MainActor final class LockScreenPlayback {
     private var appliedSeekStep=PlaybackPreferences.seekStep()
     var handler: ((String) async -> Bool)?
@@ -344,7 +239,7 @@ import BackgroundTasks
 }
 
 
-/// Optional interactive surface for receivers that run independently of iOS.
+/// Interactive surface for receivers that run independently of iOS.
 /// The system animates the clock without a per-second activity update.
 @MainActor private final class CastPlaybackPanel {
     typealias State=CastActivityAttributes.ContentState
@@ -354,7 +249,7 @@ import BackgroundTasks
     private var publishing:Task<Void,Never>?
     func publish(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,step:Int) {
         guard #available(iOS 17.0,*) else{return}
-        guard UserDefaults.standard.bool(forKey:"cast.controls.panel"),ActivityAuthorizationInfo().areActivitiesEnabled else {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             if current != nil || !Activity<CastActivityAttributes>.activities.isEmpty {end()}
             dismissed=false
             return
@@ -400,8 +295,7 @@ import BackgroundTasks
     }
 }
 
-/// Retire only our own playback activities. The independent
-/// BGContinuedProcessingTask progress UI belongs to iOS and is not dismissed.
+/// End only Cast Bridge playback activities.
 @MainActor enum LegacyPlaybackActivities {
     static func retire() {
         for activity in Activity<CastActivityAttributes>.activities {

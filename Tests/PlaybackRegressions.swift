@@ -5,6 +5,13 @@ import Foundation
         let a=RDTrack(key:"vlc_2",language:"it",label:"IT",codec:"aac",channels:2)
         let b=RDTrack(key:"vlc_3",language:"en",label:"EN",codec:"opus",channels:2)
         let google=CastReceiverVideoProfile.googleTV
+        let classic=CastReceiverVideoProfile(modelName:"Chromecast")
+        precondition(classic == .classic && CastReceiverVideoProfile(modelName:nil) == .classic)
+        precondition(classic.canCopy(VideoFormat(codec:"h264",width:1280,height:720,frameRate:60,profile:100,level:41)))
+        precondition(!classic.canCopy(VideoFormat(codec:"h264",width:1920,height:720,frameRate:60,profile:100,level:41)))
+        precondition(classic.canCopy(VideoFormat(codec:"h264",width:1920,height:1080,frameRate:30,profile:100,level:41)))
+        let level42=VideoFormat(codec:"h264",width:1920,height:1080,frameRate:30,profile:100,level:42)
+        precondition(!classic.canCopy(level42) && CastReceiverVideoProfile.thirdGeneration.canCopy(level42))
         func fixture(_ type:String,_ tracks:[RDTrack],_ codec:String)->RDPreparedMedia {
             var item=RDPreparedMedia.native(audio:tracks,subtitles:[RDTrack(key:"vlc_4",language:"it",label:"IT",codec:"subt")],
                 defaultAudio:tracks[0].key,url:URL(string:"https://example.invalid/test")!,contentType:type,
@@ -16,6 +23,16 @@ import Foundation
         let single=fixture("video/mp4",[a],"h264")
         let multi=fixture("video/mp4",[a,b],"h264")
         precondition(google.supportsOriginal(single,audioKey:a.key,modelName:nil))
+        precondition(classic.supportsOriginal(single,audioKey:a.key,modelName:"Chromecast"))
+        let misleading=RDPreparedMedia.native(audio:[a],subtitles:[],defaultAudio:a.key,url:single.directURL,contentType:"video/mp4",direct:true,videoConversion:false,description:"level42",duration:300,video:level42)
+        precondition(!classic.supportsOriginal(misleading,audioKey:a.key,modelName:"Chromecast"))
+        precondition(!CastQualityPolicy.shouldTryRemote(media:single,audio:a.key,subtitle:"none",direct:true,alreadyAttempted:false))
+        precondition(CastQualityPolicy.shouldTryRemote(media:multi,audio:b.key,subtitle:"vlc_4",direct:false,alreadyAttempted:false))
+        precondition(!CastQualityPolicy.shouldTryRemote(media:multi,audio:b.key,subtitle:"vlc_4",direct:false,alreadyAttempted:true))
+        precondition(!CastQualityPolicy.shouldTryRemote(media:multi,audio:b.key,subtitle:"vlc_404",direct:false,alreadyAttempted:false))
+        var noRemote=multi
+        noRemote.downloadID=nil
+        precondition(!CastQualityPolicy.shouldTryRemote(media:noRemote,audio:a.key,subtitle:"none",direct:false,alreadyAttempted:false))
         precondition(!google.supportsOriginal(multi,audioKey:a.key,modelName:nil))
         precondition(!google.supportsOriginal(single,audioKey:b.key,modelName:nil))
         let web=fixture("video/webm",[b],"vp90")

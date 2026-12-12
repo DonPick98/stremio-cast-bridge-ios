@@ -156,6 +156,9 @@ enum CastQualityPolicy {
         guard let track=media.subtitles.first(where:{$0.key==subtitle}) else {return false}
         return track.isRemoteText
     }
+    static func shouldTryRemote(media:RDPreparedMedia,audio:String,subtitle:String,direct:Bool,alreadyAttempted:Bool)->Bool {
+        !direct && !alreadyAttempted && canOfferRemote(media:media,audio:audio,subtitle:subtitle)
+    }
     static func canSendRemote(subtitle:String,registeredID:Int?,independent:Bool)->Bool {
         if subtitle=="none" {return true}
         return independent || (["embedded","external"].contains(subtitle) && registeredID != nil)
@@ -192,6 +195,11 @@ enum CastReceiverVideoProfile: String {
             return video.isH264 && video.profile <= 100 && video.level <= 42 &&
                 video.isWithin(width:1920,height:1080,fps:60)
         }
+        if self == .classic {
+            let maxFPS:Double = video.width<=1280 && video.height<=720 ? 60:30
+            return video.isH264 && video.level<=41 && video.profile<=100 &&
+                video.isWithin(width:1920,height:1080,fps:maxFPS)
+        }
         return !video.requiresConversion
     }
 
@@ -200,7 +208,12 @@ enum CastReceiverVideoProfile: String {
     func supportsOriginal(_ media:RDPreparedMedia, audioKey:String, modelName:String?) -> Bool {
         guard media.audio.count == 1, let audio=media.audio.first, audio.key==audioKey,
               media.defaultAudioKey==audioKey else { return false }
-        if canLoadDirect(media,audioKey:audioKey) || (media.directContentType=="video/mp4" && media.directCompatible && audio.canCopyForCast) { return true }
+        if canLoadDirect(media,audioKey:audioKey) {return true}
+        if media.directContentType=="video/mp4",media.directCompatible,audio.canCopyForCast {
+            // A generic compatibility flag cannot override known receiver limits.
+            if let video=media.video,self == .classic || self == .thirdGeneration {return canCopy(video)}
+            return true
+        }
         guard let video=media.video,video.width>0,video.height>0,video.frameRate>0,
               (1...2).contains(audio.channels ?? 0) else {return false}
         let codec=video.codec.lowercased()

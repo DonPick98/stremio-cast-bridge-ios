@@ -547,6 +547,7 @@ import Network
         cancelRemotePreparation()
         trackApplyTask?.cancel();trackApplyTask=nil;trackChangePending=false
         activeRemoteURL=nil
+        triedPreferredRemote=true
         forceLocalPlayback=false;conversionApproved=false
         playbackIssue=nil
         startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
@@ -722,7 +723,6 @@ import Network
     var deviceName: String { castSession?.device.friendlyName ?? lastDevice?.friendlyName ?? "Chromecast" }
 
     private var backgroundServiceStopped=false
-    private let backgroundProcessing=CastBackgroundProcessing()
     override init() {
         super.init()
         bufferingPathMonitor.pathUpdateHandler={ [weak self] path in
@@ -734,8 +734,6 @@ import Network
             }
         }
         bufferingPathMonitor.start(queue:DispatchQueue(label:"app.castbridge.buffering-path",qos:.utility))
-        backgroundProcessing.register()
-        if !UserDefaults.standard.bool(forKey:"cast.controls.panel") {LegacyPlaybackActivities.retire()}
         independentCaptions.onStatus={ [weak self] busy,issue in
             self?.subtitleDownloadBusy=busy
             self?.subtitleIssue=issue
@@ -808,7 +806,6 @@ import Network
 
     private func recordEnergySnapshot() {
         samplePlaybackEnergy()
-        backgroundProcessing.recordSnapshot()
         if let prepared {
             let video=prepared.video
             let audio=prepared.audio.first(where:{$0.key==selectedAudio})
@@ -856,12 +853,6 @@ import Network
         UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic:report]],options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(3600)])
     }
     func refreshConnection(retryImmediately: Bool = false) {
-        // A handoff/permission alert can start preparation while inactive.
-        // Declare the ongoing finite job once foreground becomes available;
-        // never recreate a job expired/cancelled by the system or the user.
-        if !backgroundServiceStopped,wantsPlayback,(localProcessing || checkingStream),!backgroundProcessing.active,let prepared {
-            backgroundProcessing.begin(duration:prepared.duration,position:timeline.target ?? lastConfirmedPosition ?? lastGoodPosition){[weak self] in self?.backgroundProcessingExpired()}
-        }
         independentCaptions.attach(castSession)
         let manager = GCKCastContext.sharedInstance().sessionManager
         if !listenersAttached { manager.add(self); listenersAttached = true }
@@ -1058,7 +1049,7 @@ import Network
             if confirmed && timeline.queuedTarget == nil {
                 lastGoodPosition = observed
                 let actual=status.streamPosition+streamOffset
-                if actual.isFinite,actual >= 0 { lastConfirmedPosition=actual;backgroundProcessing.update(position:actual) }
+                if actual.isFinite,actual >= 0 { lastConfirmedPosition=actual }
                 let now = Date()
                 if observed > 0, now.timeIntervalSince(lastPositionSave) >= 10 {
                     persistPosition(observed,now:now)
@@ -1163,7 +1154,6 @@ import Network
         playbackEnergy.end()
         PlaybackDiagnostics.record(.load,["phase":"finished","position":PlaybackDiagnostics.number(lastConfirmedPosition ?? lastGoodPosition)])
         syncStremioProgress(completed:true,force:true)
-        backgroundProcessing.finish(success:true)
         let continueSeries=(UserDefaults.standard.object(forKey:"cast.series.autoplay") as? Bool ?? true) && (SeriesNavigation.autoplayNext(orderedEpisodes,current:currentEpisodeID) != nil)
         directCaptureTask?.cancel();directCaptureKey=nil;CastDirectControl.clear()
         stopCaptionDelivery();wantsPlayback=false;lockScreen.clear(reason:"finished")
@@ -1491,9 +1481,9 @@ import Network
                                             "copyAudio":String(prepared.audio.first(where:{$0.key==audio})?.canCopyForCast == true),
                                             "codec":prepared.video?.codec ?? "unknown"])
         let needsLocal = hlsTrack != nil || DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:mediaCORS[prepared.directURL])
-        if needsLocal,!direct,!hasLoaded,!triedPreferredRemote,!remoteConverted,!forceLocalPlayback,
-           !conversionApproved,!awaitingQualityChoice,requestedPosition==nil,recovery.attempts==0,
-           canOfferRemote,UserDefaults.standard.bool(forKey:"cast.remote.prefer") {
+        if needsLocal,!hasLoaded,!remoteConverted,!forceLocalPlayback,
+           !conversionApproved,!awaitingQualityChoice,requested==nil,recovery.attempts==0,
+           CastQualityPolicy.shouldTryRemote(media:prepared,audio:audio,subtitle:subtitle,direct:direct,alreadyAttempted:triedPreferredRemote) {
             triedPreferredRemote=true
             prepareRemotePlayback(reusing:nil,automatic:true)
             if remotePreparing {return}
@@ -1536,9 +1526,6 @@ import Network
         }
         guard let host = castSession?.device.ipAddress, CastWire.localIPv4(host) else { playbackIssue = EmbeddedMediaError.address.localizedDescription; return }
         let start = requested ?? timeline.target ?? lastGoodPosition
-        backgroundProcessing.begin(duration:prepared.duration,position:start) { [weak self] in
-            self?.backgroundProcessingExpired()
-        }
         let sourceToken = sourceRequests.generation
         let previousRequests=streamRequests,previousTimeline=timeline
         let previousLoaded=hasLoaded && ownsCurrentMedia
@@ -1735,7 +1722,6 @@ import Network
                         }
                         if engine.offset != start {
                             self.timeline.begin(at:engine.offset)
-                            self.backgroundProcessing.rebase(duration:prepared.duration,position:engine.offset)
                         }
                         self.lastGoodPosition = engine.offset; self.position = engine.offset
                         self.checkingStream = false; self.loading = false
@@ -1770,7 +1756,6 @@ import Network
                 // Restore the generation and timeline as well as the UI, or
                 // old receiver updates and the next selection remain blocked.
                 if previousLoaded,previousEngine?.failed != true,self.ownsCurrentMedia {
-                    self.backgroundProcessing.rebase(duration:prepared.duration,position:self.lastConfirmedPosition ?? self.streamOffset)
                     let latestChoiceChanged=self.selectedAudio != audio || self.selectedSubtitle != subtitle
                     self.streamRequests=previousRequests;self.timeline=self.timeline.restoring(previousTimeline)
                     self.hasLoaded=true;self.processingDetail=previousDetail;self.localFallbackLevel=previousFallback
@@ -1796,12 +1781,10 @@ import Network
                 self.timeline.cancelActive();self.loadedStreamGeneration=nil;self.progress.reset()
                 self.hasLoaded = false
                 if blockedConversion {
-                    self.backgroundProcessing.finish()
                     self.askForConversion()
                     return
                 }
                 if missingDocument {
-                    self.backgroundProcessing.finish()
                     self.subtitleIssue="Non riesco a leggere la traccia selezionata. Riprova o scegli un’altra traccia."
                     self.subtitlePlaybackWarning=self.subtitleIssue
                     self.playbackIssue=self.subtitleIssue
@@ -1809,7 +1792,6 @@ import Network
                     return
                 }
                 if self.advanceAutoplaySource(){return}
-                self.backgroundProcessing.finish()
                 self.processingDetail = "Flusso non disponibile"
                 self.playbackIssue = (error as? EmbeddedMediaError)?.localizedDescription ?? "Il motore integrato non ha preparato questa sorgente."
                 self.message = "Preparazione del flusso non riuscita."
@@ -3110,7 +3092,6 @@ import Network
         message="Premi Riproduci per riprendere dal punto conservato."
     }
     private func stopLocalProcessing() {
-        backgroundProcessing.finish()
         nativeEngine?.stop(); nativeEngine = nil; nativeEngineGeneration=nil; nativeSelection = nil
         localProcessing = false; CastActivityCommands.usesLocalStream = false
     }

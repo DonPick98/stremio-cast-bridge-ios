@@ -327,7 +327,6 @@ struct ContentView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if !cast.canOfferRemote {
-                Text("Dai prossimi video, mantieni il file originale quando la TV lo legge direttamente. Altrimenti, con questa opzione attiva, prova prima la conversione sul server.")
                 Text(cast.remoteOptionHint)
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -469,14 +468,13 @@ private struct TrackSelectionSheet:View,Equatable {
 }
 
 private struct DeliveryOptions:View {
-    @AppStorage("cast.remote.prefer") private var preferRemote=false
     @EnvironmentObject private var cast:CastController
     @Environment(\.dismiss) private var dismiss
     var body:some View {
         Section {
             Label(cast.deliveryLabel,systemImage:cast.localProcessing ? "iphone":"play.tv")
                 .font(.subheadline)
-            Toggle("Preferisci Real-Debrid",isOn:$preferRemote)
+            Text("Riproduzione automatica").font(.footnote).foregroundStyle(.secondary)
             if cast.remoteConverted {
                 Button {
                     cast.useOriginalSource()
@@ -494,6 +492,7 @@ private struct DeliveryOptions:View {
             Text("Riproduzione video")
         } footer: {
             VStack(alignment:.leading,spacing:6) {
+                Text("Cast Bridge invia il file originale se la TV può riprodurlo direttamente. Altrimenti prova Real-Debrid con le tracce selezionate.")
                 Text(cast.remoteOptionHint)
                 if (cast.prepared?.audio.count ?? 0)>1 && cast.canOfferRemote {
                     Text("Prima del cambio verifico la lingua e la playlist. Puoi cambiare audio anche durante il film.")
@@ -1247,15 +1246,11 @@ private struct AutomaticUpdatePrompt:View {
 }
 
 private struct AppPreferencesView:View {
-    @EnvironmentObject private var controls:CastController
-    @AppStorage("cast.controls.panel") private var controlsPanel=false
     @EnvironmentObject private var cast:CastController
     @State private var showAppearance=false
     @State private var confirmReset=false
-    @State private var confirmControlReset=false
     @State private var confirmCacheClear=false
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("cast.background.extended") private var extendedProcessing=false
     @AppStorage("cast.series.autoplay") private var autoplay=true
     @AppStorage("cast.series.autoplayDelay") private var autoplayDelay=0
     @AppStorage("cast.series.matchSource") private var matchSource=true
@@ -1319,21 +1314,13 @@ private struct AppPreferencesView:View {
                         ForEach(PlaybackPreferences.seekSteps,id:\.self){value in Text("\(Int(value)) secondi").tag(value)}
                     }
                     if #available(iOS 17.0,*) {
-                        Toggle("Telecomando sulla schermata di blocco",isOn:$controlsPanel)
-                            .onChange(of:controlsPanel) { _ in controls.refreshSystemControls() }
-                        Text("Aggiunge una scheda con salti, pausa e stop anche nella Dynamic Island. Il titolo è visibile a schermo bloccato.")
+                        Text("Il telecomando compare automaticamente sulla schermata di blocco se iOS consente le attività in tempo reale. Il titolo del video è visibile.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     if #available(iOS 18.0,*) {
                         Text("Nel Centro di Controllo tieni premuto uno spazio vuoto, tocca Aggiungi un controllo e cerca Cast Bridge. Puoi aggiungere Play e pausa TV e Stop TV anche alla schermata di blocco.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if #available(iOS 26.0,*) {
-                        Toggle("Elaborazione prolungata in background",isOn:$extendedProcessing)
-                        Text("Se la trasmissione si ferma a schermo bloccato, attiva questa opzione prima di avviare il video. Quando l’iPhone elabora il film, iOS può mostrare una scheda di avanzamento e chiedere conferma. I controlli multimediali restano disponibili anche con l’opzione disattivata.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Button("Ripristina controlli") {confirmControlReset=true}
                 }
                 Section("Sottotitoli") {
                     Picker("Selezione automatica",selection:$subtitleSource) {
@@ -1377,10 +1364,6 @@ private struct AppPreferencesView:View {
         .onChange(of:sourceOrder){_ in cast.reorderSources()}
         .onChange(of:sourceResolution){_ in cast.reorderSources()}
         .onChange(of:automaticUpdates){_ in Task{await updater.checkIfNeeded()}}
-        .confirmationDialog("Ripristinare i controlli?",isPresented:$confirmControlReset,titleVisibility:.visible){
-            Button("Ripristina"){PlaybackPreferences.resetControls()}
-            Button("Annulla",role:.cancel){}
-        }
         .confirmationDialog("Svuotare la cache sottotitoli?",isPresented:$confirmCacheClear,titleVisibility:.visible){
             Button("Svuota cache",role:.destructive){cast.clearCaptionCache()}
             Button("Annulla",role:.cancel){}
