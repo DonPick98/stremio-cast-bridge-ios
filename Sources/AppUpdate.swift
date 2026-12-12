@@ -48,6 +48,11 @@ struct AvailableAppUpdate {
 }
 enum AppUpdateError:Error {case metadata,incompatible,http,limit}
 enum AppUpdatePolicy {
+    static func automaticEnabled(_ preference:Bool?) -> Bool { preference ?? true }
+    static func shouldOffer(_ version:String, deferred:String?, until:Date?, now:Date)->Bool {
+        guard deferred==version,let until else{return true}
+        return until<=now || until.timeIntervalSince(now)>86400
+    }
     static let owner="DonPick98",repository="stremio-cast-bridge-ios"
     static let manifestName="cast-bridge-update.json"
     static func assetURL(_ url:URL,tag:String,name:String)->Bool {
@@ -83,18 +88,35 @@ enum AppUpdatePolicy {
     @Published private(set) var busy=false
     @Published private(set) var available:AvailableAppUpdate?
     @Published private(set) var message="Controlla le nuove versioni pubblicate."
-    private var lastAutomaticCheck=UserDefaults.standard.object(forKey:"cast.updates.lastChecked") as? Date ?? Date.distantPast
+    private var lastAutomaticCheck=Date.distantPast
+    @Published private(set) var automaticOffer:String?
+    private var automaticEnabled:Bool {
+        AppUpdatePolicy.automaticEnabled(UserDefaults.standard.object(forKey:"cast.updates.automatic") as? Bool)
+    }
+    func deferUpdate() {
+        automaticOffer=nil
+        guard let update=available else{return}
+        UserDefaults.standard.set(update.version,forKey:"cast.updates.deferred")
+        UserDefaults.standard.set(Date().addingTimeInterval(86400),forKey:"cast.updates.until")
+    }
     var currentLabel:String {
         let info=Bundle.main.infoDictionary ?? [:]
         return "\(info["CFBundleShortVersionString"] as? String ?? "—") (\(info["CFBundleVersion"] as? String ?? "—"))"
     }
     func checkIfNeeded() async {
-        guard UserDefaults.standard.bool(forKey:"cast.updates.automatic"),Date().timeIntervalSince(lastAutomaticCheck)>=86_400 else{return}
-        await check()
+        guard automaticEnabled else{automaticOffer=nil;return}
+        guard !busy,UIApplication.shared.applicationState == .active else{return}
+        if Date().timeIntervalSince(lastAutomaticCheck)>=90 {
+            await check()
+        }
+        guard !Task.isCancelled,automaticEnabled,let update=available,
+              AppUpdatePolicy.shouldOffer(update.version,deferred:UserDefaults.standard.string(forKey:"cast.updates.deferred"),
+                  until:UserDefaults.standard.object(forKey:"cast.updates.until") as? Date,now:Date()) else{return}
+        automaticOffer=update.version
     }
     func check() async {
         guard !busy else{return}
-        busy=true;message="Controllo le versioni disponibili…"
+        automaticOffer=nil;busy=true;message="Controllo le versioni disponibili…"
         defer{busy=false}
         do {
             let url=URL(string:"https://api.github.com/repos/\(AppUpdatePolicy.owner)/\(AppUpdatePolicy.repository)/releases/latest")!
@@ -111,7 +133,7 @@ enum AppUpdatePolicy {
                   let canonical=info["CastBridgeCanonicalBundleID"] as? String else{throw AppUpdateError.metadata}
             available=try AppUpdatePolicy.candidate(release,manifest:manifest,currentVersion:version,currentBuild:build,systemVersion:UIDevice.current.systemVersion,bundleIdentifier:canonical)
             lastAutomaticCheck=Date()
-            UserDefaults.standard.set(lastAutomaticCheck,forKey:"cast.updates.lastChecked")
+
             message=available==nil ? "Hai già questa versione o una build più recente.":"È disponibile una nuova versione."
         } catch is CancellationError {message="Controllo interrotto."}
         catch AppUpdateError.incompatible {available=nil;message="La nuova versione richiede un aggiornamento di iOS."}
@@ -134,6 +156,7 @@ enum AppUpdatePolicy {
     }
     func install() {
         guard !busy,let url=available?.sideStoreURL,UIApplication.shared.applicationState == .active else{return}
+        deferUpdate()
         UIApplication.shared.open(url,options:[:]){[weak self] success in
             Task { @MainActor in self?.message=success ? "Continua in SideStore per firmare e installare l’aggiornamento.":"SideStore non è disponibile. Installa SideStore oppure usa l’installazione manuale." }
         }

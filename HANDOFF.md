@@ -1,3 +1,7 @@
+# 0.8.20 (81) · FT-005 · fix/castbridge-reliability-75
+
+Base 80 3f18f3d4. Controllo attivo in assenza di scelta esplicita, all’apertura e in primo piano con intervallo minimo di 90 secondi tra verifiche riuscite. Avviso e apertura SideStore dopo 10 secondi solo a riproduzione ferma. Rinvio per versione per 24 ore anche al passaggio a SideStore. Firma e installazione da verificare su dispositivo fisico.
+
 # 0.8.19 (80) · FT-005 · fix/castbridge-reliability-75
 
 Base 79 a71dc167. Pubblicazione automatica dopo test e build su push al ramo corrente o main. Per una nuova release incrementare MARKETING_VERSION e CURRENT_PROJECT_VERSION su entrambi i target. Il tag vX.Y.Z è immutabile. Il job verifica i digest prima di rendere visibili IPA e cast-bridge-update.json. Verificare su iPhone l’aggiornamento in-place da 79 con SideStore conservando dati ed estensione.

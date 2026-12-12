@@ -9,6 +9,14 @@ enum CastPalette {
 
 struct ContentView: View {
     @EnvironmentObject private var cast: CastController
+    @Environment(\.scenePhase) private var updatePhase
+    @AppStorage("cast.updates.automatic") private var autoUpdate=true
+    private var allowUpdatePrompt:Bool {
+        autoUpdate && updatePhase == .active && !cast.blocksAutomaticUpdate &&
+        !showPreferences && !showEpisodes && !cast.showSetup && !showTrackOptions &&
+        !showSubtitleAppearance && !showOnlineSubtitles && !showSubtitleSync &&
+        trackPicker == nil && !diagnosticsCopied
+    }
     @State private var showTrackOptions = false
     @State private var showSubtitleAppearance = false
     @State private var showOnlineSubtitles = false
@@ -92,7 +100,14 @@ struct ContentView: View {
                     .frame(maxWidth:600).frame(maxWidth:.infinity)
             }.background(CastPalette.background).toolbar(.hidden,for:.navigationBar)
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
-            .task{await updater.checkIfNeeded()}
+            .task(id:updatePhase) {
+                if updatePhase == .active { await updater.checkIfNeeded() }
+            }
+            .overlay {
+                if allowUpdatePrompt,let version=updater.automaticOffer {
+                    AutomaticUpdatePrompt(version:version,cast:cast,updater:updater).id(version)
+                }
+            }
             .sheet(isPresented:$showPreferences) { AppPreferencesView().environmentObject(cast) }
             .sheet(isPresented:$showEpisodes) { EpisodePickerView().environmentObject(cast) }
             .sheet(isPresented:$cast.showSetup) { AddonSetupView().environmentObject(cast) }
@@ -1120,6 +1135,49 @@ private func playbackTime(_ seconds: Double) -> String {
 
 
 
+private struct AutomaticUpdatePrompt:View {
+    let version:String
+    @ObservedObject var cast:CastController
+    @ObservedObject var updater:AppUpdater
+    @Environment(\.scenePhase) private var phase
+    @State private var seconds=10
+    private func start() {
+        guard phase == .active,!cast.blocksAutomaticUpdate,updater.automaticOffer==version,
+              updater.available?.version==version,!updater.busy else{return}
+        updater.install()
+    }
+    var body:some View {
+        ZStack {
+            Color.black.opacity(0.55).ignoresSafeArea()
+            VStack(spacing:16) {
+                Image(systemName:"arrow.down.app.fill").font(.largeTitle).foregroundStyle(CastPalette.accent)
+                Text("Cast Bridge " + version).font(.title2.bold())
+                Text(seconds>0 ? "Aggiornamento disponibile. SideStore si aprirà tra \(seconds) s per firmare e installare la nuova versione." : "Aggiornamento disponibile. Apri SideStore per completare l’installazione.")
+                    .multilineTextAlignment(.center).monospacedDigit()
+                Button("Aggiorna ora"){ start() }.buttonStyle(.borderedProminent).tint(CastPalette.accent).foregroundStyle(.black)
+                Button("Ricordamelo domani"){updater.deferUpdate()}.buttonStyle(.bordered)
+            }
+            .padding(24).frame(maxWidth:350).background(CastPalette.surface,in:RoundedRectangle(cornerRadius:24))
+            .padding().foregroundStyle(.white).accessibilityAddTraits(.isModal)
+        }.task {
+            do {
+                guard !UIAccessibility.isVoiceOverRunning else {seconds=0;return}
+                for remaining in (1...10).reversed() {
+                    seconds=remaining
+                    try await Task.sleep(nanoseconds:1_000_000_000)
+                }
+                try Task.checkCancellation()
+                seconds=0
+                guard !UIAccessibility.isVoiceOverRunning,
+                      UIApplication.shared.connectedScenes.compactMap({$0 as? UIWindowScene})
+                        .flatMap({$0.windows}).first(where:{$0.isKeyWindow})?.rootViewController?.presentedViewController == nil
+                else {return}
+                start()
+            } catch {}
+        }
+    }
+}
+
 private struct AppPreferencesView:View {
     @EnvironmentObject private var controls:CastController
     @AppStorage("cast.controls.panel") private var controlsPanel=false
@@ -1141,7 +1199,7 @@ private struct AppPreferencesView:View {
     @AppStorage("cast.preferred.subtitle") private var subtitle="auto"
     @AppStorage("cast.preferred.subtitleSource") private var subtitleSource="internal"
     @AppStorage("cast.controls.seekStep") private var seekStep=30.0
-    @AppStorage("cast.updates.automatic") private var automaticUpdates=false
+    @AppStorage("cast.updates.automatic") private var automaticUpdates=true
     @AppStorage("cast.sources.order") private var sourceOrder="addon"
     @AppStorage("cast.sources.resolution") private var sourceResolution=0
     @ObservedObject private var updater=AppUpdater.shared
@@ -1221,7 +1279,7 @@ private struct AppPreferencesView:View {
                 }
                 Section {
                     LabeledContent("Versione installata",value:updater.currentLabel)
-                    Toggle("Controlla automaticamente",isOn:$automaticUpdates)
+                    Toggle("Aggiornamenti automatici",isOn:$automaticUpdates)
                     Button {Task{await updater.check()}} label:{
                         HStack{Text("Controlla aggiornamenti");if updater.busy{Spacer();ProgressView()}}
                     }.disabled(updater.busy)
@@ -1232,7 +1290,7 @@ private struct AppPreferencesView:View {
                         Button("Aggiorna con SideStore"){updater.install()}.disabled(updater.busy)
                         Link("Scarica IPA da GitHub",destination:update.ipa)
                     }
-                } header:{Text("Aggiornamenti")} footer:{Text("Il controllo automatico avviene all’apertura dell’app, al massimo una volta al giorno. Firma e installazione si completano in SideStore.")}
+                } header:{Text("Aggiornamenti")} footer:{Text("All’apertura cerco nuove versioni. Quando la TV è ferma, hai 10 secondi per rimandare prima che si apra SideStore. Firma e installazione si completano in SideStore.")}
                 Section("Memoria locale") {
                     LabeledContent("Cache sottotitoli",value:ByteCountFormatter.string(fromByteCount:Int64(cast.captionCacheBytes),countStyle:.file))
                     Button("Svuota cache sottotitoli",role:.destructive){confirmCacheClear=true}

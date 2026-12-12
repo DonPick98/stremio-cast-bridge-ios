@@ -1,6 +1,12 @@
 import Foundation
 @main struct AppUpdateTests {
     static func main() throws {
+        let now=Date()
+        precondition(AppUpdatePolicy.automaticEnabled(nil))
+        precondition(!AppUpdatePolicy.automaticEnabled(false))
+        precondition(!AppUpdatePolicy.shouldOffer("1",deferred:"1",until:now.addingTimeInterval(3600),now:now))
+        precondition(AppUpdatePolicy.shouldOffer("2",deferred:"1",until:now.addingTimeInterval(3600),now:now))
+        precondition(AppUpdatePolicy.shouldOffer("1",deferred:"1",until:now,now:now))
         precondition(AppVersion("1.9")! < AppVersion("1.10.0")!)
         precondition(AppVersion("0.8.1")==AppVersion("0.8.1"))
         precondition(AppVersion("16.1")==AppVersion("16.1.0"))

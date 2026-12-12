@@ -612,6 +612,9 @@ import Network
     private var seekDispatchTask: Task<Void,Never>?
     private var seekIntent=PlaybackSeekIntent()
     private var seekRebuildPending=false
+    var blocksAutomaticUpdate:Bool {
+        wantsPlayback || hasLoaded || playing || busy || loading || remotePreparing || checkingStream || loadPending || subtitleDownloadBusy || awaitingQualityChoice
+    }
     private var wantsPlayback = false {
         didSet {
             if wantsPlayback != oldValue { UIDevice.current.isBatteryMonitoringEnabled = wantsPlayback }
