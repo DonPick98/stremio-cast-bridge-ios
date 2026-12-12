@@ -10,6 +10,77 @@ enum CastPalette {
     static let success = Color(red: 0.504, green: 0.884, blue: 0.746)
 }
 
+/// One presentation decision for the player. No network work, no retries,
+/// and no comparisons against diagnostic strings or localized error text.
+private enum DashboardFeedback: Equatable {
+    enum Wait: Hashable {
+        case video, episode, subtitles
+
+        var delay: UInt64 { self == .subtitles ? 2_500_000_000 : 1_500_000_000 }
+        var label: String {
+            switch self {
+            case .video: return "Caricamento…"
+            case .episode: return "Preparo la puntata…"
+            case .subtitles: return "Preparo i sottotitoli…"
+            }
+        }
+    }
+
+    struct WaitTicket: Equatable {
+        let source: UUID
+        let kind: Wait
+    }
+    func ticket(source: UUID, active: Bool) -> WaitTicket? {
+        guard active, case .wait(let kind) = self else { return nil }
+        return WaitTicket(source: source, kind: kind)
+    }
+
+    case quiet, wait(Wait), buffering, connection(BufferingConnectionNotice)
+    case action(CastActionNotice), captions, consent, episode
+
+    static func resolve(preparing: Bool, episodeBusy: Bool, waitingForChoice: Bool,
+                        connection: BufferingConnectionNotice?, action: CastActionNotice?,
+                        episodeIssue: Bool, captionIssue: Bool, captionBusy: Bool) -> Self {
+        // The controller has already waited for persistent receiver/network
+        // evidence (or eight seconds with no known cause). Don't delay again.
+        if let connection, connection != .undetermined { return .connection(connection) }
+        if episodeBusy { return .wait(.episode) }
+        if preparing { return connection == .undetermined ? .buffering : .wait(.video) }
+        if waitingForChoice { return .consent }
+        if let action { return .action(action) }
+        if episodeIssue { return .episode }
+        if connection == .undetermined { return .buffering }
+        if captionBusy { return .wait(.subtitles) }
+        return captionIssue ? .captions : .quiet
+    }
+}
+
+private extension CastActionNotice {
+    var explanation: String {
+        switch self {
+        case .setup: return "Configura le sorgenti per continuare."
+        case .reopen: return "Non riesco ad aprire il video. Riaprilo da Stremio."
+        case .expired: return "Collegamento scaduto. Aggiorna l’elenco delle sorgenti in Stremio."
+        case .network: return "Controlla la connessione e riprova."
+        case .openFailed: return "Stremio non si apre. Riprova dall’app Stremio."
+        case .sourceChanged: return "La sorgente è cambiata. Scegline una dall’elenco aggiornato."
+        case .source: return "Questa sorgente non è disponibile. Prova un’altra sorgente."
+        case .notReady: return "Il video non è ancora pronto. Prova un’altra sorgente o riprova più tardi."
+        case .limited(let seconds):
+            if let seconds { return "Troppe richieste. Attendi almeno \(seconds) s prima di riprovare." }
+            return "Limite di richieste raggiunto. Riprova più tardi."
+        case .connect: return "Ricollega la TV per continuare."
+        case .sameNetwork: return "Collega l’iPhone alla stessa rete della TV e riprova."
+        case .otherMedia: return "Sulla TV è in corso un altro video. Premi Riproduci per sostituirlo."
+        case .playback: return "Il video non è riproducibile. Riprova o cambia sorgente."
+        case .resume: return "Riproduzione interrotta. Puoi riprendere dal punto salvato."
+        case .seek: return "La TV non ha confermato il salto. Prova un altro punto."
+        case .audio: return "La TV ha mantenuto l’audio precedente. Scegli un’altra traccia."
+        case .tracks: return "Questa combinazione non funziona. Cambia audio o sottotitoli."
+        }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var cast: CastController
     @Environment(\.scenePhase) private var updatePhase
@@ -21,14 +92,15 @@ struct ContentView: View {
         autoUpdate && updatePhase == .active && !cast.blocksAutomaticUpdate &&
         !showPreferences && !showEpisodes && !cast.showSetup && !showTrackOptions &&
         !showSubtitleAppearance && !showOnlineSubtitles && !showSubtitleSync &&
-        trackPicker == nil && sourcePicker == nil && stopRevision == nil && !diagnosticsCopied
+        trackPicker == nil && sourcePicker == nil && stopRevision == nil && !showDiagnostics
     }
     @State private var showTrackOptions = false
     @State private var showSubtitleAppearance = false
     @State private var showOnlineSubtitles = false
     @State private var autoStartSubtitles = false
     @State private var showSubtitleSync = false
-    @State private var diagnosticsCopied = false
+    @State private var showDiagnostics = false
+    @State private var shownWait: DashboardFeedback.WaitTicket?
     @State private var showPreferences=false
     @State private var showEpisodes=false
     @State private var trackPicker:TrackPickerSnapshot?
@@ -36,30 +108,17 @@ struct ContentView: View {
     @ObservedObject private var updater=AppUpdater.shared
     @AppStorage("cast.controls.seekStep") private var storedSeekStep=30.0
     private var configuredSeekStep:Double {PlaybackPreferences.seekSteps.contains(storedSeekStep) ? storedSeekStep:30}
-    private func bufferingBanner(_ notice:BufferingConnectionNotice) -> some View {
-        let title:String, detail:String, icon:String
+    @ViewBuilder private func bufferingBanner(_ notice: BufferingConnectionNotice) -> some View {
         switch notice {
         case .phoneOffline:
-            title="Connessione iPhone non disponibile"
-            detail="L’iPhone segnala di non avere una rete disponibile. Controlla il Wi‑Fi e che la TV sia sulla stessa rete."
-            icon="wifi.slash"
+            Label("L’iPhone è offline. Controlla il Wi‑Fi e la connessione alla TV.", systemImage: "wifi.slash")
+                .font(.subheadline).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).castCard()
         case .receiverTransport:
-            title="Problema di collegamento al Chromecast"
-            detail="L’app ha rilevato un errore di rete mentre inviava il video alla TV. Controlla il Wi‑Fi o il cavo di rete del Chromecast."
-            icon="wifi.exclamationmark"
+            Label("Controlla la connessione di rete del Chromecast.", systemImage: "wifi.exclamationmark")
+                .font(.subheadline).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).castCard()
         case .undetermined:
-            title="Buffering: causa non identificata"
-            detail="L’app non può stabilire se dipende dalla rete, dalla sorgente o dall’elaborazione del video."
-            icon="info.circle"
+            waitLabel("Attendo il video sulla TV…")
         }
-        return VStack(alignment:.leading,spacing:6) {
-            Label(title,systemImage:icon)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(notice == .undetermined ? Color.secondary : Color.orange)
-            Text(detail).font(.footnote).foregroundStyle(.secondary)
-                .fixedSize(horizontal:false,vertical:true)
-        }.frame(maxWidth:.infinity,alignment:.leading).castCard()
-            .accessibilityElement(children:.combine)
     }
     private var dashboard: CastDashboard { cast.dashboard }
     private var showEmptyState: Bool {
@@ -88,8 +147,6 @@ struct ContentView: View {
                     }
                     if dashboard.primary == .remote { receiverControls }
                     if cast.isSeries && !episodeFirst { episodeControls }
-                    if let media = cast.prepared { optionsCard(media) }
-                    StremioSyncPrompt()
                 }
                 .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 24)
                 .frame(maxWidth: 600).frame(maxWidth: .infinity)
@@ -102,6 +159,15 @@ struct ContentView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
+            // The same wait spans source checks, a route fallback and the TV
+            // handshake. Source changes, foreground loss and errors cancel it.
+            .task(id: waitRequest) { [request = waitRequest] in
+                shownWait = nil
+                guard let request else { return }
+                do { try await Task.sleep(nanoseconds: request.kind.delay) } catch { return }
+                guard !Task.isCancelled, request == waitRequest else { return }
+                shownWait = request
+            }
             .task(id:updatePhase) {
                 if updatePhase == .active { await updater.checkIfNeeded() }
             }
@@ -112,6 +178,7 @@ struct ContentView: View {
             }
             .sheet(item: $sourcePicker, content: sourceBrowser)
             .sheet(isPresented:$showPreferences) { AppPreferencesView().environmentObject(cast) }
+            .sheet(isPresented: $showDiagnostics) { PlaybackDiagnosticsView().environmentObject(cast) }
             .sheet(isPresented:$showEpisodes) { EpisodePickerView().environmentObject(cast) }
             .sheet(isPresented:$cast.showSetup) { AddonSetupView().environmentObject(cast) }
             .sheet(isPresented:$showTrackOptions) { TrackOptionsView().environmentObject(cast) }
@@ -130,6 +197,7 @@ struct ContentView: View {
             .onChange(of:cast.sourceRevision) { _ in
                 sourcePicker = nil; stopRevision = nil
                 pendingTrackAction=nil;trackPicker=nil
+                showDiagnostics = false
                 showTrackOptions = false; showSubtitleAppearance = false; showOnlineSubtitles = false; showSubtitleSync = false
             }
             .onChange(of: dashboard.primary) { action in
@@ -138,50 +206,91 @@ struct ContentView: View {
             .onChange(of: cast.upcomingEpisode?.id) { next in
                 if next != nil { sourcePicker = nil }
             }
-            .alert("Diagnostica copiata",isPresented:$diagnosticsCopied) {
-                Button("OK",role:.cancel) { }
-            } message: {
-                Text("Incollala nella chat con Codex. Contiene gli ultimi 2 minuti, senza link personali o credenziali.")
-            }
     }
     private var episodeFirst: Bool {
         cast.selectedSource == nil || cast.upcomingEpisode != nil || cast.episodeBusy ||
-        cast.episodeIssue != nil || (cast.playbackIssue != nil && cast.fallbackEpisode != nil)
+        feedback == .episode || (cast.playbackIssue != nil && cast.fallbackEpisode != nil)
+    }
+
+    private var feedback: DashboardFeedback {
+        DashboardFeedback.resolve(
+            preparing: cast.busy || cast.loading || cast.remotePreparing,
+            episodeBusy: cast.episodeBusy, waitingForChoice: cast.awaitingQualityChoice,
+            connection: cast.bufferingConnectionNotice, action: cast.actionNotice,
+            episodeIssue: cast.isSeries && cast.episodeIssue != nil && cast.fallbackEpisode != nil,
+            captionIssue: cast.hasCaptionAction, captionBusy: cast.subtitleDownloadBusy)
+    }
+
+    private var waitRequest: DashboardFeedback.WaitTicket? {
+        feedback.ticket(source: cast.sourceRevision, active: updatePhase == .active)
     }
 
     @ViewBuilder private var status: some View {
-        if !showEmptyState && !cast.message.isEmpty && cast.message != cast.playbackIssue {
-            HStack(alignment: .top, spacing: 10) {
-                if cast.busy || cast.loading { ProgressView().controlSize(.small).padding(.top, 2) }
-                Text(cast.message).font(.subheadline).foregroundStyle(.secondary)
+        switch feedback {
+        case .quiet, .episode:
+            // Episode recovery lives next to the episode, not in two banners.
+            EmptyView()
+        case .wait:
+            if let shownWait, shownWait == waitRequest { waitLabel(shownWait.kind.label) }
+        case .buffering:
+            waitLabel("Attendo il video sulla TV…")
+        case .connection(let notice):
+            bufferingBanner(notice)
+        case .action(let notice):
+            VStack(alignment: .leading, spacing: 8) {
+                let info = notice == .sourceChanged || notice == .otherMedia || notice == .connect
+                Label(notice.explanation, systemImage: info ? "info.circle" : "exclamationmark.circle")
+                    .font(.subheadline).foregroundStyle(info ? Color.secondary : Color.orange)
                     .fixedSize(horizontal: false, vertical: true)
-            }.frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("playback-issue")
+                if notice == .setup {
+                    Button { cast.showSetup = true } label: {
+                        Text("Configura sorgenti").frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                } else if notice == .audio || notice == .tracks {
+                    Button { showTrackOptions = true } label: {
+                        Text("Scegli tracce").frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).castCard()
+        case .captions:
+            captionAction
+        case .consent:
+            qualityOptions
         }
-        if let notice = cast.bufferingConnectionNotice { bufferingBanner(notice) }
-        if cast.subtitleDownloadBusy {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(cast.subtitlePreparation).font(.footnote).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-        if cast.awaitingQualityChoice { qualityOptions }
-        else if cast.remotePreparing && !cast.subtitleDownloadBusy {
-            HStack { ProgressView(); Text(cast.remoteActionLabel).font(.footnote) }
-        }
-        if let issue = cast.playbackIssue {
-            Label(issue, systemImage: "exclamationmark.circle").font(.subheadline)
-                .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).castCard()
-        }
-        if let warning = cast.subtitlePlaybackWarning {
+    }
+
+    private func waitLabel(_ title: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(title).font(.subheadline).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }.accessibilityElement(children: .combine)
+            .accessibilityIdentifier("playback-wait")
+    }
+
+    private var captionAction: some View {
+        VStack(alignment: .leading, spacing: 6) {
             Button { showTrackOptions = true } label: {
-                Label(warning, systemImage: "captions.bubble").font(.subheadline)
-                    .foregroundStyle(.orange).multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true).castCard()
-            }.buttonStyle(.plain)
-        }
-        if cast.canRetryEmbeddedText {
-            Button("Riprova sottotitoli dal file") { cast.retryEmbeddedText() }
-        }
+                Label(cast.selectedSubtitle == "none"
+                      ? "Il video continua senza sottotitoli. Scegli un’altra traccia."
+                      : "Controlla i sottotitoli", systemImage: "captions.bubble")
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }.accessibilityHint("Mostra le tracce e le opzioni disponibili")
+            // Preserve the full-file warning immediately before an explicit
+            // retry. Never offer an unlabelled scan or skip the cost gate.
+            if let issue = cast.subtitleIssue, cast.selectedSubtitle != "none" {
+                Text(issue).font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if cast.canRetryEmbeddedText {
+                    Button { cast.retryEmbeddedText() } label: {
+                        Text("Riprova sottotitoli dal file").frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                }
+            }
+        }.buttonStyle(.plain).foregroundStyle(CastPalette.accent).castCard()
     }
 
     @ViewBuilder private var primaryAction: some View {
@@ -266,15 +375,19 @@ struct ContentView: View {
                 Button {cast.moveEpisode(-1)} label:{Label("Precedente",systemImage:"backward.end")}
                     .disabled(cast.adjacentEpisode(-1)==nil || cast.episodeBusy || cast.busy || cast.loading)
                 Spacer()
-                if cast.episodeBusy {ProgressView()}
                 Button {cast.moveEpisode(1)} label:{Label("Successivo",systemImage:"forward.end")}
                     .disabled(cast.adjacentEpisode(1)==nil || cast.episodeBusy || cast.busy || cast.loading)
             }
-            if cast.episodeIssue==nil,cast.fallbackEpisode != nil,cast.playbackIssue != nil {Button("Continua da Stremio"){cast.openEpisodeInStremio()}}
-            if let issue=cast.episodeIssue {
-                Text(issue).font(.footnote).foregroundStyle(.orange)
-                if cast.fallbackEpisode != nil {Button("Continua da Stremio"){cast.openEpisodeInStremio()}}
-                else {Button("Ricarica episodi"){cast.refreshEpisodes()}}
+            if feedback == .episode, let issue = cast.episodeIssue {
+                Text(issue).font(.footnote).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Button("Continua da Stremio") { cast.openEpisodeInStremio() }
+            } else if cast.fallbackEpisode != nil, cast.playbackIssue != nil, case .action = feedback {
+                Button("Continua da Stremio") { cast.openEpisodeInStremio() }
+            } else if let issue = cast.episodeIssue, cast.fallbackEpisode == nil {
+                if !cast.episodes.isEmpty, feedback == .quiet {
+                    Text(issue).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Button("Ricarica episodi") { cast.refreshEpisodes() }
             }
         }.castCard()
     }
@@ -315,11 +428,16 @@ struct ContentView: View {
                 }
             }
             Button("Preferenze app") { showPreferences=true }
+            if cast.prepared != nil {
+                Button { showTrackOptions = true } label: {
+                    Label("Audio e sottotitoli", systemImage: "captions.bubble")
+                }.accessibilityIdentifier("playback-options")
+            }
             Button { showSubtitleAppearance = true } label: { Label("Aspetto sottotitoli",systemImage:"textformat.size") }
             Button { cast.showSetup = true } label: { Label("Configura sorgenti",systemImage:"link") }
-            Button { cast.copyDiagnostics(); diagnosticsCopied = true } label: {
-                Label("Copia diagnostica", systemImage: "doc.on.doc")
-            }.accessibilityIdentifier("copy-diagnostics")
+            Button { showDiagnostics = true } label: {
+                Label("Diagnostica", systemImage: "stethoscope")
+            }.accessibilityIdentifier("playback-diagnostics")
             Link("Componenti open source",destination:URL(string:"https://github.com/DonPick98/stremio-cast-bridge-ios/blob/main/THIRD_PARTY_NOTICES.md")!)
         } label: {
             Image(systemName: "slider.horizontal.3")
@@ -451,55 +569,40 @@ struct ContentView: View {
         .background(CastPalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
-    private func optionsCard(_ media: RDPreparedMedia) -> some View {
-        VStack(spacing:0) {
-            Button { showTrackOptions = true } label: { optionRow(icon:"slider.horizontal.3",title:"Opzioni di riproduzione",detail:"Real-Debrid, audio e sottotitoli") }.buttonStyle(.plain)
-            Divider().padding(.leading,38)
-            Button { showSubtitleAppearance = true } label: { optionRow(icon:"textformat.size",title:"Aspetto sottotitoli",detail:"Anteprima e preferenze") }.buttonStyle(.plain)
-            Divider()
-            VStack(alignment:.leading,spacing:6) {
-                Text("Sorgente · \(media.videoDescription)")
-                Label(cast.deliveryLabel,systemImage:cast.localProcessing ? "iphone" : "play.tv")
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                Text(cast.processingDetail)
-            }.font(.footnote).foregroundStyle(.secondary).padding(.vertical,14).frame(maxWidth:.infinity,alignment:.leading)
-        }.padding(.horizontal,20).background(CastPalette.surface,in:RoundedRectangle(cornerRadius:24))
-    }
     private func finishTrackAction() {
         let action=pendingTrackAction;pendingTrackAction=nil
         if action == .online || action == .auto { autoStartSubtitles = action == .auto; showOnlineSubtitles=true }
         else if action == .sync { showSubtitleSync=true }
         else if action == .separate { cast.trySeparateText() }
     }
-    private var qualityOptions:some View {
-        VStack(alignment:.leading,spacing:12) {
-            Label("Mantieni la qualità originale",systemImage:"film")
-                .font(.headline)
-            Text("Puoi cambiare sorgente o traccia. La conversione può ridurre risoluzione e qualità e alterare l’HDR.")
-                .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            if canBrowseSources {
-                Button(action: browseSources) {
-                    Label("Scegli un’altra sorgente",systemImage:"rectangle.stack")
+    // Build 89 still needs a decision when the automatic route is exhausted.
+    // These are not offered during normal playback or an automatic retry.
+    private var qualityOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(cast.actionNotice != nil || cast.hasCaptionAction
+                  ? "Questa versione non è disponibile" : "Come vuoi continuare?",
+                  systemImage: "play.tv").font(.headline)
+            if cast.connected {
+                Text("Adattare il video può ridurre la definizione e modificare i colori HDR. Puoi anche cambiare sorgente o traccia.")
+                    .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if cast.canOfferRemote {
+                    Button { cast.useRemoteConversion() } label: {
+                        Label("Prova una versione per la TV", systemImage: "tv")
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                    }.disabled(!cast.canChangeDelivery)
                 }
-            }
-            if cast.canOfferRemote {
-                Button { cast.useRemoteConversion() } label: {
-                    if cast.remotePreparing { ProgressView() }
-                    else {Label("Converti su Real-Debrid",systemImage:"cloud")}
-                }.disabled(!cast.canChangeDelivery)
-                Text("La TV riceve il video da Real-Debrid. L’iPhone invia separatamente i sottotitoli di testo.")
+                Button { cast.allowLocalConversion() } label: {
+                    Label("Adatta il video sull’iPhone", systemImage: "iphone")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                }.disabled(!cast.connected || cast.remotePreparing)
+                Text("Solo per questo video. Usare l’iPhone può consumare più batteria.")
                     .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text("Ricollega la TV per continuare.").font(.subheadline).foregroundStyle(.secondary)
             }
-            if !cast.canOfferRemote {
-                Text(cast.remoteOptionHint)
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            Button { cast.allowLocalConversion() } label: {
-                Label("Consenti conversione su iPhone",systemImage:"iphone")
-            }.disabled(!cast.connected || cast.remotePreparing)
-            Text("Solo per questa sorgente. Restano disponibili le tracce del file.")
-                .font(.footnote).foregroundStyle(.secondary)
-        }.buttonStyle(.plain).foregroundStyle(CastPalette.accent).castCard()
+        }.buttonStyle(.plain).multilineTextAlignment(.leading)
+            .foregroundStyle(CastPalette.accent).castCard()
+            .accessibilityElement(children: .contain).accessibilityIdentifier("playback-consent")
     }
     private func quickTrackLabel(_ title:String,selection:String,icon:String) -> some View {
         VStack(alignment:.leading,spacing:7) {
@@ -517,8 +620,8 @@ struct ContentView: View {
             Image(systemName: "play.tv").font(.system(size: 44, weight: .light))
                 .foregroundStyle(CastPalette.accent).accessibilityHidden(true)
             Text("Scegli cosa guardare").font(.title2.bold()).multilineTextAlignment(.center)
-            if !cast.message.isEmpty && cast.message != cast.playbackIssue {
-                Text(cast.message).font(.subheadline).foregroundStyle(.secondary)
+            if cast.actionNotice == nil {
+                Text("Apri un video in Stremio e scegli Chromecast.").font(.subheadline).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
             Button { cast.returnToStremio() } label: {
@@ -528,14 +631,6 @@ struct ContentView: View {
                     .background(CastPalette.accent, in: Capsule())
             }.buttonStyle(.plain).accessibilityIdentifier("open-stremio")
         }.padding(.vertical, 16).frame(maxWidth: .infinity).castCard()
-    }
-    private func optionRow(icon: String, title: String, detail: String) -> some View {
-        HStack(spacing:14) {
-            Image(systemName:icon).font(.system(size:17)).foregroundStyle(.secondary).frame(width:22)
-            VStack(alignment:.leading,spacing:4) { Text(title).font(.subheadline.weight(.medium)); Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
-            Spacer(minLength:4)
-            Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(.tertiary)
-        }.padding(.vertical,18).contentShape(Rectangle())
     }
     private func sectionLabel(_ title: String) -> some View { Text(title.uppercased()).font(.system(size:10,weight:.semibold)).tracking(1.3).foregroundStyle(.secondary) }
     private func audioSummary(_ media: RDPreparedMedia) -> String {
@@ -604,10 +699,11 @@ private struct SourceList: View {
                     .accessibilityHint("Mostra solo i video stimati compatibili. Audio e sottotitoli esclusi.")
                     .accessibilityIdentifier("source-compatible-only")
             }
-            Text(receiver == nil
-                 ? "Stima video per Chromecast classico. Audio e sottotitoli esclusi."
-                 : "Stima video dai dati della fonte. Audio e sottotitoli esclusi.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !compatible.isEmpty {
+                Text(receiver == nil ? "Stima per Chromecast classico, solo video."
+                     : "Compatibilità stimata per il video, non per le tracce.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             // A network change can re-rank the list mid-tap. Keep each action
             // attached to the same provider row, never a position or a URL.
             ForEach(visible, id: \.rowID) { stream in
@@ -662,8 +758,10 @@ private struct SourceInfo: View, Equatable {
         var parts: [String] = []
         if let video = source.videoCompatibilityHint?.video {
             parts.append("\(video.height)p")
-            if video.isH264 { parts.append("H.264") }
-            else if video.isHEVC { parts.append("HEVC") }
+            if !featured {
+                if video.isH264 { parts.append("H.264") }
+                else if video.isHEVC { parts.append("HEVC") }
+            }
         } else if let height = SourcePreferences.resolution(source.filename ?? source.descriptionText) {
             parts.append("\(height)p")
         }
@@ -709,7 +807,9 @@ private struct StartPlaybackButton: View {
             cast.load()
             didStart()
         } label: {
-            Label("Riproduci sulla TV", systemImage: "play.fill")
+            Label(cast.actionNotice == .resume ? "Riprendi sulla TV"
+                  : cast.actionNotice == .playback ? "Riprova sulla TV" : "Riproduci sulla TV",
+                  systemImage: "play.fill")
                 .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
                 .foregroundStyle(CastPalette.background)
                 .background(CastPalette.accent, in: Capsule())
@@ -938,11 +1038,13 @@ private struct TrackSelectionSheet:View,Equatable {
     var body:some View {
         NavigationStack {
             List {
-                if !snapshot.actions.isEmpty {
+                if snapshot.actions.contains(.online) {
                     Section {
-                        ForEach(snapshot.actions) { action in
-                            Button { onAction(action);dismiss() } label: { Label(action.title,systemImage:action.icon) }
-                        }
+                        Button { onAction(.online); dismiss() } label: {
+                            Label("Cerca altri sottotitoli", systemImage: "magnifyingglass")
+                                .frame(minHeight: 44)
+                        }.accessibilityIdentifier("track-online")
+                            .accessibilityHint("Cerca su Stremio e OpenSubtitles")
                     }
                 }
                 Section(snapshot.audio ? "Tracce audio":"Tracce sottotitoli") {
@@ -961,11 +1063,72 @@ private struct TrackSelectionSheet:View,Equatable {
                             .accessibilityAddTraits(choice.id == snapshot.selected ? .isSelected:[])
                     }
                 }
+                if snapshot.actions.contains(where: { $0 != .online }) {
+                    Section {
+                        DisclosureGroup("Sincronizzazione e strumenti") {
+                            ForEach(snapshot.actions.filter { $0 != .online }) { action in
+                                Button { onAction(action); dismiss() } label: {
+                                    Label(action.title, systemImage: action.icon).frame(minHeight: 44)
+                                }
+                            }
+                        }
+                    }
+                }
             }.listStyle(.insetGrouped)
                 .navigationTitle(snapshot.audio ? "Audio":"Sottotitoli")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Chiudi") { dismiss() } } }
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
+    }
+}
+
+/// Kept completely outside the ordinary player. The existing per-session
+/// overrides stay reachable here until their automatic replacements have
+/// passed receiver tests. Opening this sheet never changes the active route.
+private struct PlaybackDiagnosticsView: View {
+    @EnvironmentObject private var cast: CastController
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Button { cast.copyDiagnostics(); copied = true } label: {
+                        Label("Copia diagnostica", systemImage: "doc.on.doc")
+                    }.accessibilityIdentifier("copy-diagnostics")
+                    if let message = MediaDisplayTitle.safeLabel(cast.message) {
+                        Text(message)
+                    }
+                    if let issue = MediaDisplayTitle.safeLabel(cast.playbackIssue) {
+                        Text(issue).foregroundStyle(.orange)
+                    }
+                    if let issue = MediaDisplayTitle.safeLabel(cast.subtitlePlaybackWarning ?? cast.subtitleIssue) {
+                        Text(issue).foregroundStyle(.secondary)
+                    }
+                    if cast.remotePreparing { Text(cast.remoteActionLabel) }
+                    if cast.subtitleDownloadBusy { Text(cast.subtitlePreparation) }
+                } header: { Text("Stato") }
+                if let media = cast.prepared {
+                    Section("Sorgente") {
+                        Text(MediaDisplayTitle.safeLabel(cast.selectedSource?.displayName) ?? "Sorgente")
+                            .font(.caption).textSelection(.enabled)
+                        Text(media.videoDescription).font(.footnote)
+                        if let source = cast.selectedSource {
+                            LabeledContent("Dimensione", value: source.fileSizeLabel)
+                        }
+                        Text(cast.processingDetail).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    DeliveryOptions()
+                }
+            }
+            .navigationTitle("Diagnostica").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
+            .alert("Diagnostica copiata", isPresented: $copied) {
+                Button("OK", role: .cancel) { }
+            } message: { Text("Hai copiato gli ultimi due minuti di attività. Nessun dato è stato inviato.") }
+        }.preferredColorScheme(.dark).tint(CastPalette.accent)
+            .onChange(of: cast.sourceRevision) { _ in dismiss() }
     }
 }
 
@@ -1015,7 +1178,6 @@ private struct TrackOptionsView: View {
         NavigationStack {
             Form {
                 if let media = cast.prepared {
-                    DeliveryOptions()
                     Section {
                         Button { trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:true) } label: {
                             Label("Scegli traccia audio",systemImage:"waveform")
@@ -1030,7 +1192,7 @@ private struct TrackOptionsView: View {
                         if cast.supportsOriginalSubtitleStyle,media.subtitles.contains(where:{["ssa","ass"].contains($0.codec.lowercased())}){
                             Toggle("Mantieni lo stile originale della traccia",isOn:Binding(get:{cast.preservesOriginalSubtitleStyle},set:{cast.setOriginalSubtitleStyle($0)}))
                         }
-                        if cast.subtitleDownloadBusy { HStack { ProgressView(); Text(cast.subtitlePreparation).font(.footnote) } }
+                        if cast.subtitleDownloadBusy { HStack { ProgressView(); Text("Preparo i sottotitoli…").font(.footnote) } }
                         if let issue = cast.subtitleIssue {
                             Text(issue).font(.footnote).foregroundStyle(.orange)
                             if cast.canRetryCaptionIssue {
@@ -1056,21 +1218,13 @@ private struct TrackOptionsView: View {
                         }
                     }
                     Section {
-                        Label("Formato automatico",systemImage:"wand.and.stars")
-                        Text(cast.processingDetail).font(.footnote).foregroundStyle(.secondary)
-                    } header: { Text("Riproduzione") } footer: { Text("L’app adatta audio, contenitore e video quando necessario. Durante l’adattamento l’iPhone deve restare collegato alla rete Wi-Fi della TV.") }
-                    Section {
-                        DisclosureGroup("Dettagli sorgente") {
-                            Text(MediaDisplayTitle.safeLabel(cast.selectedSource?.displayName) ?? "Sorgente")
-                                .font(.caption).textSelection(.enabled)
-                            Text(media.videoDescription).font(.caption).foregroundStyle(.secondary)
-                            if let source = cast.selectedSource { LabeledContent("Dimensione",value:source.fileSizeLabel) }
+                        DisclosureGroup("Esportazione") {
                             Button("Esporta sottotitoli dal file") { cast.extractEmbeddedSubtitles() }.disabled(cast.busy || cast.loading)
                             if let file = cast.subtitleFile { ShareLink("Condividi sottotitoli",item:file) }
                         }
                     }
                 }
-            }.navigationTitle("Opzioni di riproduzione").navigationBarTitleDisplayMode(.inline)
+            }.navigationTitle("Audio e sottotitoli").navigationBarTitleDisplayMode(.inline)
                 .safeAreaInset(edge:.bottom) {
                     if cast.dashboard.primary == .play {
                         StartPlaybackButton { dismiss() }
@@ -1779,29 +1933,20 @@ private struct AppPreferencesView:View {
     var body:some View {
         NavigationStack {
             Form {
-                Section("Serie") {
-                    Toggle("Avvia la puntata successiva",isOn:$autoplay)
-                    Picker("Attesa prima della prossima puntata",selection:$autoplayDelay) {
-                        ForEach(PlaybackPreferences.autoplayDelays,id:\.self){seconds in
-                            Text(seconds==0 ? "Nessuna attesa":"\(seconds) secondi").tag(seconds)
-                        }
-                    }.disabled(!autoplay)
-                    Text("L’attesa inizia a fine puntata. Puoi annullarla o avviare subito la successiva dal player.").font(.footnote).foregroundStyle(.secondary)
-                    Toggle("Riutilizza una sorgente equivalente",isOn:$matchSource)
-                    Picker("Tentativi su sorgenti equivalenti",selection:$sourceAttempts) {
-                        ForEach(1...3,id:\.self){Text("\($0)").tag($0)}
-                    }
-                    Toggle("Includi episodi speciali",isOn:$specials)
-                }
-                Section {
-                    Toggle("Apri Stremio Web",isOn:$webFallback)
-                    Toggle("Apri Stremio se la prossima puntata non parte",isOn:$autoReturn)
-                } header:{Text("Continua da Stremio")} footer:{Text("Torna a Stremio apre il contenuto corrente senza interrompere il Cast. La web app della Home e la scheda originale non possono essere selezionate direttamente. Al termine dei tentativi, Stremio si apre automaticamente solo se questa app è in primo piano. In background rimane il pulsante nel player. Il supporto ai collegamenti varia fra app e dispositivi.")}
                 Section {
                     Picker("Audio preferito",selection:$audio) {languages(disabled:false)}
                     Picker("Sottotitoli preferiti",selection:$subtitle) {languages(disabled:true)}
                 } header:{Text("Lingue")} footer:{Text("Le preferenze si applicano alle prossime selezioni. Puoi cambiare traccia per il video corrente dal player.")}
-
+                Section("Sottotitoli") {
+                    Picker("Selezione automatica",selection:$subtitleSource) {
+                        Text("Preferisci esterni").tag("external")
+                        Text("Preferisci interni").tag("internal")
+                        Text("Solo esterni").tag("externalOnly")
+                    }
+                    Text("Si applica alle prossime sorgenti, nella lingua scelta. Con Solo esterni, se non ne sono disponibili i sottotitoli restano spenti: puoi cercarli da Stremio e OpenSubtitles nel player. La scelta manuale delle tracce rimane disponibile.").font(.footnote).foregroundStyle(.secondary)
+                    Button { showAppearance=true } label: { Label("Aspetto e anteprima",systemImage:"textformat.size") }
+                    Text("La sincronizzazione si regola per il video corrente dal menu Sottotitoli.").font(.footnote).foregroundStyle(.secondary)
+                }
                 Section {
                     Picker("Risoluzione preferita",selection:$sourceResolution) {
                         Text("Dall’add-on").tag(0)
@@ -1823,6 +1968,24 @@ private struct AppPreferencesView:View {
                         Text("Le tue preferenze hanno la precedenza. Restano visibili anche le sorgenti senza dati su risoluzione o dimensione. Il video in corso non cambia.")
                     }
                 }
+                Section("Serie") {
+                    Toggle("Avvia la puntata successiva",isOn:$autoplay)
+                    Picker("Attesa prima della prossima puntata",selection:$autoplayDelay) {
+                        ForEach(PlaybackPreferences.autoplayDelays,id:\.self){seconds in
+                            Text(seconds==0 ? "Nessuna attesa":"\(seconds) secondi").tag(seconds)
+                        }
+                    }.disabled(!autoplay)
+                    Text("L’attesa inizia a fine puntata. Puoi annullarla o avviare subito la successiva dal player.").font(.footnote).foregroundStyle(.secondary)
+                    Toggle("Riutilizza una sorgente equivalente",isOn:$matchSource)
+                    Picker("Tentativi su sorgenti equivalenti",selection:$sourceAttempts) {
+                        ForEach(1...3,id:\.self){Text("\($0)").tag($0)}
+                    }
+                    Toggle("Includi episodi speciali",isOn:$specials)
+                }
+                Section {
+                    Toggle("Apri Stremio Web",isOn:$webFallback)
+                    Toggle("Apri Stremio se la prossima puntata non parte",isOn:$autoReturn)
+                } header:{Text("Continua da Stremio")} footer:{Text("Torna a Stremio apre il contenuto corrente senza interrompere il Cast. La web app della Home e la scheda originale non possono essere selezionate direttamente. Al termine dei tentativi, Stremio si apre automaticamente solo se questa app è in primo piano. In background rimane il pulsante nel player. Il supporto ai collegamenti varia fra app e dispositivi.")}
                 Section("Stremio") {
                     NavigationLink("Libreria e punto di ripresa"){StremioSettingsView()}
                 }
@@ -1838,16 +2001,6 @@ private struct AppPreferencesView:View {
                         Text("Nel Centro di Controllo tieni premuto uno spazio vuoto, tocca Aggiungi un controllo e cerca Cast Bridge. Puoi aggiungere Play e pausa TV e Stop TV anche alla schermata di blocco.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                }
-                Section("Sottotitoli") {
-                    Picker("Selezione automatica",selection:$subtitleSource) {
-                        Text("Preferisci esterni").tag("external")
-                        Text("Preferisci interni").tag("internal")
-                        Text("Solo esterni").tag("externalOnly")
-                    }
-                    Text("Si applica alle prossime sorgenti, nella lingua scelta. Con Solo esterni, se non ne sono disponibili i sottotitoli restano spenti: puoi cercarli da Stremio e OpenSubtitles nel player. La scelta manuale delle tracce rimane disponibile.").font(.footnote).foregroundStyle(.secondary)
-                    Button { showAppearance=true } label: { Label("Aspetto e anteprima",systemImage:"textformat.size") }
-                    Text("La sincronizzazione si regola per il video corrente dal menu Sottotitoli.").font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
                     LabeledContent("Versione installata",value:updater.currentLabel)
@@ -1899,19 +2052,6 @@ private struct AppPreferencesView:View {
         }
         let current=disabled ? subtitle:audio
         if !["en","it","fr","de","es","ja","ko","pt","zh","ru","none","auto"].contains(current) {Text(current).tag(current)}
-    }
-}
-
-
-private struct StremioSyncPrompt:View {
-    @ObservedObject private var sync=StremioSync.shared
-    var body:some View {
-        if sync.connected && !sync.enabled {
-            Button {sync.setEnabled(true)} label: {
-                Label("Attiva sincronizzazione Stremio",systemImage:"arrow.triangle.2.circlepath")
-                    .font(.subheadline).frame(maxWidth:.infinity,alignment:.leading)
-            }.buttonStyle(.plain).foregroundStyle(CastPalette.accent)
-        }
     }
 }
 

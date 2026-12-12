@@ -12,9 +12,20 @@ struct RemoteCaptionKey:Hashable,Sendable {
     }
 }
 
-/// First automatic RD LOAD only. Reserve text URLs up front; do not mark a
+/// A new RD LOAD with no playing movie, including recovery. Reserve text
+/// URLs up front; do not mark a
 /// text track active until a complete document is bound to the same movie.
 struct RemoteTextStartup {
+    // Choosing where video plays is never consent to a full-file text scan.
+    // An interrupted attempt is not a failure; a known issue, by contrast,
+    // must keep its original disclosure and retry policy.
+    enum StartMode { case existing, prepare, keepOff, unavailable }
+    static func startMode(hasLoaded:Bool,embedded:Bool,independent:Bool,
+                          knownIssue:Bool,slotsDisabled:Bool) -> StartMode {
+        guard !hasLoaded,embedded,!independent else{return .existing}
+        if knownIssue {return .keepOff}
+        return slotsDisabled ? .unavailable:.prepare
+    }
     struct Context:Equatable {
         let source:UUID, stream:UUID, choice:UUID
         let session:ObjectIdentifier

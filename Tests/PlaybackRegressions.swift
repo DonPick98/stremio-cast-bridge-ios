@@ -67,6 +67,19 @@ import Foundation
         for key in ["external","embedded","none","vlc_0"] {precondition(!RemoteTextStartup.indexCandidate(indexed,key:key))}
         precondition(!RemoteTextStartup.indexCandidate(single,key:"vlc_4"))
         precondition(RemoteTextStartup.remoteText(indexed,key:"vlc_4"))
+        // A return to RD after a failed local seek has the same media
+        // contract as the first automatic attempt. A prior *attempt* is not
+        // permission to read the entire file; keep an existing issue intact.
+        for mask in 0..<32 {
+            let loaded=mask&1 != 0, embedded=mask&2 != 0, independent=mask&4 != 0
+            let issue=mask&8 != 0, disabled=mask&16 != 0
+            let mode=RemoteTextStartup.startMode(hasLoaded:loaded,embedded:embedded,
+                independent:independent,knownIssue:issue,slotsDisabled:disabled)
+            if loaded || independent || !embedded {precondition(mode == .existing)}
+            else if issue {precondition(mode == .keepOff)}
+            else if disabled {precondition(mode == .unavailable)}
+            else {precondition(mode == .prepare)}
+        }
         for codec in ["mov_text","tx3g","webvtt","ttml","pgs","dvd_subtitle"] {
             let t=RDTrack(key:"vlc_3",language:"it",label:"Italiano",codec:codec)
             let mp4=RDPreparedMedia.native(audio:[a],subtitles:[t],defaultAudio:a.key,url:single.directURL,
