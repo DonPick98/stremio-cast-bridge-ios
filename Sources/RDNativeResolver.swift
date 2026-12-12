@@ -121,6 +121,15 @@ struct VideoCadenceProbe {
     }
 }
 
+enum CastQualityPolicy {
+    static func canOfferRemote(media:RDPreparedMedia,audio:String,subtitle:String)->Bool {
+        media.downloadID != nil && media.audio.count==1 && media.audio.first?.key==audio && subtitle=="none"
+    }
+    static func requiresPermission(copyable:Bool,burn:Bool,failedCopy:Bool,approved:Bool)->Bool {
+        !approved && (!copyable || burn || failedCopy)
+    }
+}
+
 enum CastReceiverVideoProfile: String {
     case classic, thirdGeneration, ultra, googleTV
 
@@ -149,6 +158,27 @@ enum CastReceiverVideoProfile: String {
                 video.isWithin(width:1920,height:1080,fps:60)
         }
         return !video.requiresConversion
+    }
+
+    // Never let the receiver silently pick another language in a
+    // progressive file. Multi-audio stays on the explicit track mapper.
+    func supportsOriginal(_ media:RDPreparedMedia, audioKey:String, modelName:String?) -> Bool {
+        guard media.audio.count == 1, let audio=media.audio.first, audio.key==audioKey,
+              media.defaultAudioKey==audioKey else { return false }
+        if canLoadDirect(media,audioKey:audioKey) || (media.directContentType=="video/mp4" && media.directCompatible && audio.canCopyForCast) { return true }
+        guard let video=media.video,video.width>0,video.height>0,video.frameRate>0,
+              (1...2).contains(audio.channels ?? 0) else {return false}
+        let codec=video.codec.lowercased()
+        let streamer=["google tv streamer","google tv streamer (4k)"].contains((modelName ?? "").lowercased().trimmingCharacters(in:.whitespaces))
+        if media.directContentType=="video/mp4",streamer,["av1","av01"].contains(codec) {
+            return audio.canCopyForCast && video.profile==0 && (1...13).contains(video.level) && video.isWithin(width:3840,height:2160,fps:60)
+        }
+        guard media.directContentType=="video/webm",["vorb","vorbis","opus"].contains(audio.codec.lowercased()) else {return false}
+        if ["vp80","vp8"].contains(codec) {
+            return video.isWithin(width:1920,height:1080,fps:video.height<=720 ? 60 : 30)
+        }
+        return allowsHEVC && ["vp90","vp9","vp09"].contains(codec) && [0,2].contains(video.profile)
+            && video.isWithin(width:3840,height:2160,fps:60)
     }
 
     func canLoadDirect(_ media:RDPreparedMedia, audioKey:String) -> Bool {
@@ -300,6 +330,7 @@ struct RDPreparedMedia {
     let duration: Double
     let requiresVideoConversion: Bool
     var video: VideoFormat? = nil
+    var downloadID:String? = nil
     fileprivate let variants: [String: String]
 
     static func native(audio:[RDTrack],subtitles:[RDTrack],defaultAudio:String,url:URL,contentType:String,direct:Bool,videoConversion:Bool,description:String,duration:Double,video:VideoFormat? = nil) -> Self {
@@ -448,6 +479,25 @@ struct RDNativeResolver {
         }
         return (download,unrestricted["filename"] as? String ?? download.lastPathComponent,id)
     }
+    // Conversion is opt-in. The service does not promise video packet copy,
+    // even for a playlist named "original". Never auto-select such a playlist.
+    func remoteCompatibilityURL(id:String,original:RDPreparedMedia,audioKey:String) async throws -> URL {
+        guard validID(id),original.downloadID==id,
+              original.audio.count==1,original.audio.first?.key==audioKey else {throw RDResolverError.invalidTrack}
+        let metadata=try await api("streaming/mediaInfos/\(id)")
+        try Task.checkCancellation()
+        guard let details=metadata["details"] as? [String:Any],
+              let streams=details["audio"] as? [String:Any],streams.count==1,
+              let track=tracks(streams).first else {throw RDResolverError.invalidTrack}
+        let response=try await api("streaming/transcode/\(id)")
+        try Task.checkCancellation()
+        guard let variants=response["apple"] as? [String:Any],let high=variants["high"] as? String else {throw RDResolverError.invalidStream}
+        let remote=RDPreparedMedia(audio:[track],subtitles:[],defaultAudioKey:track.key,directURL:original.directURL,
+            directContentType:original.directContentType,directCompatible:false,videoDescription:original.videoDescription,
+            duration:original.duration,requiresVideoConversion:true,variants:["high":high])
+        return try remote.streamURL(audio:track.key,quality:.high)
+    }
+
     /// Legacy RD conversion metadata, retained for resolver regression coverage.
     func prepare(directLink: URL) async throws -> RDPreparedMedia {
         let file = try await originalFile(directLink:directLink)

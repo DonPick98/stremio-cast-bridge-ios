@@ -1,3 +1,7 @@
+# Candidata 0.8.16 (77) · FT-007 · fix/castbridge-reliability-75
+
+Base 76 e35202df. Prima il file originale se il ricevitore può riprodurlo con la traccia richiesta, poi copia video e adattamento audio. Conservare il catalogo VLC. Il nome di una variante RD non dimostra equivalenza. Vietata ricodifica video automatica senza scelta. La conversione locale si autorizza solo per la sorgente corrente. Opzione remota alta solo su richiesta per audio singolo confermato e sottotitoli spenti. Il cambio di traccia rivaluta il file originale. Controllare AV1 su Google TV Streamer, WebM, HEVC con doppio audio, PGS, ASS, selezione rapida e ripresa. Verificare anche la variante HLS RD reale, la continuità con schermo bloccato e i consumi A/B. CB-001/005/014/019 e FT-003 restano da collaudare.
+
 # Candidata 0.8.15 (76) · fix/castbridge-reliability-75
 
 Estende la 75 (38b7a0e3). CB-005/007: alternativa visibile nel menu rapido, una riga per traccia pronta. CB-008: ignora Play/Pausa superati durante riconnessione e prima del fallback diretto. CB-014/019: Auto Sync automatico sospeso in risparmio energetico o forte pressione termica, messaggi duplicati al proxy evitati, cronologia HLS ridotta solo dietro la TV sopra 192 MiB. Test Swift su 130 segmenti, cinque ritardi e un salto di sequenza. Verificare su TV anche pausa lunga, streaming ad alto bitrate, controllo remoto a schermo bloccato e ripresa. La produzione HLS può ancora raggiungere il tetto di 256 MiB in pausa prolungata. Verificare la visibilità del testo, non solo il successo del comando.

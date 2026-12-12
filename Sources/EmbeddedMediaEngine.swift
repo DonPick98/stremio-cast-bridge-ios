@@ -137,7 +137,7 @@ enum EmbeddedMediaError: LocalizedError {
         let selected = audio.first(where:{aliases.contains($0.language.lowercased())}) ?? audio[0]
         let extensionHint = filename.map { ($0 as NSString).pathExtension.lowercased() } ?? ""
         let ext = extensionHint.isEmpty ? url.pathExtension.lowercased() : extensionHint
-        let type = ["mp4","m4v","mov"].contains(ext) ? "video/mp4" : "video/x-matroska"
+        let type = ["mp4","m4v","mov"].contains(ext) ? "video/mp4" : (ext == "webm" ? "video/webm" : "video/x-matroska")
         let direct = type == "video/mp4" && videoSafe && profile > 0 && audioSafe
         let duration = Double(media.length.intValue)/1000
         return RDPreparedMedia.native(audio:audio,subtitles:readTracks(VLCMediaTracksInformationTypeText),defaultAudio:selected.key,url:url,contentType:type,direct:direct,videoConversion:format.requiresConversion,description:"\(codec(video).uppercased()) · \(format.label)",duration:duration,video:format)

@@ -65,6 +65,7 @@ struct ContentView: View {
                         HStack(spacing:8){ProgressView().controlSize(.small);Text(cast.subtitlePreparation).font(.footnote).foregroundStyle(.secondary)}
                             .frame(maxWidth:.infinity,alignment:.leading)
                     }
+                    if cast.awaitingQualityChoice { qualityOptions }
                     if let issue = cast.playbackIssue {
                         Label(issue,systemImage:"exclamationmark.circle").font(.subheadline).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true).castCard()
                     }
@@ -82,7 +83,7 @@ struct ContentView: View {
                     if cast.hasLoaded || cast.playing || (cast.loading && cast.duration > 0) { playerCard }
                     if let media = cast.prepared {
                         optionsCard(media)
-                        if !cast.hasLoaded { playButton }
+                        if !cast.hasLoaded && !cast.awaitingQualityChoice { playButton }
                     }
                 }.padding(.horizontal,22).padding(.top,20).padding(.bottom,32)
                     .frame(maxWidth:600).frame(maxWidth:.infinity)
@@ -268,7 +269,9 @@ struct ContentView: View {
             Divider()
             VStack(alignment:.leading,spacing:6) {
                 Text("Sorgente · \(media.videoDescription)")
-                Label(cast.processingDetail,systemImage:cast.localProcessing ? "iphone" : "play.tv")
+                Label(cast.deliveryLabel,systemImage:cast.localProcessing ? "iphone" : "play.tv")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                Text(cast.processingDetail)
             }.font(.footnote).foregroundStyle(.secondary).padding(.vertical,14).frame(maxWidth:.infinity,alignment:.leading)
         }.padding(.horizontal,20).background(CastPalette.surface,in:RoundedRectangle(cornerRadius:24))
     }
@@ -277,6 +280,30 @@ struct ContentView: View {
         if action == .online || action == .auto { autoStartSubtitles = action == .auto; showOnlineSubtitles=true }
         else if action == .sync { showSubtitleSync=true }
         else if action == .separate { cast.trySeparateText() }
+    }
+    private var qualityOptions:some View {
+        VStack(alignment:.leading,spacing:12) {
+            Label("Mantieni la qualità originale",systemImage:"film")
+                .font(.headline)
+            Text("Puoi cambiare sorgente o traccia. La conversione può ridurre risoluzione e qualità e alterare l’HDR.")
+                .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            Button { cast.changeSource() } label: {
+                Label("Scegli un’altra sorgente",systemImage:"rectangle.stack")
+            }
+            if cast.canOfferRemote {
+                Button { cast.useRemoteConversion() } label: {
+                    if cast.remotePreparing { ProgressView() }
+                    else {Label("Converti su Real-Debrid",systemImage:"cloud")}
+                }.disabled(!cast.connected || cast.remotePreparing)
+                Text("La TV riceve direttamente la versione convertita in alta qualità. Attivando i sottotitoli l’app ricalcola il percorso.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Button { cast.allowLocalConversion() } label: {
+                Label("Consenti conversione su iPhone",systemImage:"iphone")
+            }.disabled(!cast.connected || cast.remotePreparing)
+            Text("Solo per questa sorgente. Restano disponibili le tracce del file.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }.buttonStyle(.plain).foregroundStyle(CastPalette.accent).castCard()
     }
     private var playButton: some View {
         Button { cast.load(preservePosition:cast.hasLoaded) } label: {

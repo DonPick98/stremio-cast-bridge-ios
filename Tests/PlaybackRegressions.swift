@@ -1,7 +1,42 @@
 import Foundation
 
 @main struct PlaybackRegressions {
+    static func checkOriginalVideo() {
+        let a=RDTrack(key:"vlc_2",language:"it",label:"IT",codec:"aac",channels:2)
+        let b=RDTrack(key:"vlc_3",language:"en",label:"EN",codec:"opus",channels:2)
+        let google=CastReceiverVideoProfile.googleTV
+        func fixture(_ type:String,_ tracks:[RDTrack],_ codec:String)->RDPreparedMedia {
+            var item=RDPreparedMedia.native(audio:tracks,subtitles:[RDTrack(key:"vlc_4",language:"it",label:"IT",codec:"subt")],
+                defaultAudio:tracks[0].key,url:URL(string:"https://example.invalid/test")!,contentType:type,
+                direct:false,videoConversion:false,description:"fixture",duration:300,
+                video:VideoFormat(codec:codec,width:1920,height:1080,frameRate:24,profile:codec=="h264" ? 100:0,level:codec=="av01" ? 12:41))
+            item.downloadID="fixture"
+            return item
+        }
+        let single=fixture("video/mp4",[a],"h264")
+        let multi=fixture("video/mp4",[a,b],"h264")
+        precondition(google.supportsOriginal(single,audioKey:a.key,modelName:nil))
+        precondition(!google.supportsOriginal(multi,audioKey:a.key,modelName:nil))
+        precondition(!google.supportsOriginal(single,audioKey:b.key,modelName:nil))
+        let web=fixture("video/webm",[b],"vp90")
+        precondition(google.supportsOriginal(web,audioKey:b.key,modelName:"Google TV Streamer"))
+        precondition(!CastReceiverVideoProfile.classic.supportsOriginal(web,audioKey:b.key,modelName:nil))
+        let av1=fixture("video/mp4",[a],"av01")
+        precondition(google.supportsOriginal(av1,audioKey:a.key,modelName:"Google TV Streamer (4K)"))
+        precondition(!google.supportsOriginal(av1,audioKey:a.key,modelName:"Chromecast with Google TV"))
+        precondition(CastQualityPolicy.canOfferRemote(media:single,audio:a.key,subtitle:"none"))
+        precondition(!CastQualityPolicy.canOfferRemote(media:multi,audio:a.key,subtitle:"none"))
+        for subtitle in ["vlc_4","external","embedded"] {
+            precondition(!CastQualityPolicy.canOfferRemote(media:single,audio:a.key,subtitle:subtitle))
+        }
+        for copy in [true,false] { for burn in [true,false] { for failed in [true,false] {
+            let mustAsk=CastQualityPolicy.requiresPermission(copyable:copy,burn:burn,failedCopy:failed,approved:false)
+            precondition(mustAsk == (!copy || burn || failed))
+            precondition(!CastQualityPolicy.requiresPermission(copyable:copy,burn:burn,failedCopy:failed,approved:true))
+        }}}
+    }
     static func main() {
+        checkOriginalVideo()
         var buffering=BufferingConnectionAssessment()
         let stream=UUID(), replacement=UUID()
         func notice(_ t:Double,_ id:UUID,local:Bool=true,offline:Bool=false,fail:Double?=nil,active:Bool=true)->BufferingConnectionNotice? {
