@@ -66,6 +66,9 @@ struct ContentView: View {
                             .frame(maxWidth:.infinity,alignment:.leading)
                     }
                     if cast.awaitingQualityChoice { qualityOptions }
+                    else if cast.remotePreparing && !cast.subtitleDownloadBusy {
+                        HStack { ProgressView(); Text("Preparo i sottotitoli per la TV…").font(.footnote) }
+                    }
                     if let issue = cast.playbackIssue {
                         Label(issue,systemImage:"exclamationmark.circle").font(.subheadline).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true).castCard()
                     }
@@ -295,7 +298,11 @@ struct ContentView: View {
                     if cast.remotePreparing { ProgressView() }
                     else {Label("Converti su Real-Debrid",systemImage:"cloud")}
                 }.disabled(!cast.connected || cast.remotePreparing)
-                Text("La TV riceve direttamente la versione convertita in alta qualità. Attivando i sottotitoli l’app ricalcola il percorso.")
+                Text("La TV riceve il video da Real-Debrid. L’iPhone invia separatamente i sottotitoli di testo.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if !cast.canOfferRemote && cast.prepared?.audio.count == 1 && cast.selectedSubtitle.hasPrefix("vlc_") {
+                Text("Per il video remoto scegli una traccia di testo oppure cerca su Stremio e OpenSubtitles. I sottotitoli a immagini richiedono l’iPhone.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Button { cast.allowLocalConversion() } label: {

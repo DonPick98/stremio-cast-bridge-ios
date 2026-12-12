@@ -123,7 +123,14 @@ struct VideoCadenceProbe {
 
 enum CastQualityPolicy {
     static func canOfferRemote(media:RDPreparedMedia,audio:String,subtitle:String)->Bool {
-        media.downloadID != nil && media.audio.count==1 && media.audio.first?.key==audio && subtitle=="none"
+        guard media.downloadID != nil, media.audio.count==1, media.audio.first?.key==audio else {return false}
+        if ["none","external","embedded"].contains(subtitle) {return true}
+        guard let track=media.subtitles.first(where:{$0.key==subtitle}) else {return false}
+        return track.isRemoteText
+    }
+    static func canSendRemote(subtitle:String,registeredID:Int?,independent:Bool)->Bool {
+        if subtitle=="none" {return true}
+        return independent || (["embedded","external"].contains(subtitle) && registeredID != nil)
     }
     static func requiresPermission(copyable:Bool,burn:Bool,failedCopy:Bool,approved:Bool)->Bool {
         !approved && (!copyable || burn || failedCopy)
@@ -308,6 +315,12 @@ struct VideoFormat: Equatable {
 extension RDTrack {
     var canCopyForCast:Bool {
         ["aac","mp3"].contains(codec.lowercased()) && (1...2).contains(channels ?? 0)
+    }
+
+    // This file is also compiled by the standalone resolver tests.
+    var isRemoteText:Bool {
+        let value=codec.lowercased().trimmingCharacters(in:CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
+        return ["subt","srt","subrip","utf8","ssa","ass","webv","wvtt","webvtt","tx3g","mov_text","text","ttml","stpp"].contains(value)
     }
 
     var isBitmapSubtitle:Bool {

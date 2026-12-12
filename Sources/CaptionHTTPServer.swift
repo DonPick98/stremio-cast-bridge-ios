@@ -13,6 +13,12 @@ final class CaptionHTTPServer: @unchecked Sendable {
     private var connections:[UUID:NWConnection] = [:]
     private var assets:[String:(Data,String)] = [:]
     private var order:[String] = []
+    private var requestedAssets=Set<String>()
+    func receivedGET(for path:String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning:self.requestedAssets.contains(path)) }
+        }
+    }
     private var state = Data("{}".utf8)
     private var stateEpoch = ""
     private var port:UInt16 = 0
@@ -42,7 +48,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
         }
     }
     func setState(epoch:String,data:Data){queue.async { if data.count <= 16384 {self.stateEpoch=epoch;self.state=data} }}
-    func clearAssets(){queue.async{self.assets.removeAll();self.order.removeAll()}}
+    func clearAssets(){queue.async{self.assets.removeAll();self.order.removeAll();self.requestedAssets.removeAll()}}
     func publish(_ data:Data,format:CaptionFormat) async throws -> URL {
         try await publish(data,extension:format.rawValue,type:format == .vtt ? "text/vtt; charset=utf-8":"text/plain; charset=utf-8",font:false)
     }
@@ -57,7 +63,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
             let path=self.prefix+UUID().uuidString+"."+ext
             self.assets[path]=(data,type);if !font{self.order.append(path)}
             while !self.order.isEmpty && (self.order.count > 24 || self.assets.values.reduce(0,{$0+$1.0.count}) > 33_554_432) {
-                let old=self.order.removeFirst();self.assets.removeValue(forKey:old)
+                let old=self.order.removeFirst();self.assets.removeValue(forKey:old);self.requestedAssets.remove(old)
             }
             c.resume(returning:URL(string:"http://\(self.localIP):\(self.port)\(path)")!)
         }}
@@ -90,6 +96,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
                     self.reply(id,status:200,type:"application/json",body:self.state,head:parts[0] == "HEAD");return
                 }
                 guard let asset=self.assets[url.path] else {self.reply(id,status:410);return}
+                if parts[0]=="GET",url.path.hasSuffix(".vtt") {self.requestedAssets.insert(url.path)}
                 self.reply(id,status:200,type:asset.1,body:asset.0,head:parts[0] == "HEAD")
             }else if done || error != nil{self.close(id)}else{self.read(connection,id:id,buffer:buffer)}
         }
@@ -143,6 +150,10 @@ final class CaptionHTTPServer: @unchecked Sendable {
         // Keep the previous URLs alive until the replacement LOAD is acknowledged.
         previous?.stop();previous=server;server=candidate;installed=true
         urls=next;window=nextWindow;scale=timeScale;self.identity=identity;self.peer=peer
+    }
+    func receivedRequest(for url:URL) async -> Bool {
+        guard let server,url.path.hasPrefix(server.prefix) else {return false}
+        return await server.receivedGET(for:url.path)
     }
     func acknowledge(){previous?.stop();previous=nil}
     func cancelPreparation(){revision=UUID()}

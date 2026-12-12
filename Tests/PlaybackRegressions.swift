@@ -27,7 +27,18 @@ import Foundation
         precondition(CastQualityPolicy.canOfferRemote(media:single,audio:a.key,subtitle:"none"))
         precondition(!CastQualityPolicy.canOfferRemote(media:multi,audio:a.key,subtitle:"none"))
         for subtitle in ["vlc_4","external","embedded"] {
-            precondition(!CastQualityPolicy.canOfferRemote(media:single,audio:a.key,subtitle:subtitle))
+            precondition(CastQualityPolicy.canOfferRemote(media:single,audio:a.key,subtitle:subtitle))
+            precondition(!CastQualityPolicy.canOfferRemote(media:multi,audio:a.key,subtitle:subtitle))
+            precondition(!CastQualityPolicy.canSendRemote(subtitle:subtitle,registeredID:nil,independent:false))
+            precondition(CastQualityPolicy.canSendRemote(subtitle:subtitle,registeredID:2,independent:false) == (subtitle != "vlc_4"))
+        }
+        precondition(CastQualityPolicy.canSendRemote(subtitle:"none",registeredID:nil,independent:false))
+        precondition(!CastQualityPolicy.canOfferRemote(media:single,audio:a.key,subtitle:"vlc_99"))
+        for raw in ["SSA ","ass","srt","subt","tx3g","wvtt","utf8","stpp"] {
+            precondition(RDTrack(key:"vlc_1",language:"it",label:"test",codec:raw).isRemoteText)
+        }
+        for raw in ["bdpg","pgs","dvd_subtitle","dvbs","unknown"] {
+            precondition(!RDTrack(key:"vlc_1",language:"it",label:"test",codec:raw).isRemoteText)
         }
         for copy in [true,false] { for burn in [true,false] { for failed in [true,false] {
             let mustAsk=CastQualityPolicy.requiresPermission(copyable:copy,burn:burn,failedCopy:failed,approved:false)

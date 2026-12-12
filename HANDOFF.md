@@ -1,3 +1,7 @@
+# Candidata 0.8.17 (78) · FT-007 · fix/castbridge-reliability-75
+
+Base 77 7fe4addf. Real-Debrid solo su scelta esplicita, audio singolo verificato. Il video resta remoto anche cambiando sottotitoli testuali. Preparazione WebVTT sull’iPhone prima di LOAD, blocco se manca l’ID selezionato. Riuso URL per cambi e sincronizzazione. Verifica GET dopo 15 s, che non dimostra la visibilità a schermo. Tracce bitmap e audio multiplo restano nel percorso originale/locale. Provare SRT/ASS, Stremio, OpenSubtitles, ritardo, cambio durante pausa e blocco iPhone. Confermare su TV la compatibilità CORS del manifest reale e la ricezione del testo, inclusi seek e rientro.
+
 # Candidata 0.8.16 (77) · FT-007 · fix/castbridge-reliability-75
 
 Base 76 e35202df. Prima il file originale se il ricevitore può riprodurlo con la traccia richiesta, poi copia video e adattamento audio. Conservare il catalogo VLC. Il nome di una variante RD non dimostra equivalenza. Vietata ricodifica video automatica senza scelta. La conversione locale si autorizza solo per la sorgente corrente. Opzione remota alta solo su richiesta per audio singolo confermato e sottotitoli spenti. Il cambio di traccia rivaluta il file originale. Controllare AV1 su Google TV Streamer, WebM, HEVC con doppio audio, PGS, ASS, selezione rapida e ripresa. Verificare anche la variante HLS RD reale, la continuità con schermo bloccato e i consumi A/B. CB-001/005/014/019 e FT-003 restano da collaudare.
