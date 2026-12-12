@@ -1,0 +1,87 @@
+name: Cast Bridge · isolated simulator 89
+
+on:
+  push:
+    branches:
+      - test/qa-ios-runtime-89
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cast-runtime-test-89
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    if: github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/qa-ios-runtime-89' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      COCOAPODS_DISABLE_STATS: "true"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      LANG: en_US.UTF-8
+    steps:
+      - name: Checkout test harness and its direct parent
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Pin reviewed app by tree, reject any non-lab change
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n1 HEAD | awk '{print NF}')" = 2
+          base="$(git rev-parse HEAD^1)"
+          test "$(git rev-parse "$base^{tree}")" = 5cb0bd566cc9657b3efb2f1e08dfc43f70b7778b
+          python3 - <<'PY'
+          import subprocess as sp
+          expected=set([
+              '.github/workflows/qa-ios-runtime.yml',
+              'Tests/QARuntime/QAEnvironment.swift', 'Tests/QARuntime/QAPlayerUITests.swift',
+              'Tests/QARuntime/QAReceiver.swift', 'Tests/QARuntime/fixtures89.py',
+              'Tests/QARuntime/loopback89.py', 'Tests/QARuntime/stage89.py',
+              'Tests/QARuntime/verify-index.mjs',
+          ])
+          changes=sp.check_output(['git','diff','--no-renames','--name-status','-z','HEAD^1','HEAD']).decode().strip('\0').split('\0')
+          if len(changes)!=2*len(expected) or set(changes[::2])!={'A'} or set(changes[1::2])!=expected:
+              raise SystemExit('Only the eight new lab files are accepted')
+          for path in expected:
+              if not sp.check_output(['git','ls-tree','HEAD','--',path]).startswith(b'100644 blob '):
+                  raise SystemExit('Lab files must be regular files')
+          PY
+          echo "QA_PARENT=$base" >> "$GITHUB_ENV"
+          echo "Verified application tree: $(git rev-parse "$base^{tree}")"
+
+      - name: Check native toolchain and local video encoders
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          pod --version
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+          ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/qa-encoders"
+          grep -q 'libx264 ' "$RUNNER_TEMP/qa-encoders"
+          grep -q 'libx265 ' "$RUNNER_TEMP/qa-encoders"
+          node --version
+
+      - name: Synthesize timecoded MKVs and two HLS streams on runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B Tests/QARuntime/fixtures89.py "$RUNNER_TEMP/qa-media" --4k
+          node Tests/QARuntime/verify-index.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/qa-media"
+
+      - name: Build original app target with isolated transports and exercise native UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B Tests/QARuntime/stage89.py "$GITHUB_WORKSPACE" "$QA_PARENT" \
+            --ios --fixtures "$RUNNER_TEMP/qa-media" --meter-mbps 2 \
+            --report "$RUNNER_TEMP/qa-report.json"
