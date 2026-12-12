@@ -9,7 +9,11 @@ final class StubProtocol: URLProtocol {
             let (status, object) = try Self.handler(request)
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: try JSONSerialization.data(withJSONObject: object))
+            if let playlist=object["mockPlaylist"] as? String {
+                client?.urlProtocol(self,didLoad:Data(playlist.utf8))
+            } else {
+                client?.urlProtocol(self, didLoad: try JSONSerialization.data(withJSONObject: object))
+            }
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
@@ -58,8 +62,14 @@ actor ProgressLog {
         let subtitleCodec = "ass"
         var unavailable = false
         var responseHost = "1.download.real-debrid.com"
+        var mockPlaylist="#EXTM3U\n#EXTINF:6,\npart.ts"
         var audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
         StubProtocol.handler = { request in
+            if request.url?.host=="stream.real-debrid.com" {
+                precondition(request.value(forHTTPHeaderField:"Authorization")==nil)
+                precondition(request.url?.path=="/t/test/eng1/none/aac/high.m3u8")
+                return (200,["mockPlaylist":mockPlaylist])
+            }
             precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + String(repeating: "a", count: 30))
             switch request.url!.lastPathComponent {
             case "link":
@@ -93,6 +103,13 @@ actor ProgressLog {
         audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"],"eng1":["lang_iso":"eng","codec":"aac"]]
         let multiple = try await resolver.prepare(directLink:link)
         precondition(!multiple.directCompatible && multiple.directAudioNotice?.contains("sceglie l’audio del file") == true)
+        unavailable=false
+        var multi=multiple
+        multi.downloadID="test"
+        let remote=try await resolver.remoteCompatibilityURL(id:"test",original:multi,audioKey:"eng1")
+        precondition(remote.path=="/t/test/eng1/none/aac/high.m3u8")
+        mockPlaylist="<html>expired</html>"
+        do { _ = try await resolver.remoteCompatibilityURL(id:"test",original:multi,audioKey:"eng1"); fatalError("Invalid playlist accepted") } catch RDResolverError.invalidStream {}
         audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
         responseHost = "example.com"
         do { _ = try await resolver.prepare(directLink: link); fatalError("Untrusted download accepted") } catch RDResolverError.invalidStream {}

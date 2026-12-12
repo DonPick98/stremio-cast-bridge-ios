@@ -1,3 +1,7 @@
+# 0.8.22 (83) · FT-007 · fix/castbridge-reliability-75
+
+Base 82 45107536. Opzioni di riproduzione permette di avviare Real-Debrid o tornare al file originale. Su più tracce serve una corrispondenza univoca di lingua e una playlist HLS valida prima del cambio. L’URL si riusa solo per lo stesso audio e file. Audio con lingua duplicata o non identificata resta sul percorso originale. L’API non garantisce il contenuto sonoro delle varianti. Test offline per cambio lingua, errori playlist e sottotitoli di testo. Da provare su TV con account reale, pausa e cambio audio, sottotitoli incorporati ed esterni.
+
 # 0.8.21 (82) · FT-005 · fix/castbridge-reliability-75
 
 Base 81 66d16235. Rilevamento AltStore Classic e SideStore in primo piano e prima del passaggio allo store. Preferenza persistente in Aggiornamenti e nell’avviso. Automatico dà priorità ad AltStore. Se manca lo store scelto non aprire automaticamente un altro. Test su selezione e link. Verificare su iPhone con entrambi gli store, AltServer raggiungibile, firma, estensione e dati dopo aggiornamento.

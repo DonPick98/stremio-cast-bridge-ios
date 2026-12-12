@@ -492,9 +492,35 @@ import Network
         conversionApproved=true
         load(preservePosition:true)
     }
+    var canChangeDelivery:Bool {
+        connected && !busy && !episodeBusy && !checkingStream && !loading && !loadPending &&
+        !remotePreparing && !subtitleDownloadBusy && subtitleRequest==nil &&
+        timeline.target==nil && timeline.queuedTarget==nil && (!hasLoaded || ownsCurrentMedia)
+    }
+    var remoteOptionHint:String {
+        guard let prepared,prepared.downloadID != nil else{return "Questa sorgente non ha un identificativo Real-Debrid."}
+        guard CastQualityPolicy.uniqueAudio(prepared.audio,key:selectedAudio) != nil else {
+            return "Lingua sconosciuta o più tracce nella stessa lingua. Scegli un’altra traccia oppure usa il file originale."
+        }
+        guard canOfferRemote else {return "Scegli sottotitoli di testo, anche esterni. Le tracce a immagini richiedono l’iPhone."}
+        guard connected else{return "Collega la TV per avviare la conversione."}
+        return "La conversione può ridurre risoluzione e qualità e alterare l’HDR. I sottotitoli di testo passano dall’iPhone."
+    }
     func useRemoteConversion() {
-        guard awaitingQualityChoice else {return}
+        guard canChangeDelivery,canOfferRemote else{return}
+        trackApplyTask?.cancel();trackApplyTask=nil;trackChangePending=false
+        playbackIssue=nil
         prepareRemotePlayback(reusing:nil)
+    }
+    func useOriginalSource() {
+        guard canChangeDelivery,remoteConverted else{return}
+        capturePosition()
+        cancelRemotePreparation()
+        trackApplyTask?.cancel();trackApplyTask=nil;trackChangePending=false
+        activeRemoteURL=nil
+        forceLocalPlayback=false;conversionApproved=false
+        playbackIssue=nil
+        startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
     }
     private func remoteTextFailure() {
         remoteCaptionError=true
@@ -525,20 +551,27 @@ import Network
                     && self.prepared?.directURL==media.directURL && self.castSession?.device.ipAddress==peer
             }
             let url:URL
-            if let existing {url=existing}
+            if let existing,self.loadedAudioKey==audio,self.loadedSourceInput==media.directURL {url=existing}
             else {
                 let config=URLSessionConfiguration.ephemeral
                 config.timeoutIntervalForRequest=8;config.timeoutIntervalForResource=12
                 let session=URLSession(configuration:config)
                 defer {session.invalidateAndCancel()}
                 let resolver=RDNativeResolver(apiKey:key,session:session)
-                let candidate=try? await resolver.remoteCompatibilityURL(id:id,original:media,audioKey:audio)
-                guard current(),self.subtitleIdentity==picked else{return}
-                guard let candidate else {
-                    self.playbackIssue="Versione remota non disponibile. Puoi cambiare sorgente o usare l’iPhone."
+                do {
+                    url=try await resolver.remoteCompatibilityURL(id:id,original:media,audioKey:audio)
+                } catch {
+                    guard current(),self.subtitleIdentity==picked else{return}
+                    if self.hasLoaded,self.remoteConverted,self.loadedAudioKey != audio,
+                       let previous=media.audio.first(where:{$0.key==self.loadedAudioKey}) {
+                        self.selectedAudio=previous.key
+                        PlaybackPreferences.remember(audio:previous,subtitle:nil)
+                        self.playbackIssue="Audio non confermato da Real-Debrid. Resta attiva la traccia precedente. Torna al file originale per cambiare lingua."
+                    } else {
+                        self.playbackIssue=media.audio.count>1 ? "Real-Debrid non conferma la traccia o la playlist scelta. Prova il file originale." : "Versione remota non disponibile. Puoi cambiare sorgente o usare l’iPhone."
+                    }
                     return
                 }
-                url=candidate
             }
             guard current(),self.subtitleIdentity==picked else{return}
             if self.selectedEmbeddedText && !self.captionIsIndependent {
@@ -579,6 +612,9 @@ import Network
             self.capturePosition()
             self.subtitleIssue=nil;self.subtitlePlaybackWarning=nil
             self.awaitingQualityChoice=false
+            self.conversionApproved=false
+            self.backgroundServiceStopped=false
+            self.playbackEnergy.begin()
             self.stopLocalProcessing()
             self.streamRequests.invalidate()
             self.timeline.begin(at:self.lastGoodPosition)
@@ -2681,7 +2717,12 @@ import Network
         }
         guard ownsCurrentMedia else { return }
         trackChangePending = false
-        if loadedAudioKey != selectedAudio { load(preservePosition:true); return }
+        if loadedAudioKey != selectedAudio {
+            if remoteConverted && !canOfferRemote {
+                playbackIssue="La traccia scelta richiede il file originale. Verifico la compatibilità con la TV."
+            }
+            load(preservePosition:true); return
+        }
         if remoteConverted,canOfferRemote {
             load(preservePosition:true);return
         }

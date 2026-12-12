@@ -291,7 +291,7 @@ struct ContentView: View {
                     label: { quickTrackLabel("Sottotitoli",selection:subtitleSummary(media),icon:"captions.bubble") }
                     .buttonStyle(.plain)
             }.padding(.vertical,18).id(cast.sourceRevision)
-            Button { showTrackOptions = true } label: { optionRow(icon:"slider.horizontal.3",title:"Opzioni tracce",detail:"Sincronizzazione e dettagli") }.buttonStyle(.plain)
+            Button { showTrackOptions = true } label: { optionRow(icon:"slider.horizontal.3",title:"Opzioni di riproduzione",detail:"Real-Debrid, audio e sottotitoli") }.buttonStyle(.plain)
             Divider().padding(.leading,38)
             Button { showSubtitleAppearance = true } label: { optionRow(icon:"textformat.size",title:"Aspetto sottotitoli",detail:"Anteprima e preferenze") }.buttonStyle(.plain)
             Divider()
@@ -322,12 +322,12 @@ struct ContentView: View {
                 Button { cast.useRemoteConversion() } label: {
                     if cast.remotePreparing { ProgressView() }
                     else {Label("Converti su Real-Debrid",systemImage:"cloud")}
-                }.disabled(!cast.connected || cast.remotePreparing)
+                }.disabled(!cast.canChangeDelivery)
                 Text("La TV riceve il video da Real-Debrid. L’iPhone invia separatamente i sottotitoli di testo.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            if !cast.canOfferRemote && cast.prepared?.audio.count == 1 && cast.selectedSubtitle.hasPrefix("vlc_") {
-                Text("Per il video remoto scegli una traccia di testo oppure cerca su Stremio e OpenSubtitles. I sottotitoli a immagini richiedono l’iPhone.")
+            if !cast.canOfferRemote {
+                Text(cast.remoteOptionHint)
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Button { cast.allowLocalConversion() } label: {
@@ -467,6 +467,39 @@ private struct TrackSelectionSheet:View,Equatable {
     }
 }
 
+private struct DeliveryOptions:View {
+    @EnvironmentObject private var cast:CastController
+    @Environment(\.dismiss) private var dismiss
+    var body:some View {
+        Section {
+            Label(cast.deliveryLabel,systemImage:cast.localProcessing ? "iphone":"play.tv")
+                .font(.subheadline)
+            if cast.remoteConverted {
+                Button {
+                    cast.useOriginalSource()
+                    dismiss()
+                } label: { Label("Torna al file originale",systemImage:"film") }
+                    .disabled(!cast.canChangeDelivery)
+            } else {
+                Button {
+                    cast.useRemoteConversion()
+                    dismiss()
+                } label: { Label("Converti su Real-Debrid",systemImage:"cloud") }
+                    .disabled(!cast.canChangeDelivery || !cast.canOfferRemote)
+            }
+        } header: {
+            Text("Riproduzione video")
+        } footer: {
+            VStack(alignment:.leading,spacing:6) {
+                Text(cast.remoteOptionHint)
+                if (cast.prepared?.audio.count ?? 0)>1 && cast.canOfferRemote {
+                    Text("Prima del cambio verifico la lingua e la playlist. Puoi cambiare audio anche durante il film.")
+                }
+            }
+        }
+    }
+}
+
 private struct TrackOptionsView: View {
     @EnvironmentObject private var cast: CastController
     @Environment(\.dismiss) private var dismiss
@@ -478,6 +511,7 @@ private struct TrackOptionsView: View {
         NavigationStack {
             Form {
                 if let media = cast.prepared {
+                    DeliveryOptions()
                     Section {
                         Button { trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:true) } label: {
                             Label("Scegli traccia audio",systemImage:"waveform")
@@ -529,7 +563,7 @@ private struct TrackOptionsView: View {
                         }
                     }
                 }
-            }.navigationTitle("Audio e sottotitoli").navigationBarTitleDisplayMode(.inline)
+            }.navigationTitle("Opzioni di riproduzione").navigationBarTitleDisplayMode(.inline)
                 .safeAreaInset(edge:.bottom) {
                     if !cast.hasLoaded {
                     Button { cast.load(preservePosition:cast.hasLoaded); dismiss() } label: {

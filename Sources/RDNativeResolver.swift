@@ -122,8 +122,36 @@ struct VideoCadenceProbe {
 }
 
 enum CastQualityPolicy {
+    static func languageID(_ value:String)->String? {
+        let code=value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+            .split(whereSeparator:{$0=="-" || $0=="_"}).first.map(String.init) ?? ""
+        guard (2...3).contains(code.count),code.allSatisfy({$0.isASCII && $0.isLetter}),
+              !["und","unk","mul","mis","zxx","xxx"].contains(code) else{return nil}
+        let aliases=["fre":"fra","ger":"deu","chi":"zho","dut":"nld","cze":"ces","gre":"ell","rum":"ron"]
+        let language=Locale.LanguageCode(aliases[code] ?? code)
+        return language.identifier(.alpha2)
+    }
+    static func uniqueAudio(_ tracks:[RDTrack],key:String)->RDTrack? {
+        guard let picked=tracks.first(where:{$0.key==key}) else{return nil}
+        if tracks.count==1 {return picked}
+        guard let lang=languageID(picked.language),
+              tracks.filter({languageID($0.language)==lang}).count==1 else{return nil}
+        return picked
+    }
+    static func remoteAudio(_ local:[RDTrack],key:String,server:[RDTrack])->RDTrack? {
+        guard local.count==server.count,let picked=uniqueAudio(local,key:key) else{return nil}
+        if local.count==1 {
+            if let a=languageID(picked.language),let b=languageID(server[0].language),a != b {return nil}
+            return server[0]
+        }
+        guard let lang=languageID(picked.language) else{return nil}
+        let candidates=server.filter{languageID($0.language)==lang}
+        guard candidates.count==1,let match=candidates.first,
+              languageID(String(match.key.prefix(while:{$0.isLetter})))==lang else{return nil}
+        return match
+    }
     static func canOfferRemote(media:RDPreparedMedia,audio:String,subtitle:String)->Bool {
-        guard media.downloadID != nil, media.audio.count==1, media.audio.first?.key==audio else {return false}
+        guard media.downloadID != nil,uniqueAudio(media.audio,key:audio) != nil else {return false}
         if ["none","external","embedded"].contains(subtitle) {return true}
         guard let track=media.subtitles.first(where:{$0.key==subtitle}) else {return false}
         return track.isRemoteText
@@ -496,19 +524,38 @@ struct RDNativeResolver {
     // even for a playlist named "original". Never auto-select such a playlist.
     func remoteCompatibilityURL(id:String,original:RDPreparedMedia,audioKey:String) async throws -> URL {
         guard validID(id),original.downloadID==id,
-              original.audio.count==1,original.audio.first?.key==audioKey else {throw RDResolverError.invalidTrack}
+              CastQualityPolicy.uniqueAudio(original.audio,key:audioKey) != nil else {throw RDResolverError.invalidTrack}
         let metadata=try await api("streaming/mediaInfos/\(id)")
         try Task.checkCancellation()
         guard let details=metadata["details"] as? [String:Any],
-              let streams=details["audio"] as? [String:Any],streams.count==1,
-              let track=tracks(streams).first else {throw RDResolverError.invalidTrack}
+              let streams=details["audio"] as? [String:Any],streams.count==original.audio.count,
+              let track=CastQualityPolicy.remoteAudio(original.audio,key:audioKey,server:tracks(streams)) else {throw RDResolverError.invalidTrack}
         let response=try await api("streaming/transcode/\(id)")
         try Task.checkCancellation()
         guard let variants=response["apple"] as? [String:Any],let high=variants["high"] as? String else {throw RDResolverError.invalidStream}
         let remote=RDPreparedMedia(audio:[track],subtitles:[],defaultAudioKey:track.key,directURL:original.directURL,
             directContentType:original.directContentType,directCompatible:false,videoDescription:original.videoDescription,
             duration:original.duration,requiresVideoConversion:true,variants:["high":high])
-        return try remote.streamURL(audio:track.key,quality:.high)
+        let url=try remote.streamURL(audio:track.key,quality:.high)
+        if original.audio.count>1 {
+            // Validate this rendition before replacing the TV session. Never send the API bearer to the CDN.
+            var request=URLRequest(url:url)
+            request.timeoutInterval=10
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (bytes,response)=try await session.bytes(for:request)
+            guard let http=response as? HTTPURLResponse,http.statusCode==200,
+                  http.url?.scheme=="https",http.url?.host==url.host,http.url?.path==url.path,
+                  http.expectedContentLength<=2_097_152 else{throw RDResolverError.invalidStream}
+            var data=Data()
+            for try await byte in bytes {
+                guard data.count<2_097_152 else{throw RDResolverError.invalidStream}
+                data.append(byte)
+            }
+            let playlist=String(decoding:data,as:UTF8.self)
+            guard playlist.hasPrefix("#EXTM3U"),playlist.contains("#EXTINF:") || playlist.contains("#EXT-X-STREAM-INF:"),
+                  !playlist.contains("TYPE=AUDIO") else{throw RDResolverError.invalidStream}
+        }
+        return url
     }
 
     /// Legacy RD conversion metadata, retained for resolver regression coverage.
