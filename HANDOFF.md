@@ -1,3 +1,7 @@
+# 0.8.19 (80) · FT-005 · fix/castbridge-reliability-75
+
+Base 79 a71dc167. Pubblicazione automatica dopo test e build su push al ramo corrente o main. Per una nuova release incrementare MARKETING_VERSION e CURRENT_PROJECT_VERSION su entrambi i target. Il tag vX.Y.Z è immutabile. Il job verifica i digest prima di rendere visibili IPA e cast-bridge-update.json. Verificare su iPhone l’aggiornamento in-place da 79 con SideStore conservando dati ed estensione.
+
 # Candidata 0.8.18 (79) · CB-011 · fix/castbridge-reliability-75
 
 Base 78 f20ce419. Telecomando Live Activity facoltativo da iOS 17, controlli Play/Pausa e Stop aggiungibili da iOS 18. Comandi fuori app con controllo della sessione TV e verifica di Stop. Nessun nuovo timer o audio fittizio. Verificare su iPhone con estensione installata, altra app aperta e blocco prolungato, pausa da telecomando fisico, Stop, cambio contenuto e consumi. Nessuna garanzia dopo chiusura forzata.

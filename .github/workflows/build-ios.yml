@@ -157,4 +157,91 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.repository == 'DonPick98/stremio-cast-bridge-ios' && (github.ref == 'refs/heads/fix/castbridge-reliability-75' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: castbridge-stable-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: CastRemote-unsigned
+      - name: Validate, publish and check stable update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib, plistlib, re, subprocess, zipfile
+          
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          def gh(*args):
+              return subprocess.check_output(["gh", *args], text=True)
+          def api(path, *args):
+              return json.loads(gh("api", "repos/" + repo + "/" + path, *args))
+          def stable(value):
+              if not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value):
+                  raise ValueError("Invalid stable version: " + value)
+              return tuple(map(int, value.split(".")))
+          def digest(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          
+          ipa = pathlib.Path("CastRemote-unsigned.ipa")
+          with zipfile.ZipFile(ipa) as archive:
+              root = "Payload/CastRemote.app/"
+              info = plistlib.loads(archive.read(root + "Info.plist"))
+              widget = plistlib.loads(archive.read(root + "PlugIns/CastLiveActivity.appex/Info.plist"))
+              assert archive.testzip() is None
+              for key in ["CFBundleVersion", "CFBundleShortVersionString"]:
+                  assert info[key] == widget[key]
+              assert info["CFBundleIdentifier"] == info["CastBridgeCanonicalBundleID"] == "app.example.castbridge"
+              assert info["CastBridgeReceiverAppID"] == "CC1AD845"
+          version = info["CFBundleShortVersionString"]
+          number = stable(version)
+          build = int(info["CFBundleVersion"])
+          assert 0 < build <= 2147483647 and 1048576 < ipa.stat().st_size <= 524288000
+          assert re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", info["MinimumOSVersion"])
+          tag = "v" + version
+          ipa = ipa.rename(f"CastBridge-{version}-{build}-unsigned.ipa")
+          manifest = pathlib.Path("cast-bridge-update.json")
+          manifest.write_text(json.dumps(dict(version=version, build=build, minimumIOS=info["MinimumOSVersion"],
+              bundleIdentifier=info["CastBridgeCanonicalBundleID"], asset=ipa.name, sha256=digest(ipa)), indent=2)+"\n")
+          print(manifest.read_text())
+          releases = api("releases?per_page=100")
+          for item in releases:
+              if item["draft"] or item["prerelease"]:
+                  continue
+              if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", item["tag_name"]) and stable(item["tag_name"][1:]) >= number:
+                  print("Already published or superseded. No assets replaced.")
+                  raise SystemExit(0)
+          
+          def current():
+              return api("commits/" + os.environ["GITHUB_REF_NAME"])["sha"] == sha
+          if not current():
+              raise SystemExit("Branch advanced before publication")
+          notes = "Controlli TV a schermo bloccato e aggiornamenti via SideStore." if version=="0.8.19" else "Aggiornamento di Cast Bridge per iPhone."
+          draft = next((r for r in releases if r["draft"] and r["tag_name"] == tag), None)
+          if draft is None:
+              draft = api("releases", "-X", "POST", "-f", "tag_name="+tag, "-f", "target_commitish="+sha,
+                          "-f", "name=Cast Bridge "+version+" ("+str(build)+")", "-f", "body="+notes, "-F", "draft=true")
+          assert draft["target_commitish"] == sha and draft["draft"] and draft["author"]["login"] == "github-actions[bot]"
+          endpoint = "releases/" + str(draft["id"])
+          for path in [ipa, manifest]:
+              expected = "sha256:" + digest(path)
+              existing = next((a for a in draft["assets"] if a["name"]==path.name), None)
+              if existing is None:
+                  existing = json.loads(gh("api", "https://uploads.github.com/repos/"+repo+"/"+endpoint+"/assets?name="+path.name,
+                                           "-X","POST","-H","Content-Type: application/octet-stream","--input",str(path)))
+              assert existing["digest"] == expected and existing["size"] == path.stat().st_size
+          ready = api(endpoint)
+          assert ready["draft"] and len(ready["assets"]) == 2 and current()
+          release = api(endpoint, "-X","PATCH","-F","draft=false","-f","make_latest=true")
+          assert release["tag_name"] == tag and not release["draft"] and not release["prerelease"]
+          print(release["html_url"])
+          assert api("releases/latest")["id"] == release["id"]

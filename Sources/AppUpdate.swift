@@ -94,12 +94,12 @@ enum AppUpdatePolicy {
     }
     func check() async {
         guard !busy else{return}
-        busy=true;available=nil;lastAutomaticCheck=Date();UserDefaults.standard.set(lastAutomaticCheck,forKey:"cast.updates.lastChecked");message="Controllo le versioni disponibili…"
+        busy=true;message="Controllo le versioni disponibili…"
         defer{busy=false}
         do {
             let url=URL(string:"https://api.github.com/repos/\(AppUpdatePolicy.owner)/\(AppUpdatePolicy.repository)/releases/latest")!
             let (data,status)=try await fetch(url,limit:524_288)
-            if status==404 {message="Nessuna versione pubblica disponibile. Le build di sviluppo si installano ancora manualmente.";return}
+            if status==404 {available=nil;message="Nessuna versione pubblica disponibile. Le build di sviluppo si installano ancora manualmente.";return}
             guard status==200 else{throw AppUpdateError.http}
             let release=try JSONDecoder().decode(AppRelease.self,from:data)
             let asset=try AppUpdatePolicy.manifestAsset(release)
@@ -110,11 +110,13 @@ enum AppUpdatePolicy {
             guard let version=info["CFBundleShortVersionString"] as? String,let rawBuild=info["CFBundleVersion"] as? String,let build=Int(rawBuild),
                   let canonical=info["CastBridgeCanonicalBundleID"] as? String else{throw AppUpdateError.metadata}
             available=try AppUpdatePolicy.candidate(release,manifest:manifest,currentVersion:version,currentBuild:build,systemVersion:UIDevice.current.systemVersion,bundleIdentifier:canonical)
+            lastAutomaticCheck=Date()
+            UserDefaults.standard.set(lastAutomaticCheck,forKey:"cast.updates.lastChecked")
             message=available==nil ? "Hai già questa versione o una build più recente.":"È disponibile una nuova versione."
         } catch is CancellationError {message="Controllo interrotto."}
-        catch AppUpdateError.incompatible {message="La nuova versione richiede un aggiornamento di iOS."}
-        catch AppUpdateError.metadata {message="La release non contiene un aggiornamento compatibile e completo. L’installazione non è disponibile."}
-        catch {message="Non riesco a controllare gli aggiornamenti. Riprova più tardi."}
+        catch AppUpdateError.incompatible {available=nil;message="La nuova versione richiede un aggiornamento di iOS."}
+        catch AppUpdateError.metadata {available=nil;message="La release non contiene un aggiornamento compatibile e completo. L’installazione non è disponibile."}
+        catch {available=nil;message="Non riesco a controllare gli aggiornamenti. Riprova più tardi."}
     }
     private func fetch(_ url:URL,limit:Int) async throws ->(Data,Int) {
         let config=URLSessionConfiguration.ephemeral

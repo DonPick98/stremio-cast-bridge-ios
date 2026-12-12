@@ -167,12 +167,18 @@ struct ContentView: View {
                 Image(systemName:"terminal").font(.system(size:17)).frame(width:44,height:44).background(.white.opacity(0.045),in:Circle())
             }.foregroundStyle(.white).accessibilityLabel("Codex: copia diagnostica")
             Menu {
+                if let update=updater.available {
+                    Button("Aggiorna a \(update.version) con SideStore") { updater.install() }.disabled(updater.busy)
+                }
                 Button("Preferenze app") { showPreferences=true }
                 Button { showSubtitleAppearance = true } label: { Label("Aspetto sottotitoli",systemImage:"textformat.size") }
                 Button { cast.showSetup = true } label: { Label("Configura sorgenti",systemImage:"link") }
                 Link("Componenti open source",destination:URL(string:"https://github.com/DonPick98/stremio-cast-bridge-ios/blob/main/THIRD_PARTY_NOTICES.md")!)
             } label: {
                 Image(systemName:"slider.horizontal.3").font(.system(size:17)).frame(width:44,height:44).background(.white.opacity(0.045),in:Circle())
+                    .overlay(alignment:.topTrailing) {
+                        if updater.available != nil { Circle().fill(Color.orange).frame(width:10,height:10).padding(3) }
+                    }
             }.foregroundStyle(.white).accessibilityLabel("Impostazioni")
             CastButton().frame(width:44,height:44).accessibilityLabel("Connetti Chromecast")
         }
@@ -1223,7 +1229,8 @@ private struct AppPreferencesView:View {
                     if let update=updater.available {
                         Text("Versione \(update.version) (\(update.build))").font(.headline)
                         if !update.notes.isEmpty {DisclosureGroup("Novità"){Text(update.notes).font(.footnote)}}
-                        Button("Aggiorna con SideStore"){updater.install()}
+                        Button("Aggiorna con SideStore"){updater.install()}.disabled(updater.busy)
+                        Link("Scarica IPA da GitHub",destination:update.ipa)
                     }
                 } header:{Text("Aggiornamenti")} footer:{Text("Il controllo automatico avviene all’apertura dell’app, al massimo una volta al giorno. Firma e installazione si completano in SideStore.")}
                 Section("Memoria locale") {
