@@ -24,10 +24,10 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
       LANG: en_US.UTF-8
     steps:
-      - name: Checkout test harness and its direct parent
+      - name: Checkout harness and pinned application ancestor
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Pin reviewed app by tree, reject any non-lab change
@@ -35,8 +35,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-list --parents -n1 HEAD | awk '{print NF}')" = 2
-          base="$(git rev-parse HEAD^1)"
+          base=b76927365f6c9fb57f6403e587527fde5f7f05bb
+          test "$(git rev-parse HEAD^1)" = c85275689cb7338a737da9ceeba40d246850ac1c
+          test "$(git rev-parse HEAD^1^{tree})" = dc8f6d08f7a7f8c1f0b56ae41ddcd3e8016e199d
+          git merge-base --is-ancestor "$base" HEAD
+          test -z "$(git rev-list --merges "$base..HEAD")"
           test "$(git rev-parse "$base^{tree}")" = 5cb0bd566cc9657b3efb2f1e08dfc43f70b7778b
           python3 - <<'PY'
           import subprocess as sp
@@ -45,11 +48,17 @@ jobs:
               'Tests/QARuntime/QAEnvironment.swift', 'Tests/QARuntime/QAPlayerUITests.swift',
               'Tests/QARuntime/QAReceiver.swift', 'Tests/QARuntime/fixtures89.py',
               'Tests/QARuntime/loopback89.py', 'Tests/QARuntime/stage89.py',
-              'Tests/QARuntime/verify-index.mjs',
+              'Tests/QARuntime/verify-index.mjs', 'Tests/QARuntime/range89.py',
           ])
-          changes=sp.check_output(['git','diff','--no-renames','--name-status','-z','HEAD^1','HEAD']).decode().strip('\0').split('\0')
+          base='b76927365f6c9fb57f6403e587527fde5f7f05bb'
+          history=sp.check_output(['git','rev-list','--reverse',base+'..HEAD']).decode().splitlines()
+          if len(history)!=2:raise SystemExit('Expected the original lab and this diagnostic delta only')
+          for current in history:
+              files=sp.check_output(['git','diff','--no-renames','--name-only','-z',current+'^1',current]).decode().strip('\0').split('\0')
+              if not set(files)<=expected:raise SystemExit('Unexpected intermediate test history')
+          changes=sp.check_output(['git','diff','--no-renames','--name-status','-z',base,'HEAD']).decode().strip('\0').split('\0')
           if len(changes)!=2*len(expected) or set(changes[::2])!={'A'} or set(changes[1::2])!=expected:
-              raise SystemExit('Only the eight new lab files are accepted')
+              raise SystemExit('Only the nine new lab files are accepted')
           for path in expected:
               if not sp.check_output(['git','ls-tree','HEAD','--',path]).startswith(b'100644 blob '):
                   raise SystemExit('Lab files must be regular files')
@@ -78,10 +87,10 @@ jobs:
           python3 -B Tests/QARuntime/fixtures89.py "$RUNNER_TEMP/qa-media" --4k
           node Tests/QARuntime/verify-index.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/qa-media"
 
-      - name: Build original app target with isolated transports and exercise native UI
+      - name: Diagnose receiver and two original app failures on the same isolated simulator
         shell: bash
         run: |
           set -euo pipefail
           python3 -B Tests/QARuntime/stage89.py "$GITHUB_WORKSPACE" "$QA_PARENT" \
-            --ios --fixtures "$RUNNER_TEMP/qa-media" --meter-mbps 2 \
+            --ios --diagnose --fixtures "$RUNNER_TEMP/qa-media" --meter-mbps 2 \
             --report "$RUNNER_TEMP/qa-report.json"

@@ -7,7 +7,7 @@ import GoogleCast
 
 enum QALab {
     static let mode:String = {
-        guard let s=ProcessInfo.processInfo.environment["CAST_QA_CASE"],["classic","metered","controls","stalled","frozen","exhausted"].contains(s) else {
+        guard let s=ProcessInfo.processInfo.environment["CAST_QA_CASE"],["classic","metered","controls","stalled","frozen","exhausted","probes"].contains(s) else {
             preconditionFailure("An isolated lab scenario is required")
         }
         return s
@@ -38,10 +38,34 @@ enum QALab {
         let copy=r
         events.async { http.dataTask(with:copy).resume() }
     }
+    private static let anchorLock=NSLock()
+    private static var _lastAnchor:Double?
+    static var lastAnchor:Double? {
+        anchorLock.lock()
+        defer{anchorLock.unlock()}
+        return _lastAnchor
+    }
+    static func observeProxy(_ data:Data,method:String,warm:Bool){
+        // Called only for a validated, non-caption request. Keep no URL or header value.
+        let range=String(decoding:data,as:UTF8.self).lowercased()
+            .components(separatedBy:"\r\n").first(where:{$0.hasPrefix("range:")})?
+            .replacingOccurrences(of:" ",with:"").replacingOccurrences(of:"\t",with:"")
+        let kind=range==nil ? "proxyPlain":range=="range:bytes=0-1" ? "proxyProbe":range=="range:bytes=0-" ? "proxyOpen":"proxyOther"
+        event(method=="HEAD" ? "proxyHead":kind,0,0,warm ? 1:0)
+    }
     static func observe(_ fields:[String:String]){
         guard let phase=fields["phase"] else{return}
         switch phase {
-        case "full_caption_request","caption_index_fallback","remote_text_start","remote_text_deferred","remote_text_wait_user","remote_text_at_load","remote_text_no_reload","remote_text_cache","clock_stalled","restart","copy_seek_anchor","attempt","route_plan":
+        case "copy_keyframe":
+            guard let offset=Double(fields["offset"] ?? ""),offset.isFinite,offset>=0,offset<=132 else{return}
+            anchorLock.lock();_lastAnchor=offset;anchorLock.unlock()
+            event("copyAnchor",offset)
+            if let target=Double(fields["target"] ?? "") {event("copyTarget",target)}
+        case "clock_stalled":
+            event("clock_stalled",Double(fields["position"] ?? "") ?? -1)
+        case "start" where fields["mode"]=="copy":
+            event("engineCopy",Double(fields["offset"] ?? "") ?? -1)
+        case "full_caption_request","caption_index_fallback","remote_text_start","remote_text_deferred","remote_text_wait_user","remote_text_at_load","remote_text_no_reload","remote_text_cache","restart","remote_return","remote_alive","exhausted","copy_seek_anchor","attempt","route_plan":
             let n=fields["subtitle"].flatMap{$0.hasPrefix("vlc_") ? Int($0.dropFirst(4)):nil} ?? 0
             event(phase,0,0,n)
         default: break

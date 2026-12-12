@@ -4,7 +4,8 @@ NEVER edits input. Simulator-only; no ad-hoc signing for devices, releases or up
 import os,subprocess as sp,sys,hashlib,shutil,re,platform,tempfile,time,struct,json,plistlib,argparse
 from xml.etree import ElementTree as ET
 from pathlib import Path
-from loopback89 import serve,modes
+from loopback89 import serve,modes,probe_summary
+from range89 import generate_ab
 HERE=Path(__file__).resolve().parent
 PROJECT='CastRemote.xcodeproj'
 MEMBERS=('CastRemote','Sources','Shared','CastLiveActivity','Resources','ThirdParty','ThirdPartyLicenses','ThirdPartyNotices',PROJECT,'Podfile')
@@ -94,13 +95,21 @@ def patch(out,port,media):
     f=out/'Sources/CastWire.swift'
     marker='static func localIPv4(_ host: String) -> Bool {'
     f.write_text(swap(f.read_text(),marker,marker+'\n#if targetEnvironment(simulator) && CAST_RUNTIME_TESTING\n        if host=="127.0.0.1" {return true}\n#endif\n'))
+    # Observe the request class only; do not change Range support or the producer.
+    f=out/'Sources/LocalStreamProxy.swift'
+    original=f.read_text()
+    point='} else { self.connectProducer(id,method:method) }'
+    probe='QALab.observeProxy(received,method:method,warm:self.warm?.ready == true); '
+    patched=swap(original,point,point.replace('self.connectProducer',probe+'self.connectProducer'))
+    assert patched.replace(probe,'')==original
+    f.write_text(patched)
     f=out/'Sources/PlaybackDiagnostics.swift'
     marker='static func record(_ event:DiagnosticRecorder.Event,_ fields:[String:String] = [:]) { shared.record(event,fields) }'
     f.write_text(swap(f.read_text(),marker,marker.replace('shared.record(event,fields)','shared.record(event,fields); QALab.observe(fields)')))
     for name in ['QAEnvironment.swift','QAReceiver.swift','QAPlayerUITests.swift']:
         s=(HERE/name).read_text().replace('__QA_PORT__',str(port));assert '__QA_' not in s
         (out/name).write_text(s)
-    for name in ('qa-h264.mkv','qa-hevc.mkv'):
+    for name in ('qa-h264.mkv','qa-hevc.mkv','qa-ab.mp4'):
         source=media/name
         if not source.is_file() or source.is_symlink():raise RuntimeError('Generate real synthetic fixtures first.')
         shutil.copyfile(source,out/name)
@@ -117,17 +126,17 @@ def add_project(root):
     def item(name,i,filetype):
         record(i,'isa = PBXFileReference; lastKnownFileType = '+filetype+'; path = "'+name+'"; sourceTree = "<group>";')
         record(i+10,'isa = PBXBuildFile; fileRef = '+key(i)+';')
-    for i,name in enumerate(['QAEnvironment.swift','QAReceiver.swift','QAPlayerUITests.swift','qa-h264.mkv','qa-hevc.mkv'],1):
+    for i,name in enumerate(['QAEnvironment.swift','QAReceiver.swift','QAPlayerUITests.swift','qa-h264.mkv','qa-hevc.mkv','qa-ab.mp4'],1):
         item(name,i,'sourcecode.swift' if i<=3 else 'file')
     def prepend(id,attr,items):
         nonlocal s
         line=next(l for l in s.splitlines() if l.lstrip().startswith(id+' = {'))
         assert attr+' = (' in line
         s=swap(s,line,line.replace(attr+' = (',attr+' = ('+','.join(items)+',',1))
-    prepend('C10000000000000000000001','children',[key(i) for i in range(1,6)])
+    prepend('C10000000000000000000001','children',[key(i) for i in range(1,7)])
     prepend('C10000000000000000000004','children',[key(21)])
     prepend('D10000000000000000000001','files',[key(11),key(12)])
-    prepend('D10000000000000000000003','files',[key(14),key(15)])
+    prepend('D10000000000000000000003','files',[key(14),key(15),key(16)])
     record(21,'isa = PBXFileReference; explicitFileType = "wrapper.cfbundle"; includeInIndex = 0; path = "'+NAME+'.xctest"; sourceTree = BUILT_PRODUCTS_DIR;')
     for n,phase in enumerate(['Sources','Resources','Frameworks'],22):
         record(n,'isa = PBX'+phase+'BuildPhase; buildActionMask = 2147483647; files = ('+(key(13)+',' if n==22 else '')+'); runOnlyForDeploymentPostprocessing = 0;')
@@ -191,7 +200,7 @@ def validateFixtures(folder):
     return expected
 def xcrun(*args):
     return call(['xcrun','simctl',*args],timeout=140,opaque=True).decode().strip()
-def ios(root,host,report):
+def ios(root,host,report,diagnose):
     if platform.system()!="Darwin":
         report["phase"]="host_requires_macos"
         raise RuntimeError('No iOS runtime on this host')
@@ -227,16 +236,26 @@ def ios(root,host,report):
         report['phase']='build-for-testing'
         call(common+['build-for-testing'],root,timeout=1100,opaque=True)
         report['compiled']=True
-        print('QA: linked, starting six native scenarios',flush=True)
+        only=[]
+        selection=modes
+        print('QA: simulator iOS '+runtime['version']+'; original app target linked',flush=True)
+        if diagnose:
+            print('QA: receiver probes and two targeted app scenarios only; NOT a release gate',flush=True)
+            selection=('metered','frozen')
+            only=['-only-testing:'+NAME+'/QAPlayerUITests/'+fn for fn in ('testReceiverTransport','testMetered','testHLSFreeze')]
+        else:
+            print('QA: receiver probes and six app scenarios',flush=True)
         report['phase']='test-without-building'
         report['attemptedNative']=True
-        result=sp.run(common+['-resultBundlePath',str(root.parent/'Session.xcresult'),'test-without-building'],cwd=root,
+        result=sp.run(common+only+['-resultBundlePath',str(root.parent/'Session.xcresult'),'test-without-building'],cwd=root,
                       stdout=sp.PIPE,stderr=sp.STDOUT,timeout=800)
         if result.returncode:compiler_locations(result.stdout)
         time.sleep(0.7)
         report['nativeExit']=result.returncode
-        report['cases']=host.collect()
-        report['passSimulator']=result.returncode==0 and all(d['passGate'] for d in report['cases'].values())
+        report['cases']=host.collect(selection)
+        report['transport']=probe_summary(host)
+        report['targetedPass']=result.returncode==0 and report['transport']['valid'] and all(d['passGate'] for d in report['cases'].values())
+        report['passSimulator']=not diagnose and report['targetedPass']
         report['phase']='complete'
     finally:
         try:xcrun('shutdown',udid)
@@ -249,6 +268,7 @@ def main():
     parser.add_argument('--fixtures',type=Path,default=HERE/'indexed')
     parser.add_argument('--report',type=Path,required=True)
     parser.add_argument('--meter-mbps',type=float,default=2.0)
+    parser.add_argument('--diagnose',action='store_true',help='Only run receiver controls, metered and frozen; never approve the whole app.')
     parser.add_argument('--ios',action='store_true',help='Opt in to pod install, compilation and execution on a dedicated, disposable macOS host.')
     args=parser.parse_args()
     if args.report.exists():parser.error('Use a new report path')
@@ -258,9 +278,12 @@ def main():
     if not re.fullmatch('[a-f0-9]{40}',args.sha):parser.error('Pin a full 40-character commit')
     if call(['git','-C',repo,'rev-parse',args.sha+'^{tree}']).decode().strip()!='5cb0bd566cc9657b3efb2f1e08dfc43f70b7778b':
         parser.error('This lab only accepts the reviewed application tree')
-    record=dict(phase='checking',attemptedNative=False,compiled=False,passSimulator=False,physical=False,stremioProfile=False,hardwareCast=False)
+    record=dict(phase='checking',diagnosticOnly=args.diagnose,attemptedNative=False,compiled=False,passSimulator=False,physical=False,stremioProfile=False,hardwareCast=False)
     try:
         record['fixture']=validateFixtures(media)
+        record['phase']='control-remux'
+        generate_ab(media)
+        record['phase']='patch'
         with tempfile.TemporaryDirectory(prefix='Cast-Simulator-Lab-') as tmp,serve(media,args.meter_mbps) as server:
             out=Path(tmp)/'App'
             record.update(export(repo,args.sha,out))
@@ -275,10 +298,20 @@ def main():
         with args.report.open('x') as out:json.dump(record,out,sort_keys=True,indent=2)
     for name,row in record.get('cases',{}).items():
         print(json.dumps({name:row},separators=(',',':')),flush=True)
+    if 'transport' in record:
+        ab=record['transport']
+        print(json.dumps({'probeSummary':dict(valid=ab['valid'],reason=ab['reason'],source=ab['source'])},separators=(',',':')),flush=True)
+        for k,r in ab['probes'].items():
+            if 'events' in r:
+                r['events']=[[e.get(x,0) for x in ('tMs','method','from','to','status','sent','outcome')] for e in r['events'][:8]]
+            print(json.dumps({'probe_'+k:r},separators=(',',':')),flush=True)
     if record.get('result')=='blocked':
         print('Blocked in '+record['phase']+'; no simulator approval.');return 2
     if not args.ios:
         print('Offline staging parsed; no native execution.');return 0
+    if args.diagnose:
+        print('Targeted native diagnostics only; no release or hardware approval.')
+        return 0 if record['targetedPass'] else 1
     print('Simulator checks passed; hardware and account not verified.' if record['passSimulator'] else 'Simulator gate failed; do not promote.')
     return 0 if record['passSimulator'] else 1
 if __name__=='__main__':sys.exit(main())

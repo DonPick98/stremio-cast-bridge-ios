@@ -50,6 +50,7 @@ import Foundation
     private func control(_ app:XCUIApplication,_ mode:String,_ tag:String,_ kind:String) async throws->Bool {
         let button=find(app,tag)
         guard button.waitForExistence(timeout:4),button.isHittable && button.isEnabled else{XCTFail("Transport control missing");return false}
+        try await event(mode,"userCommand")
         let at=ProcessInfo.processInfo.systemUptime;button.tap()
         let arrived=try await inspect(app,mode,7){rows in rows.contains{$0.kind==kind && $0.at>=at}}
         return arrived
@@ -81,6 +82,10 @@ import Foundation
             let seq=(mode=="stalled" || mode=="frozen") ? 2:1
             guard try await inspect(app,mode,seq==2 ? 85:40,{rows in
                 let visible=rows.filter{$0.kind=="frame" && $0.load==seq}
+                if mode=="frozen" {
+                    let cleared=rows.contains{$0.kind=="senderClock" && $0.load==seq && $0.p>=16.351}
+                    return visible.count>=4 && cleared && rows.contains{$0.kind=="vtt" && $0.load==seq}
+                }
                 return visible.count>=4 && (seq==2 || rows.contains{$0.kind=="vtt" && $0.load==seq})
             }) else{return}
             guard find(app,"toggle-playback").waitForExistence(timeout:5) else{
@@ -115,6 +120,26 @@ import Foundation
             }
         }
         try await event(mode,"finished")
+    }
+    func testReceiverTransport() async throws {
+        let app=XCUIApplication()
+        let mode="probes"
+        app.launchEnvironment["CAST_QA_CASE"]=mode
+        app.launchArguments=["-cast.updates.automatic","NO","-cast.stremio.enabled","NO","-cast.stremio.resume","NO"]
+        app.launch()
+        defer{app.terminate()}
+        XCTAssertTrue(find(app,"cast-settings").waitForExistence(timeout:10))
+        let deadline=ProcessInfo.processInfo.systemUptime+140
+        while ProcessInfo.processInfo.systemUptime<deadline {
+            let recent=try await rows(mode)
+            if recent.contains(where:{$0.kind=="probeComplete"}) && recent.filter({$0.kind=="probeEnd"}).count==6 {
+                XCTAssertEqual(app.state,.runningForeground)
+                try await event(mode,"finished")
+                return
+            }
+            try await Task.sleep(nanoseconds:500_000_000)
+        }
+        XCTFail("Receiver diagnostics did not complete")
     }
     func testClassic() async throws {try await exercise("classic")}
     func testMetered() async throws {try await exercise("metered")}
