@@ -192,7 +192,52 @@ struct PlaybackRecoveryState {
         guard pending, connected, !blocked, attempts < limit else { return false }
         pending = false; attempts += 1; return true
     }
-    mutating func reset() { pending = false; attempts = 0 }
+    // Last no-encode alternative for an unconfirmed remote start. Repeating
+    // callbacks, a slow copy probe and retries cannot renew this allowance.
+    private var initialRemote: (source:UUID,id:String,audio:String,session:ObjectIdentifier,
+                                peer:String,started:ContinuousClock.Instant)?
+    private(set) var remoteRejected = false
+    private(set) var returnSpent = false
+    // A PAUSED sent by the previous producer, or the retired receiver's
+    // PLAYING at a frozen time, is not confirmation of the new delivery.
+    func ignoreRetiredStatus(loaded:Bool,loadPending:Bool) -> Bool {
+        returnSpent && !loaded && !loadPending
+    }
+    mutating func startedRemote(source:UUID,id:String,audio:String,session:AnyObject,peer:String,
+                                now:ContinuousClock.Instant = .now) {
+        guard initialRemote==nil,attempts==0,!pending else {return}
+        // 20 s LOAD timer + up to 2 s on wake + ~10 s HLS/copy probes
+        // in the failing trace. Bound renewed validation as well as total time.
+        initialRemote=(source,id,audio,ObjectIdentifier(session),peer,now)
+    }
+    mutating func rejectedRemote() {
+        remoteRejected=initialRemote != nil && attempts==0
+    }
+    mutating func claimRemoteReturn(source:UUID,id:String?,audio:String,session:AnyObject?,peer:String?,
+                                    now:ContinuousClock.Instant = .now) -> ContinuousClock.Instant? {
+        guard remoteRejected,!pending,attempts==1,let first=initialRemote else{return nil}
+        // Spend the final retry before starting async work, even if expired or
+        // invalidated. An obsolete socket cannot retry against a different TV.
+        attempts=limit;remoteRejected=false;returnSpent=true
+        let until=first.started.advanced(by:.seconds(42))
+        guard matches(source,id,audio,session,peer),now<until else{return nil}
+        return min(until, now.advanced(by:.seconds(6)))
+    }
+    private func matches(_ source:UUID,_ id:String?,_ audio:String,_ session:AnyObject?,_ peer:String?)->Bool {
+        guard let first=initialRemote,let session else{return false}
+        return first.source==source && first.id==id && first.audio==audio &&
+            first.session==ObjectIdentifier(session) && first.peer==peer
+    }
+    // A genuinely advancing receiver can recover while its replacement is
+    // being resolved. Never interrupt it on the basis of a stale clock.
+    func acceptsLateClock(source:UUID,id:String?,audio:String,session:AnyObject?,peer:String?,
+                          start:Double,raw:Double,observed:Double,now:ContinuousClock.Instant = .now)->Bool {
+        guard returnSpent,let first=initialRemote,matches(source,id,audio,session,peer),
+              PlaybackReadiness.progressed(actual:raw,start:start,paused:false),
+              observed.isFinite,observed>start,abs(raw-observed)<=3 else{return false}
+        return raw-start<=Double(first.started.duration(to:now).components.seconds)+3
+    }
+    mutating func reset() { self=Self() }
 }
 
 /// Reconnecting without media is not evidence that the caption transport failed.

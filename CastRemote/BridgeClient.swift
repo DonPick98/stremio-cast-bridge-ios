@@ -10,6 +10,53 @@ struct BridgeHandoff: Decodable {
     let selection: String?
     let subtitleLanguage: String?
     let externalSubtitleURL: URL?
+
+    /// v1 sends a normalized filename or description, not a row ID. A
+    /// provider can return two different edits with exactly the same name.
+    /// Ranking, URL order and a subtitle language cannot resolve that tie.
+    func matchedSource(in streams: [AddonStream]) -> AddonStream? {
+        guard let requested = selection, !requested.isEmpty else { return nil }
+        var match: AddonStream?
+        for stream in streams where stream.identity == requested {
+            if let match {
+                guard stream.sameChoice(as: match) else { return nil }
+            } else {
+                match = stream
+            }
+        }
+        return match
+    }
+
+    /// Apply the display cap only after looking for the requested video.
+    /// Otherwise row 151 can silently turn an ambiguous choice into a hit
+    /// on the wrong file. Preserve provider order and the 150-row budget.
+    func sourcePage(_ streams: [AddonStream]) -> [AddonStream] {
+        let limit = 150
+        guard let requested = selection, !requested.isEmpty else { return Array(streams.prefix(limit)) }
+        var matches: [Int] = []
+        for i in streams.indices where streams[i].identity == requested {
+            if let first = matches.first, streams[i].sameChoice(as: streams[first]) { continue }
+            matches.append(i)
+            if matches.count == 2 { break }
+        }
+        let rest = streams.indices.lazy.filter { !matches.contains($0) }.prefix(limit - matches.count)
+        let indices = (Array(rest) + matches).sorted()
+        var variants: [AddonStream] = []
+        return indices.map { i in
+            var row = streams[i]
+            // Same displayed title, different file: give sighted and VoiceOver
+            // users a stable way to distinguish rows without exposing a URL.
+            if matches.count == 2, row.identity == requested {
+                if let slot = variants.firstIndex(where: { row.sameChoice(as: $0) }) {
+                    row.handoffVariant = slot + 1
+                } else {
+                    variants.append(row)
+                    row.handoffVariant = variants.count
+                }
+            }
+            return row
+        }
+    }
 }
 
 struct AddonResponse: Decodable { let streams: [AddonStream] }
@@ -17,6 +64,7 @@ struct AddonStream: Decodable, Identifiable {
     // Opaque per-response identity for list diffs. Unlike the matching key
     // below it contains no URLs, survives sorting, and distinguishes twins.
     let rowID = UUID()
+    var handoffVariant: Int? = nil
     var id: String { url + "|" + descriptionText }
     let url: String
     let name: String?
@@ -70,6 +118,26 @@ struct AddonStream: Decodable, Identifiable {
         }
         if let filename, !filename.isEmpty { return "file:" + norm(filename) }
         return "text:" + norm(name ?? "") + "|" + norm(descriptionText)
+    }
+}
+
+extension AddonStream {
+    /// Preserve the stronger per-response identity for manual picks. Only
+    /// collapse genuinely identical rows, never just filenames or URLs.
+    func sameChoice(as other: Self?) -> Bool {
+        guard let other else { return false }
+        if rowID == other.rowID { return true }
+        guard url == other.url, descriptionText == other.descriptionText,
+              name == other.name, infoHash == other.infoHash,
+              behaviorHints?.filename == other.behaviorHints?.filename,
+              behaviorHints?.bingeGroup == other.behaviorHints?.bingeGroup,
+              behaviorHints?.videoSize == other.behaviorHints?.videoSize,
+              behaviorHints?.videoHash == other.behaviorHints?.videoHash,
+              behaviorHints?.proxyHeaders?.request == other.behaviorHints?.proxyHeaders?.request
+        else { return false }
+        return (subtitles ?? []).elementsEqual(other.subtitles ?? []) {
+            $0.url == $1.url && $0.lang == $1.lang && $0.id == $1.id && $0.label == $1.label
+        }
     }
 }
 
@@ -150,14 +218,16 @@ final class BridgeClient {
         var req = URLRequest(url:url)
         req.setValue("application/json", forHTTPHeaderField:"Accept")
         let (data, response) = try await session.data(for:req)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200, data.count <= 2_000_000 else { throw BridgeError.network }
+        guard let http = response as? HTTPURLResponse else { throw BridgeError.network }
+        guard http.statusCode == 200 else { throw BridgeError.sourceHTTP(http.statusCode) }
+        guard data.count <= 2_000_000 else { throw BridgeError.invalidHandoffResponse }
         let decoded = try JSONDecoder().decode(AddonResponse.self, from:data)
         let sources = decoded.streams.filter { s in
             guard let u = URL(string:s.url), u.scheme == "https", u.host != nil, u.user == nil, u.password == nil else { return false }
             return !s.descriptionText.localizedCaseInsensitiveContains("Comet public rate-limit exceeded")
         }
         guard !sources.isEmpty else { throw BridgeError.noSources }
-        return Array(sources.prefix(150))
+        return handoff.sourcePage(sources)
     }
     // Rank only the provider metadata already on the device. Never probe a
     // list of URLs, filter results, or replace a handoff's explicit selection.

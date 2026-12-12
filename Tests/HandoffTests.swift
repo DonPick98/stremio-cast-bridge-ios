@@ -20,7 +20,40 @@ final class HandoffStub: URLProtocol {
     override func stopLoading() {}
 }
 @main struct HandoffTests {
+    static func checkSelectionIdentity() throws {
+        func handoff(_ selection: String?) -> BridgeHandoff {
+            BridgeHandoff(version: 1, status: "ready", provider: "torrentio", type: "movie",
+                          id: "tt1234567", selection: selection, subtitleLanguage: "ita", externalSubtitleURL: nil)
+        }
+        func row(hash: String = "a", bytes: Int = 1, language: String = "it",
+                 path: String = "first", filename: String? = "Example.mkv") throws -> AddonStream {
+            var hints: [String: Any] = ["videoSize": bytes]
+            if let filename { hints["filename"] = filename }
+            let raw: [String: Any] = ["url": "https://example.invalid/" + path,
+                "name": "Example", "description": "HD", "infoHash": String(repeating: hash, count: 40),
+                "behaviorHints": hints, "subtitles": [["url": "https://example.invalid/sub", "lang": language]]]
+            return try JSONDecoder().decode(AddonStream.self, from: JSONSerialization.data(withJSONObject: raw))
+        }
+        let a = try row(), clone = try row(), other = try row(filename: "Other.mkv")
+        let file = handoff(a.identity)
+        precondition(file.matchedSource(in: [other, a])?.rowID == a.rowID)
+        precondition(file.matchedSource(in: [other, clone, a])?.rowID == clone.rowID)
+        precondition(file.matchedSource(in: [other]) == nil)
+        precondition(handoff(nil).matchedSource(in: [a]) == nil)
+        for alternative in try [row(hash: "b"), row(bytes: 2), row(language: "fr"),
+                                row(path: "second"), row(filename: "Example.MKV")] {
+            precondition(a.identity == alternative.identity && !a.sameChoice(as: alternative))
+            precondition(file.matchedSource(in: [a, clone, alternative]) == nil)
+            precondition(file.matchedSource(in: [alternative, a]) == nil)
+        }
+        let t1 = try row(filename: nil), t2 = try row(hash: "b", filename: nil)
+        precondition(handoff(t1.identity).matchedSource(in: [t1])?.rowID == t1.rowID)
+        precondition(handoff(t1.identity).matchedSource(in: [t1, t2]) == nil)
+        print("Handoff identity passed: unique and exact clones, no automatic choice for ambiguous matches")
+    }
+
     static func main() async throws {
+        try checkSelectionIdentity()
         let sourcePayload=Data(#"{"url":"https://example.test/stream","description":"1080p x264","behaviorHints":{"filename":"Test.1080p.x265.mkv"}}"#.utf8)
         let hintedSource=try JSONDecoder().decode(AddonStream.self,from:sourcePayload)
         precondition(hintedSource.videoCompatibilityHint?.mayCopy(on:"Chromecast") == false)

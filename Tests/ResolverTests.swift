@@ -25,7 +25,51 @@ actor ProgressLog {
     func append(_ state: String) { states.append(state) }
 }
 @main struct ResolverTests {
+    static func testLegacyMasters() {
+        func master(_ attributes:[String]) -> String {
+            "#EXTM3U\r\n"+attributes.map{"#EXT-X-STREAM-INF:BANDWIDTH=2200000,"+$0+"\r\nchild.m3u8\r\n"}.joined()
+        }
+        let classic=CastReceiverVideoProfile(modelName:nil),third=CastReceiverVideoProfile.thirdGeneration
+        let valid="CODECS=\"mp4a.40.2,avc1.4D401F\",RESOLUTION=1280x720,FRAME-RATE=59.94"
+        let hevc="CODECS=\"hvc1.1.6.L93.B0,mp4a.40.2\",RESOLUTION=1280x720"
+        let high="CODECS=\"avc3.64002A,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=59.940"
+        for impossible in [hevc,"CODECS=\"hev1.2.4.L153.B0\"","CODECS=\"vp09.00.10.08\"",
+                           "CODECS=\"av01.0.08M.08\"","CODECS=\"dvhe.05.06\"",
+                           "CODECS=\"avc1.6E0028\"","CODECS=\"avc1.640032\"","RESOLUTION=3840x2160",
+                           "FRAME-RATE=120.0","RESOLUTION=1280x720,FRAME-RATE=61",
+                           "CODECS=\"vp8\",RESOLUTION=1920x1080,FRAME-RATE=60",
+                           "CODECS=\"avc1\",RESOLUTION=3840x2160"] {
+            let item=master([hevc,impossible])
+            precondition(RDNativeResolver.hasPlayableEntries(item))
+            precondition(!classic.permitsHLSMaster(item) && !third.permitsHLSMaster(item))
+            precondition(CastReceiverVideoProfile.ultra.permitsHLSMaster(item))
+            precondition(CastReceiverVideoProfile.googleTV.permitsHLSMaster(item))
+            precondition(classic.permitsHLSMaster(master([impossible,valid])))
+            precondition(classic.permitsHLSMaster(master([valid,impossible])))
+        }
+        for thirdOnly in [high,"CODECS=\"avc1.64002a\"","FRAME-RATE=50.00,RESOLUTION=1920x1080",
+                          "RESOLUTION=1280x800,FRAME-RATE=59.94","CODECS=\"mp4a.40.2, avc3.64002A\""] {
+            let item=master([thirdOnly])
+            precondition(!classic.permitsHLSMaster(item) && third.permitsHLSMaster(item))
+        }
+        for possible in [valid,"RESOLUTION=1920x1080,FRAME-RATE=29.970,CODECS=\"avc1.640029\"","FRAME-RATE=59.94",
+                         "AVERAGE-BANDWIDTH=900000","CODECS=\"mp4a.40.2\"","CODECS=\"hvc1,avc1.640029\"",
+                         "CODECS=\"unrecognized\"","CODECS=\"avc1.zzzzzz\"","CODECS=\"avc1.6400FF\"",
+                         "VIDEO=\"CODECS=hvc1,FRAME-RATE=120,RESOLUTION=3840x2160\"",
+                         "SUPPLEMENTAL-CODECS=\"dvh1.08.06\",CODECS=\"avc1.640029,mp4a.40.2\"",
+                         "CODECS=\"hvc1\",CODECS=\"avc1.640029\"","CODECS=\"hvc1","RESOLUTION=0x2160",
+                         "RESOLUTION=bogus,FRAME-RATE=60","FRAME-RATE=1e2","FRAME-RATE=NaN","CODECS=hev1"] {
+            precondition(classic.permitsHLSMaster(master([hevc,possible])),"Fail open: \(possible)")
+        }
+        let vp8="CODECS=\"vp08.00.10.08\",RESOLUTION=1280x720,FRAME-RATE=60"
+        precondition(classic.permitsHLSMaster(master([vp8])) && third.permitsHLSMaster(master([vp8])))
+        precondition(!third.permitsHLSMaster(master(Array(repeating:hevc,count:128))))
+        precondition(third.permitsHLSMaster(master(Array(repeating:hevc,count:129))))
+        precondition(classic.permitsHLSMaster("#EXTM3U\n#EXTINF:4,\nclip.ts\n"))
+    }
+
     static func main() async throws {
+        testLegacyMasters()
         // Source-list hints must never force or promise a playback route.
         func likely(_ source:String,_ model:String?=nil)->Bool {
             SourceVideoCompatibility.hint(source)?.mayCopy(on:model) == true
@@ -65,6 +109,7 @@ actor ProgressLog {
         var expectedAudio="eng1"
         var allowMedium=false,mediumInvalid=false,highInvalid=false,mediumOnly=false
         var manifestRequests=[String]()
+        var overrides=[String:String]()
         var cachedOnly=false
         var mockPlaylist="#EXTM3U\n#EXTINF:6,\npart.ts"
         var audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
@@ -77,7 +122,7 @@ actor ProgressLog {
                 manifestRequests.append(filename)
                 if mediumInvalid && filename=="medium.m3u8" { return (200,["mockPlaylist":"<html>not HLS</html>"]) }
                 if highInvalid && filename=="high.m3u8" { return (200,["mockPlaylist":"#EXTM3U\n#EXTINF:6,\n"]) }
-                return (200,["mockPlaylist":mockPlaylist])
+                return (200,["mockPlaylist":overrides[filename] ?? mockPlaylist])
             }
             precondition(!cachedOnly,"Unexpected metadata request on a warm language switch")
             precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + String(repeating: "a", count: 30))
@@ -146,7 +191,48 @@ actor ProgressLog {
                     "#EXTINF:6,\npart.ts\n#EXTINF:6,\n","#EXTINF:6,\n#EXTINF:6,\npart.ts","\npart.ts"] {
             precondition(!RDNativeResolver.hasPlayableEntries("#EXTM3U\n"+bad))
         }
-        highInvalid=false;mediumOnly=true;manifestRequests=[]
+        highInvalid=false
+        let avc="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS=\"mp4a.40.2,avc1.4d401f\"\nchild.m3u8\n"
+        let hevc="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"hvc1.1.6.L93.B0,mp4a.40.2\"\nchild.m3u8\n"
+        let level42="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.64002A\"\nchild.m3u8\n"
+        overrides=["medium.m3u8":hevc,"high.m3u8":avc]
+        manifestRequests=[]
+        let classicFallback=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:nil,preferCompact:true,receiver:.classic)
+        precondition(classicFallback.plan.quality == .high && manifestRequests==["medium.m3u8","high.m3u8"])
+        // A warm plan built before learning the receiver still revalidates
+        // only the chosen audio. No account refresh, child or media request.
+        cachedOnly=true;manifestRequests=[]
+        let warmFallback=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:compact.plan,preferCompact:true,receiver:.classic)
+        precondition(warmFallback.plan.quality == .high && manifestRequests==["medium.m3u8","high.m3u8"])
+        precondition(warmFallback.plan.created==compact.plan.created && warmFallback.url.path=="/t/test/jpn1/none/aac/high.m3u8")
+        expectedAudio="eng1";manifestRequests=[]
+        let retained=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"eng1",cached:warmFallback.plan,preferCompact:true,receiver:.classic)
+        precondition(retained.url.path=="/t/test/eng1/none/aac/high.m3u8" && manifestRequests==["high.m3u8"])
+        expectedAudio="jpn1";overrides["high.m3u8"]=level42
+        for warmed in [true,false] {
+            cachedOnly=warmed;manifestRequests=[]
+            do {
+                _=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:warmed ? compact.plan:nil,
+                    preferCompact:true,receiver:.classic)
+                fatalError("Both legacy variants impossible")
+            } catch RDResolverError.invalidStream {}
+            precondition(manifestRequests==["medium.m3u8","high.m3u8"])
+        }
+        cachedOnly=false;manifestRequests=[]
+        let thirdFallback=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:nil,preferCompact:true,receiver:.thirdGeneration)
+        precondition(thirdFallback.plan.quality == .high && manifestRequests==["medium.m3u8","high.m3u8"])
+        manifestRequests=[]
+        let modern=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:nil,preferCompact:true,receiver:.googleTV)
+        precondition(modern.plan.quality == .medium && manifestRequests==["medium.m3u8"])
+        overrides["medium.m3u8"]=hevc+avc.dropFirst(8);manifestRequests=[]
+        let mixed=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:nil,preferCompact:true,receiver:.classic)
+        precondition(mixed.plan.quality == .medium && manifestRequests==["medium.m3u8"])
+        overrides["medium.m3u8"]=avc;manifestRequests=[]
+        let fromHigh=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:nil,receiver:.classic)
+        precondition(fromHigh.plan.quality == .medium && manifestRequests==["high.m3u8","medium.m3u8"])
+        overrides=[:]
+        print("Legacy HLS: receiver boundaries, ambiguous masters, preserved audio, cold/warm fallback with no child probes")
+        mediumOnly=true;manifestRequests=[]
         audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
         var single=media;single.downloadID="test"
         let singleURL=try await resolver.remoteCompatibilityURL(id:"test",original:single,audioKey:"jpn1")

@@ -203,6 +203,100 @@ enum CastReceiverVideoProfile: String {
         return !video.requiresConversion
     }
 
+    // This supplements, but never replaces, playlist syntax/URI validation.
+    // Unknown dimensions, a media playlist or one undecidable variant are
+    // not evidence that the whole rendition is unusable on the receiver.
+    func permitsHLSMaster(_ playlist:String) -> Bool {
+        guard self == .classic || self == .thirdGeneration else {return true}
+        let prefix="#EXT-X-STREAM-INF:"
+        guard playlist.contains(prefix) else {return true}
+        var variants=0
+        for line in playlist.split(whereSeparator:\.isNewline) {
+            let item=line.trimmingCharacters(in:.whitespaces)
+            if item.hasPrefix("#EXTINF:") {return true}
+            guard item.hasPrefix(prefix) else {continue}
+            variants+=1
+            // Bound optional work independently of the 2 MiB response cap.
+            guard variants<=128,let attributes=Self.hlsAttributes(item.dropFirst(prefix.count)),
+                  excludesLegacyVideo(attributes) else {return true}
+        }
+        return variants==0
+    }
+
+    // Attribute lists may contain commas and even "CODECS=" inside quoted
+    // values. Never match fragments of a different (e.g. supplemental) key.
+    private static func hlsAttributes(_ input:Substring) -> [Substring:Substring]? {
+        guard input.utf8.count<=4096 else {return nil}
+        var fields=[Substring:Substring](),rest=input
+        while !rest.isEmpty {
+            guard let equal=rest.firstIndex(of:"=") else {return nil}
+            let key=rest[..<equal]
+            guard !key.isEmpty,fields[key]==nil,
+                  key.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) || $0==45 }) else {return nil}
+            rest=rest[rest.index(after:equal)...]
+            let end:Substring.Index
+            if rest.first=="\"" {
+                guard let close=rest.dropFirst().firstIndex(of:"\"") else {return nil}
+                end=rest.index(after:close)
+            } else {
+                end=rest.firstIndex(of:",") ?? rest.endIndex
+                guard !rest[..<end].contains(where:{$0=="\"" || $0.isWhitespace}) else {return nil}
+            }
+            guard end>rest.startIndex else {return nil}
+            fields[key]=rest[..<end]
+            rest=rest[end...]
+            if rest.isEmpty {break}
+            guard rest.first=="," else {return nil}
+            rest=rest.dropFirst()
+            if rest.isEmpty {return nil}
+        }
+        return fields
+    }
+
+    private func excludesLegacyVideo(_ fields:[Substring:Substring]) -> Bool {
+        func digits(_ text:Substring) -> Bool {!text.isEmpty && text.utf8.allSatisfy{(48...57).contains($0)}}
+        var width=0,height=0,rate=0.0,vp8=false,unsupported:Bool?
+        if let size=fields["RESOLUTION"] {
+            let parts=size.split(separator:"x",omittingEmptySubsequences:false)
+            guard parts.count==2,parts.allSatisfy(digits),
+                  let a=Int(parts[0]),let b=Int(parts[1]),a>0,b>0 else {return false}
+            width=max(a,b);height=min(a,b)
+        }
+        if let raw=fields["FRAME-RATE"] {
+            let parts=raw.split(separator:".",omittingEmptySubsequences:false)
+            guard parts.count<=2,parts.allSatisfy(digits),let fps=Double(raw),fps.isFinite,fps>0 else {return false}
+            rate=fps
+        }
+        if let raw=fields["CODECS"] {
+            guard raw.first=="\"",raw.last=="\"" else {return false}
+            for entry in raw.dropFirst().dropLast().split(separator:",",omittingEmptySubsequences:false) {
+                let codec=entry.trimmingCharacters(in:.whitespaces).lowercased()
+                let parts=codec.split(separator:".",omittingEmptySubsequences:false)
+                guard let name=parts.first,!parts.contains("") else {return false}
+                if ["mp4a","ac-3","ec-3","opus","flac","wvtt","stpp"].contains(String(name)) {continue}
+                guard unsupported==nil else {return false} // ambiguous video codecs
+                switch name {
+                case "avc1","avc3":
+                    if parts.count==1 {unsupported=false;continue}
+                    guard parts.count==2,parts[1].count==6,parts[1].allSatisfy(\.isHexDigit),
+                          let profile=Int(parts[1].prefix(2),radix:16),let level=Int(parts[1].suffix(2),radix:16),
+                          [66,77,88,100,110,122,244].contains(profile),
+                          [9,10,11,12,13,20,21,22,30,31,32,40,41,42,50,51,52,60,61,62].contains(level) else {return false}
+                    unsupported=profile>100 || level>(self == .classic ? 41:42)
+                case "hvc1","hev1","dvhe","dvh1","av01","vp09","vp9":
+                    guard parts.count==1 || (parts.count>=3 && parts.dropFirst().allSatisfy({ $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) } })) else {return false}
+                    unsupported=true
+                case "vp8","vp08":vp8=true;unsupported=false
+                default:return false
+                }
+            }
+            guard unsupported != nil else {return false} // possible audio-only variant
+        }
+        // The third generation raises the 1080p AVC ceiling, not VP8.
+        let maxFPS:Double = (self == .classic || vp8) && (width>1280 || height>720) ? 30:60
+        return unsupported==true || width>1920 || height>1080 || rate>maxFPS+0.01
+    }
+
     // Never let the receiver silently pick another language in a
     // progressive file. Multi-audio stays on the explicit track mapper.
     func supportsOriginal(_ media:RDPreparedMedia, audioKey:String, modelName:String?) -> Bool {
@@ -544,6 +638,9 @@ struct RDNativeResolver {
         let created:TimeInterval
         let quality:RDQuality
         let prefersCompact:Bool
+        // Candidate URLs come only from the same API response, not a second
+        // probe. They are never used before validating the selected audio.
+        let alternateURLs:[String:URL]
         func usable(id:String,media:RDPreparedMedia,account:String,now:TimeInterval)->Bool {
             self.id==id && input==media.directURL && self.account==account && audio==media.audio &&
             now>=created && now-created<600
@@ -552,17 +649,26 @@ struct RDNativeResolver {
     func remoteCompatibilityURL(id:String,original:RDPreparedMedia,audioKey:String) async throws -> URL {
         try await remoteSelection(id:id,original:original,audioKey:audioKey,cached:nil).url
     }
-    func remoteSelection(id:String,original:RDPreparedMedia,audioKey:String,cached:RemotePlan?,preferCompact:Bool=false) async throws -> (url:URL,plan:RemotePlan) {
+    func remoteSelection(id:String,original:RDPreparedMedia,audioKey:String,cached:RemotePlan?,preferCompact:Bool=false,receiver:CastReceiverVideoProfile?=nil) async throws -> (url:URL,plan:RemotePlan) {
         guard validID(id),original.downloadID==id,
               CastQualityPolicy.uniqueAudio(original.audio,key:audioKey) != nil else {throw RDResolverError.invalidTrack}
         if let plan=cached,plan.prefersCompact==preferCompact,
            plan.usable(id:id,media:original,account:account,now:ProcessInfo.processInfo.systemUptime),
            let url=plan.urls[audioKey] {
-            do {
-                try await validateRendition(url)
-                return (url,plan)
-            } catch RDResolverError.invalidStream {
+            let compatible:Bool?
+            do {compatible=try await validateRendition(url,receiver:receiver)}
+            catch RDResolverError.invalidStream {compatible=nil} // stale URL: refresh as before
+            try Task.checkCancellation()
+            if let compatible {
+                if compatible {return (url,plan)}
+                // A structurally valid but impossible master is not a stale
+                // ticket. Do not fetch it twice or refresh account metadata.
+                guard let alternate=plan.alternateURLs[audioKey],alternate != url,
+                      try await validateRendition(alternate,receiver:receiver) else {throw RDResolverError.invalidStream}
                 try Task.checkCancellation()
+                return (alternate,RemotePlan(id:id,input:plan.input,account:account,audio:plan.audio,
+                    urls:plan.alternateURLs,created:plan.created,quality:plan.quality == .medium ? .high:.medium,
+                    prefersCompact:preferCompact,alternateURLs:plan.urls))
             }
         }
         async let conversion=api("streaming/transcode/\(id)")
@@ -583,19 +689,28 @@ struct RDNativeResolver {
         // the chosen manifest only; never fetch a segment or preflight every
         // audio track. A missing/bad compact rendition need not force a relay.
         let candidates:[RDQuality] = preferCompact ? [.medium,.high] : [.high,.medium]
+        func mappedURLs(_ quality:RDQuality)throws -> [String:URL] {
+            var urls=[String:URL]()
+            for local in original.audio {
+                guard let match=CastQualityPolicy.remoteAudio(original.audio,key:local.key,server:server) else{continue}
+                urls[local.key]=try remote.streamURL(audio:match.key,quality:quality)
+            }
+            return urls
+        }
+        var incompatible:URL?
         for quality in candidates where remote.availableQualities.contains(quality) {
             try Task.checkCancellation()
             do {
-                var urls=[String:URL]()
-                for local in original.audio {
-                    guard let match=CastQualityPolicy.remoteAudio(original.audio,key:local.key,server:server) else{continue}
-                    urls[local.key]=try remote.streamURL(audio:match.key,quality:quality)
-                }
+                let urls=try mappedURLs(quality)
                 guard let url=urls[audioKey] else{throw RDResolverError.invalidTrack}
-                try await validateRendition(url)
+                if url==incompatible {continue}
+                guard try await validateRendition(url,receiver:receiver) else {incompatible=url;continue}
                 try Task.checkCancellation()
+                let other:RDQuality=quality == .medium ? .high:.medium
+                let alternate=remote.availableQualities.contains(other) ? (try? mappedURLs(other)) : nil
                 let plan=RemotePlan(id:id,input:original.directURL,account:account,audio:original.audio,urls:urls,
-                                    created:ProcessInfo.processInfo.systemUptime,quality:quality,prefersCompact:preferCompact)
+                                    created:ProcessInfo.processInfo.systemUptime,quality:quality,prefersCompact:preferCompact,
+                                    alternateURLs:alternate ?? [:])
                 return (url,plan)
             } catch RDResolverError.invalidStream {
                 continue
@@ -603,7 +718,7 @@ struct RDNativeResolver {
         }
         throw RDResolverError.invalidStream
     }
-    private func validateRendition(_ url:URL) async throws {
+    private func validateRendition(_ url:URL,receiver:CastReceiverVideoProfile?) async throws -> Bool {
             // Validate this rendition before replacing the TV session. Never send the API bearer to the CDN.
             var request=URLRequest(url:url)
             request.timeoutInterval=10
@@ -625,6 +740,7 @@ struct RDNativeResolver {
             guard let playlist=String(data:data,encoding:.utf8), Self.hasPlayableEntries(playlist) else {
                 throw RDResolverError.invalidStream
             }
+            return receiver?.permitsHLSMaster(playlist) ?? true
     }
 
     // Detect HTML and truncated responses before replacing a playing TV

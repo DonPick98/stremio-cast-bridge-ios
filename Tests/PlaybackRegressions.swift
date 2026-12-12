@@ -367,6 +367,54 @@ import Foundation
         precondition(!recovery.request(),"A persistent failure must not loop forever")
         recovery.reset();precondition(recovery.request())
 
+        // Fail RD before any real TV clock, then fail local copy. Resolve
+        // once, with monotonic total AND final-attempt caps. No network here.
+        let launch=ContinuousClock.now, sourceID=UUID(), receiver=NSObject(),otherTV=NSObject()
+        func armed(_ markRejected:Bool=true)->PlaybackRecoveryState {
+            var r=PlaybackRecoveryState()
+            r.startedRemote(source:sourceID,id:"fixture",audio:"it",session:receiver,peer:"peer",now:launch)
+            precondition(r.request())
+            if markRejected {r.rejectedRemote()}
+            precondition(r.begin(connected:true,blocked:false))
+            return r
+        }
+        func claim(_ state:inout PlaybackRecoveryState,second:Int,source:UUID?=nil,file:String="fixture",
+                   audio:String="it",session:NSObject?=nil,peer:String="peer")->ContinuousClock.Instant? {
+            state.claimRemoteReturn(source:source ?? sourceID,id:file,audio:audio,session:session ?? receiver,
+                peer:peer,now:launch.advanced(by:.seconds(second)))
+        }
+        var route=armed(false)
+        precondition(claim(&route,second:20)==nil,"A disconnect alone must not retry a media route")
+        route=armed()
+        precondition(claim(&route,second:30)==launch.advanced(by:.seconds(36)))
+        precondition(route.ignoreRetiredStatus(loaded:false,loadPending:false),"Old PAUSED/PLAYING during return or after timeout")
+        precondition(!route.ignoreRetiredStatus(loaded:false,loadPending:true),"Permit ACK/progress for the new LOAD")
+        precondition(!route.ignoreRetiredStatus(loaded:true,loadPending:false),"Never suppress an active session")
+        func acceptsRecoveredClock(_ raw:Double,_ observed:Double,_ session:NSObject?=nil)->Bool {
+            route.acceptsLateClock(source:sourceID,id:"fixture",audio:"it",session:session ?? receiver,
+                peer:"peer",start:80.981,raw:raw,observed:observed,now:launch.advanced(by:.seconds(31)))
+        }
+        precondition(acceptsRecoveredClock(81.681,81.681))
+        precondition(!acceptsRecoveredClock(80.981,81.9) && !acceptsRecoveredClock(81.681,80.981))
+        precondition(!acceptsRecoveredClock(180,180) && !acceptsRecoveredClock(81.681,92))
+        precondition(!acceptsRecoveredClock(81.681,81.681,otherTV))
+        precondition(claim(&route,second:31)==nil && !route.request(),"Do not ping-pong")
+        route=armed()
+        route.startedRemote(source:sourceID,id:"fixture",audio:"it",session:receiver,peer:"peer",
+                            now:launch.advanced(by:.seconds(40)))
+        precondition(claim(&route,second:40)==launch.advanced(by:.seconds(42)))
+        route=armed()
+        precondition(claim(&route,second:42)==nil && !route.request(),"No dispatch at the deadline")
+        route=armed();precondition(claim(&route,second:21,source:UUID())==nil)
+        route=armed();precondition(claim(&route,second:21,file:"other")==nil)
+        route=armed();precondition(claim(&route,second:21,audio:"en")==nil)
+        route=armed();precondition(claim(&route,second:21,session:otherTV)==nil)
+        route=armed();precondition(claim(&route,second:21,peer:"other")==nil)
+        route=armed();route.reset()
+        precondition(claim(&route,second:21)==nil && !route.remoteRejected && route.attempts==0)
+        precondition(!route.ignoreRetiredStatus(loaded:false,loadPending:false))
+
+
         // A reconnect can precede the receiver's first media status. Keep
         // delivery through that gap and never reload over another program.
         var rejoin = CastRejoinStatus()

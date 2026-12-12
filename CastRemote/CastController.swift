@@ -20,7 +20,7 @@ enum CastActionNotice: Equatable {
             case .expired: return .expired
             case .network: return .network
             case .handoffHTTP(429), .sourceHTTP(429): return .limited(seconds: nil)
-            case .noSources, .cannotResolve: return .source
+            case .noSources, .cannotResolve: return opening ? .reopen : .source
             default: return opening ? .reopen : .source
             }
         case let rd as RDResolverError:
@@ -210,6 +210,7 @@ enum CastActionNotice: Equatable {
         guard !busy,!loading,!episodeBusy,let current=handoff,
               let target=SeriesNavigation.target(orderedEpisodes,current:currentEpisodeID,id:id),
               !automatic || SeriesNavigation.autoplayNext(orderedEpisodes,current:currentEpisodeID)?.id==target.id else{return false}
+        if !automatic { discardHandoff() }
         actionNotice = nil
         clearUpcomingEpisode()
         let family=selectedSource?.behaviorHints?.bingeGroup
@@ -611,14 +612,39 @@ enum CastActionNotice: Equatable {
         awaitingQualityChoice=false
     }
     private func askForConversion() {
-        awaitingQualityChoice=true
         timeline.cancelActive()
+        if !hasLoaded,forceLocalPlayback,recovery.remoteRejected,wantsPlayback,
+           !backgroundServiceStopped,canOfferRemote,!conversionApproved {
+            // The first TV LOAD never advanced and a local copy could not
+            // start. Retry once with a freshly validated, preferably lighter
+            // rendition. Do NOT authorize video encoding or restart load().
+            awaitingQualityChoice=false
+            guard let until=recovery.claimRemoteReturn(source:sourceRequests.generation,id:prepared?.downloadID,
+                audio:selectedAudio,session:castSession,peer:castSession?.device.ipAddress),
+                loadedSourceInput==prepared?.directURL,loadedAudioKey==selectedAudio,
+                connected,!rejoinStatus.pending,!remotePreparing,!loadPending,!checkingStream,!loading,
+                subtitleRequest==nil else {remoteReturnFailed();return}
+            playbackIssue=nil;processingDetail="Ripristino la riproduzione…"
+            playbackEnergy.addRecovery();transportRetries=recovery.attempts
+            PlaybackDiagnostics.record(.recovery,["phase":"remote_return","attempt":String(recovery.attempts),
+                "position":PlaybackDiagnostics.number(lastGoodPosition)])
+            prepareRemotePlayback(reusing:nil,recoveryDeadline:until)
+            if !remotePreparing {remoteReturnFailed()}
+            return
+        }
+        awaitingQualityChoice=true
         playbackIssue=nil
         message="La combinazione scelta richiede una conversione video. Puoi cambiare sorgente o traccia."
         if !hasLoaded {
             processingDetail="Nessuna conversione avviata"
             if nativeEngine?.failed == true {stopLocalProcessing()}
         }
+    }
+    private func remoteReturnFailed(){
+        awaitingQualityChoice=false
+        processingDetail="Posizione conservata"
+        playbackIssue="Il video non è partito sulla TV. Riprova dal punto salvato o cambia sorgente."
+        message=playbackIssue ?? ""
     }
     func allowLocalConversion() {
         guard awaitingQualityChoice,connected,!loading,!checkingStream else {return}
@@ -834,7 +860,7 @@ enum CastActionNotice: Equatable {
         }
         return id
     }
-    private func prepareRemotePlayback(reusing existing:URL?,automatic:Bool=false) {
+    private func prepareRemotePlayback(reusing existing:URL?,automatic:Bool=false,recoveryDeadline:ContinuousClock.Instant?=nil) {
         guard canOfferRemote,!remotePreparing,!loading,!checkingStream,!loadPending,
               connected,let media=prepared,let id=media.downloadID,
               let key=configuration?.realDebridKey,!key.isEmpty,
@@ -852,6 +878,9 @@ enum CastActionNotice: Equatable {
         let retainedSession=loadedMediaSessionID
         let generation=UUID(), source=sourceRequests.generation, audio=selectedAudio
         let choice=subtitleChoices.generation, picked=subtitleIdentity
+        if automatic,!hasLoaded {
+            recovery.startedRemote(source:source,id:id,audio:audio,session:initialSession,peer:peer)
+        }
         let retry=remoteCaptionError
         if retry {fastTextDisabled=true}
         let stream=streamRequests.generation
@@ -871,11 +900,29 @@ enum CastActionNotice: Equatable {
             guard ownsRequest(),self.subtitleIdentity==picked else {
                 self.remotePreparing=false;self.remoteJob=nil;return
             }
+            // One monotonic deadline for all validation calls, including a
+            // timing change while binding text. Never cancel a dispatched LOAD.
+            let watchdog:Task<Void,Never>?=recoveryDeadline.map { deadline in
+                Task { @MainActor in
+                    do {try await Task.sleep(until:deadline,clock:.continuous)} catch {return}
+                    guard !Task.isCancelled,ownsRequest(),self.remotePreparing else{return}
+                    self.cancelRemotePreparation();self.remoteReturnFailed()
+                }
+            }
             let startupID=textMode == .prepare ? self.beginStartupText(media,peer:peer):nil
             @MainActor func current()->Bool {
-                ownsRequest() && (startupID==nil || (self.preparingTextID==startupID && self.startupSourceMatches))
+                guard ownsRequest() else{return false}
+                if let recoveryDeadline {
+                    guard self.connected,self.wantsPlayback,!self.backgroundServiceStopped,!self.rejoinStatus.pending else{return false}
+                    if self.client?.mediaStatus?.mediaInformation != nil && !self.ownsCurrentMedia {
+                        self.actionNotice = .otherMedia;return false
+                    }
+                    guard ContinuousClock.now<recoveryDeadline else {self.remoteReturnFailed();return false}
+                }
+                return startupID==nil || (self.preparingTextID==startupID && self.startupSourceMatches)
             }
             defer {
+                watchdog?.cancel()
                 let fallbackAllowed=automatic && current()
                 if let startupID,self.preparingTextID==startupID,self.startupText==nil {self.cancelStartupText()}
                 if self.remoteGeneration==generation {
@@ -887,6 +934,7 @@ enum CastActionNotice: Equatable {
                     }
                 }
             }
+            if recoveryDeadline != nil,!current() {return}
             let url:URL
             if let existing,self.loadedAudioKey==audio,self.loadedSourceInput==media.directURL {url=existing}
             else {
@@ -897,8 +945,9 @@ enum CastActionNotice: Equatable {
                 let resolver=RDNativeResolver(apiKey:key,session:session)
                 do {
                     let receiver=CastReceiverVideoProfile(modelName:self.castSession?.device.modelName)
-                    let compact=self.constrainedPath || !receiver.allowsHEVC
-                    let result=try await resolver.remoteSelection(id:id,original:media,audioKey:audio,cached:self.remotePlan,preferCompact:compact)
+                    let compact=recoveryDeadline != nil || self.constrainedPath || !receiver.allowsHEVC
+                    let result=try await resolver.remoteSelection(id:id,original:media,audioKey:audio,
+                        cached:recoveryDeadline==nil ? self.remotePlan:nil,preferCompact:compact,receiver:receiver)
                     guard current() else{return}
                     self.remotePlan=result.plan
                     url=result.url
@@ -907,6 +956,7 @@ enum CastActionNotice: Equatable {
                     guard current(),self.subtitleIdentity==picked else{return}
                     PlaybackDiagnostics.record(.prepare,PlaybackDiagnostics.errorFields(error,phase:"remote_manifest_failed"))
                     self.remotePlan=nil
+                    if recoveryDeadline != nil {self.remoteReturnFailed();return}
                     if self.hasLoaded,self.remoteConverted,self.loadedAudioKey != audio,
                        let previous=media.audio.first(where:{$0.key==self.loadedAudioKey}) {
                         self.selectedAudio=previous.key
@@ -987,7 +1037,7 @@ enum CastActionNotice: Equatable {
             guard current(),self.subtitleIdentity==identity,self.connected,self.client != nil,
                   !self.loading,!self.checkingStream,!self.loadPending,self.subtitleRequest==nil else{return}
             guard self.subtitleDelay==delay,self.subtitleTimeScale==scale else {
-                self.remotePreparing=false;self.prepareRemotePlayback(reusing:url,automatic:automatic);return
+                self.remotePreparing=false;self.prepareRemotePlayback(reusing:url,automatic:automatic,recoveryDeadline:recoveryDeadline);return
             }
             guard deferredText || retainingVideoOnly || self.selectedSubtitle=="none" || self.captionIsIndependent || self.directCaptionReady || self.reservedTextID != nil else {
                 self.remoteTextFailure();return
@@ -1036,7 +1086,8 @@ enum CastActionNotice: Equatable {
     private var seekIntent=PlaybackSeekIntent()
     private var seekRebuildPending=false
     var blocksAutomaticUpdate:Bool {
-        wantsPlayback || hasLoaded || playing || busy || loading || remotePreparing || checkingStream || loadPending || subtitleDownloadBusy || awaitingQualityChoice
+        wantsPlayback || hasLoaded || playing || busy || checkingHandoff != nil || incomingChoice != nil ||
+        loading || remotePreparing || checkingStream || loadPending || subtitleDownloadBusy || awaitingQualityChoice
     }
     private var wantsPlayback = false {
         didSet {
@@ -1351,7 +1402,24 @@ enum CastActionNotice: Equatable {
             }
             // This status still belongs to the stream being replaced. Keep the
             // requested position, autoplay intent and any new preparation intact.
-            if checkingStream { return }
+            if checkingStream {return}
+            if recovery.ignoreRetiredStatus(loaded:hasLoaded,loadPending:loadPending) {
+                guard freshClock,status.playerState == .playing,wantsPlayback,playWhenReady,
+                      !localProcessing,ownsCurrentMedia,timeline.queuedTarget==nil,
+                      loadedSourceInput==prepared?.directURL,loadedAudioKey==selectedAudio,
+                      abs(lastGoodPosition-loadStartPosition)<=0.25,
+                      let expectedContentID,let original=URL(string:expectedContentID),
+                      recovery.acceptsLateClock(source:sourceRequests.generation,id:prepared?.downloadID,
+                        audio:selectedAudio,session:castSession,peer:castSession?.device.ipAddress,
+                        start:loadStartPosition,raw:status.streamPosition,observed:client.approximateStreamPosition())
+                else{return}
+                // Our original TV delivery really started late. Retire only
+                // the pending work; do not send another LOAD or a toggle.
+                cancelRemotePreparation();recovery.reset()
+                forceLocalPlayback=false;remoteConverted=true;activeRemoteURL=original;remotePlan=nil
+                loadedStreamGeneration=streamRequests.generation;timeline.cancelActive()
+                PlaybackDiagnostics.record(.recovery,["phase":"remote_alive"])
+            }
             if let loadedStreamGeneration, !streamRequests.accepts(loadedStreamGeneration) { return }
             if PlaybackCompletion.detachedEnd(finished:status.playerState == .idle && status.idleReason == .finished,hasLoaded:hasLoaded,pending:loadPending,informationPresent:status.mediaInformation != nil,currentSession:status.mediaSessionID,lastSession:loadedMediaSessionID) {
                 finishOwnedPlayback();return
@@ -1387,13 +1455,13 @@ enum CastActionNotice: Equatable {
             }
             if status.playerState == .playing || status.playerState == .paused { intentCorrection=nil }
             let wasPlaying=playing
-            playing = status.playerState == .playing
+            let reportsPlaying = status.playerState == .playing
             if (status.playerState == .playing && (!loadPending || playWhenReady)) || (status.playerState == .paused && (!loadPending || !playWhenReady)) { nativeEngine?.setReceiverPaused(status.playerState == .paused) }
             if loadPending && loadAccepted && playWhenReady && status.playerState == .paused { _ = client.play() }
             if loadPending && loadAccepted && !playWhenReady && status.playerState == .playing { _ = client.pause() }
             let observed = client.approximateStreamPosition() + streamOffset
             if !loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil {
-                let relative = playing ? observed-streamOffset : status.streamPosition
+                let relative = reportsPlaying ? observed-streamOffset : status.streamPosition
                 nativeEngine?.progressiveCaptions?.update(position:relative)
             }
             let ready = (status.playerState == .playing && (!loadPending || playWhenReady)) || (status.playerState == .paused && (!loadPending || !playWhenReady))
@@ -1402,9 +1470,12 @@ enum CastActionNotice: Equatable {
             // time advances; a paused load can be acknowledged without motion.
             let reportedTime = status.streamPosition+streamOffset
             let progressed = !loadPending || PlaybackReadiness.progressed(actual:reportedTime,start:loadStartPosition,paused:!playWhenReady)
-            let freshLoad = fresh && loadPending && loadAccepted && playWhenReady && playing
+            let freshLoad = fresh && loadPending && loadAccepted && playWhenReady && reportsPlaying
             let confirmed = timeline.observe(observed,ready:ready && progressed && (!loadPending || loadAccepted),
                 freshPlayingLoad:freshLoad ? (reportedTime,Date.timeIntervalSinceReferenceDate) : nil)
+            // Keep a pending remote start out of the playing UI until the
+            // receiver actually moves. A frozen PLAYING can outlive a timeout.
+            playing = reportsPlaying && (!loadPending || !remoteConverted || confirmed)
             if loadPending,loadAccepted,ready,!confirmed,!fresh,
                timeline.shouldProbeLoad(now:Date.timeIntervalSinceReferenceDate) {
                 client.requestStatus()
@@ -1438,6 +1509,7 @@ enum CastActionNotice: Equatable {
             if progress.stable && (!localProcessing || nativeEngine?.failed != true) { recovery.reset() }
             if ready && confirmed && currentLoad && (!localProcessing || nativeEngine?.failed != true) {
                 if loadPending || !hasLoaded {
+                    if loadPending,remoteConverted {recovery.reset()}
                     playbackIssue = nil
                     if actionNotice == .resume || actionNotice == .playback { actionNotice = nil }
                 }
@@ -1511,6 +1583,7 @@ enum CastActionNotice: Equatable {
         }
     }
     private func abandonDelivery() {
+        discardHandoff()
         actionNotice = nil
         samplePlaybackEnergy(); playbackEnergy.end()
         wantsPlayback = false; reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
@@ -1557,77 +1630,143 @@ enum CastActionNotice: Equatable {
             catch { if !Task.isCancelled { directCaptureKey = nil } }
         }
     }
+    // A link from Stremio is a candidate, not an instruction to tear down a
+    // working receiver. Its generation, task and UI live outside movie state.
+    struct IncomingChoice: Identifiable {
+        let id: UUID
+        let rows: [AddonStream]
+        let wasSelected: Bool
+    }
+    @Published private(set) var checkingHandoff: UUID?
+    @Published private(set) var incomingChoice: IncomingChoice?
+    @Published private(set) var incomingIssue: CastActionNotice?
+    private var handoffWork: Task<Void, Never>?
+    private var setupHandoff: BridgeHandoff?
+    private var incomingContext: (data: BridgeHandoff, saved: AddonConfiguration, found: [AddonStream])?
+    private var hasCurrentContent: Bool {
+        handoff != nil || prepared != nil || hasLoaded || playing || busy || episodeBusy || wantsPlayback
+    }
+    private func discardHandoff() {
+        handoffWork?.cancel()
+        handoffWork = nil
+        checkingHandoff = nil
+        incomingChoice = nil
+        incomingContext = nil
+        incomingIssue = nil
+        if setupHandoff != nil { showSetup = false }
+        setupHandoff = nil
+    }
+    func dismissIncomingIssue() {
+        incomingIssue = nil
+        setupHandoff = nil
+    }
+    func cancelIncomingChoice(_ id: UUID) {
+        guard incomingChoice?.id == id else { return }
+        discardHandoff()
+    }
+    func chooseIncoming(_ id: UUID, row: UUID) {
+        guard incomingChoice?.id == id, let offer = incomingContext,
+              let selected = offer.found.first(where: { $0.rowID == row }) else { return }
+        beginSources(offer.data, saved: offer.saved, found: offer.found, selected: selected)
+    }
+
     func open(_ url: URL) {
         PlaybackDiagnostics.record(.source,["phase":"handoff"])
-        if url.scheme == "stremiocast" && url.host == "controls" {
+        if url.scheme?.lowercased() == "stremiocast" && url.host?.lowercased() == "controls" {
             if client == nil { message = "Riconnetti Chromecast per usare i controlli."; actionNotice = .connect }
             return
         }
-        episodeRequest=UUID();episodeBusy=false;episodeTask?.cancel();episodes=[];fallbackEpisode=nil;episodeIssue=nil
-        work?.cancel()
-        clearSubtitleChoices()
-        sourceResume = nil
-        resetPlayback()
-        providerSources=[];sources = []; selectedSource = nil; prepared = nil; handoff = nil; configuration = nil; originalURL = nil; hasLoaded = false; lastGoodPosition = 0
         do {
-            let ticket = try BridgeClient.shared.ticket(from:url)
-            let sourceToken = sourceRequests.generation
-            busy = true; message = "Apro la sorgente…"
-            work = Task {
-                do {
-                    let data = try await BridgeClient.shared.handoff(ticket:ticket)
-                    try validateSource(sourceToken)
-                    handoff = data; work = nil
-                    beginSources(data)
-                } catch is CancellationError { } catch {
-                    if Task.isCancelled || !sourceRequests.accepts(sourceToken) { return }
-                    busy = false
-                    message = (error as? BridgeError)?.localizedDescription ?? "Non riesco ad aprire il collegamento. Riprova da Stremio."
-                    actionNotice = .sourceError(error, opening: true)
-                }
-            }
+            // Reject malformed links before cancelling even a pending lookup.
+            let ticket = try BridgeClient.shared.ticket(from: url)
+            checkHandoff { try await BridgeClient.shared.handoff(ticket: ticket) }
         } catch {
-            busy = false; message = (error as? BridgeError)?.localizedDescription ?? "Collegamento non valido."
+            if checkingHandoff == nil, incomingChoice == nil, setupHandoff == nil { handoffFailed(error) }
+        }
+    }
+
+    private func handoffFailed(_ error: Error) {
+        if hasCurrentContent {
+            incomingIssue = .sourceError(error, opening: true)
+        } else {
+            message = (error as? BridgeError)?.localizedDescription ?? "Non riesco ad aprire il collegamento. Riprova da Stremio."
             actionNotice = .sourceError(error, opening: true)
         }
     }
-    private func beginSources(_ data: BridgeHandoff) {
-        actionNotice = nil
-        refreshEpisodes()
-        work?.cancel()
-        sourceRequests.invalidate()
-        let sourceToken = sourceRequests.generation
-        do {
-            guard let saved = try AddonConfigStore.load(provider:data.provider) else {
-                busy = false; showSetup = true
-                setupMessage = "Aggiungi il tuo collegamento personale " + data.provider.capitalized + " per continuare."
-                message = "Configura l’add-on su questo iPhone."
-                actionNotice = .setup
-                return
-            }
-            configuration = saved; busy = true; message = "Cerco la sorgente sul tuo account…"
-            work = Task {
-                do {
-                    let found = try await BridgeClient.shared.sources(data,manifest:saved.manifest)
-                    try validateSource(sourceToken)
-                    providerSources=found;sources = rankedSources(found); busy = false; work = nil
-                    if let wanted = data.selection, let selected = found.first(where: { $0.identity == wanted }) {
-                        choose(selected)
-                    } else {
-                        message = data.selection == nil ? "Scegli una sorgente." : "La sorgente è cambiata: scegli un file dall’elenco aggiornato."
-                        if data.selection != nil { actionNotice = .sourceChanged }
-                    }
-                } catch is CancellationError { } catch {
-                    if Task.isCancelled || !sourceRequests.accepts(sourceToken) { return }
-                    busy = false
-                    message = (error as? BridgeError)?.localizedDescription ?? "Non riesco a leggere le sorgenti. Riprova da Stremio."
-                    actionNotice = .sourceError(error, opening: true)
+
+    private func checkHandoff(_ resolve: @escaping @MainActor () async throws -> BridgeHandoff) {
+        discardHandoff()
+        let id = UUID()
+        checkingHandoff = id
+        if !hasCurrentContent { actionNotice = nil }
+        handoffWork = Task { [weak self] in
+            guard let self, self.checkingHandoff == id, !Task.isCancelled else { return }
+            defer {
+                if self.checkingHandoff == id {
+                    self.handoffWork = nil
+                    self.checkingHandoff = nil
                 }
             }
-        } catch {
-            busy = false; showSetup = true
-            setupMessage = (error as? AddonConfigError)?.localizedDescription ?? "Non riesco a leggere la configurazione."
-            actionNotice = .setup
+            do {
+                let data = try await resolve()
+                guard self.checkingHandoff == id, !Task.isCancelled else { return }
+                let saved: AddonConfiguration
+                do {
+                    guard let config = try AddonConfigStore.load(provider: data.provider) else {
+                        self.requestSetup(data, message: "Aggiungi il tuo collegamento personale " + data.provider.capitalized + " per continuare.")
+                        return
+                    }
+                    saved = config
+                } catch {
+                    self.requestSetup(data, message: (error as? AddonConfigError)?.localizedDescription ?? "Non riesco a leggere la configurazione.")
+                    return
+                }
+                let found = try await BridgeClient.shared.sources(data, manifest: saved.manifest)
+                guard self.checkingHandoff == id, !Task.isCancelled else { return }
+                let selected = data.matchedSource(in: found)
+                if selected == nil, self.hasCurrentContent {
+                    // A missing/ambiguous match still needs an explicit choice.
+                    // Keep the original movie, its controls and the old task.
+                    self.incomingContext = (data, saved, found)
+                    self.incomingChoice = IncomingChoice(id: id, rows: self.rankedSources(found),
+                                                         wasSelected: data.selection != nil)
+                } else {
+                    self.beginSources(data, saved: saved, found: found, selected: selected)
+                }
+            } catch {
+                guard self.checkingHandoff == id, !Task.isCancelled else { return }
+                self.handoffFailed(error)
+            }
+        }
+    }
+
+    private func requestSetup(_ data: BridgeHandoff, message prompt: String) {
+        setupHandoff = data
+        setupMessage = prompt
+        if hasCurrentContent { incomingIssue = .setup } else { actionNotice = .setup }
+        showSetup = true
+    }
+
+    private func beginSources(_ data: BridgeHandoff, saved: AddonConfiguration,
+                              found: [AddonStream], selected: AddonStream?) {
+        // Commit once, with no suspension between validation and transferring
+        // ownership. Reset while the old handoff still owns its resume point.
+        handoffWork = nil
+        actionNotice = nil
+        clearSubtitleChoices()
+        sourceResume = nil
+        resetPlayback()
+        episodeTask?.cancel(); episodes = []; fallbackEpisode = nil; episodeIssue = nil
+        requireEpisodeLanguage = false
+        handoff = data; configuration = saved
+        providerSources = found; sources = rankedSources(found)
+        selectedSource = nil; prepared = nil; originalURL = nil; hasLoaded = false
+        refreshEpisodes()
+        if let selected {
+            prepareChosenSource(selected)
+        } else {
+            message = "Scegli una sorgente."
+            if data.selection != nil { actionNotice = .sourceChanged }
         }
     }
     @discardableResult func saveConfigurations(torrentio: String, comet: String, subtitleEndpoint: String = "", subtitleToken: String = "") -> Bool {
@@ -1641,13 +1780,23 @@ enum CastActionNotice: Equatable {
                 }
             }
             guard !values.isEmpty || !subtitleEndpoint.isEmpty else { setupMessage = "Incolla almeno un collegamento personale."; return false }
+            if let data = setupHandoff, !values.contains(where: { $0.provider == data.provider }) {
+                setupMessage = "Aggiungi il collegamento " + data.provider.capitalized + " richiesto da questa sorgente."
+                return false
+            }
             if !subtitleEndpoint.isEmpty { try SubtitleHosting.save(endpoint:subtitleEndpoint,token:subtitleToken) }
             for value in values { try AddonConfigStore.save(value) }
             showSetup = false; setupMessage = "Configurazione salvata."
-            if let data = handoff {
-                beginSources(data)
-                if showSetup { return false }
-            } else { message = "Configurazione salvata. Apri una sorgente Chromecast da Stremio." }
+            if let data = setupHandoff {
+                // Only resume the waiting link. Editing settings mid-film is
+                // not permission to reselect or restart the current movie.
+                checkHandoff { data }
+            } else if let data = handoff, prepared == nil, !hasLoaded, !busy,
+                      actionNotice == .setup, values.contains(where: { $0.provider == data.provider }) {
+                checkHandoff { data }
+            } else if !hasCurrentContent {
+                message = "Configurazione salvata. Apri una sorgente Chromecast da Stremio."
+            }
             return true
         } catch {
             setupMessage = (error as? AddonConfigError)?.localizedDescription ?? (error as? SubtitleError)?.localizedDescription ?? "Non riesco a salvare la configurazione."
@@ -1677,6 +1826,9 @@ enum CastActionNotice: Equatable {
         clearSubtitleChoices()
         if selectedSource != nil { captureSourceResume() }
         resetPlayback(preserveAutoplay:automaticEpisode)
+        prepareChosenSource(source)
+    }
+    private func prepareChosenSource(_ source: AddonStream) {
         wantsPlayback = true
         work?.cancel(); subtitleFile = nil; embeddedSubtitleURL = nil; selectedSource = source; prepared = nil; originalURL = nil; hasLoaded = false; lastGoodPosition = 0
         guard let handoff else { message = "Riapri la sorgente da Stremio."; actionNotice = .reopen; return }
@@ -1823,6 +1975,13 @@ enum CastActionNotice: Equatable {
     }
     func load(preservePosition: Bool = false) {
         guard !episodeBusy else{return}
+        if recovery.returnSpent,!hasLoaded {
+            guard !remotePreparing,!checkingStream,!loading,!loadPending else{return}
+            // A new user attempt must not inherit the failed local-only route
+            // or reuse the manifest whose clock never moved.
+            triedPreferredRemote=false;forceLocalPlayback=false
+            remoteConverted=false;remotePlan=nil;activeRemoteURL=nil
+        }
         backgroundServiceStopped=false
         wantsPlayback = true
         transportRetries = 0; recovery.reset()
@@ -3654,6 +3813,7 @@ enum CastActionNotice: Equatable {
         }
     }
     func stopPlayback() {
+        discardHandoff()
         clearUpcomingEpisode()
         let source = sourceRequests.generation
         if !hasLoaded,expectedContentID == nil,remotePreparing || trackIntent == .resumeStartup {
@@ -3741,6 +3901,7 @@ enum CastActionNotice: Equatable {
         if !localProcessing && forceLocalOnDirectFailure {
             forceLocalPlayback=true
             if remoteConverted {
+                if !transportOnly {recovery.rejectedRemote()}
                 activeRemoteURL=nil;remoteConverted=false
                 if selectedSubtitle != "none" {
                     subtitlePlaybackWarning="La TV non ha avviato il flusso remoto con la traccia scelta. Provo il file originale mantenendo i sottotitoli."
@@ -3838,6 +3999,7 @@ enum CastActionNotice: Equatable {
         updateActivity(status:playing ? "In riproduzione":"In pausa")
     }
     private func systemCommand(_ command:String) async -> Bool {
+        if command == "stop" { discardHandoff() }
         let lease=CastBackgroundLease(name:"TV control")
         defer {lease.end()}
         if !wantsPlayback && !hasLoaded {
@@ -3876,7 +4038,7 @@ enum CastActionNotice: Equatable {
             playbackIntent.request(playWhenReady); controlRequests.invalidate()
             action = playWhenReady ? "play" : "pause"
         }
-        if loading || loadPending || checkingStream {
+        if loading || loadPending || checkingStream || (remotePreparing && !hasLoaded) {
             switch command {
             case "play","pause","toggle": return true
             case "stop": endPlayback(); return true
@@ -3989,6 +4151,7 @@ enum CastActionNotice: Equatable {
         flushQueuedSeek()
     }
     private func resetPlayback(preserveAutoplay:Bool=false) {
+        discardHandoff()
         actionNotice = nil
         fastTextDisabled=false;triedPreferredRemote=false
         conversionApproved=false;awaitingQualityChoice=false;remoteConverted=false;activeRemoteURL=nil;remoteCaptionError=false

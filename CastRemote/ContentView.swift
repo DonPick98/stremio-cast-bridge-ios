@@ -14,7 +14,7 @@ enum CastPalette {
 /// and no comparisons against diagnostic strings or localized error text.
 private enum DashboardFeedback: Equatable {
     enum Wait: Hashable {
-        case video, episode, subtitles
+        case video, episode, subtitles, handoff
 
         var delay: UInt64 { self == .subtitles ? 2_500_000_000 : 1_500_000_000 }
         var label: String {
@@ -22,6 +22,7 @@ private enum DashboardFeedback: Equatable {
             case .video: return "Caricamento…"
             case .episode: return "Preparo la puntata…"
             case .subtitles: return "Preparo i sottotitoli…"
+            case .handoff: return "Apro il video da Stremio…"
             }
         }
     }
@@ -36,7 +37,7 @@ private enum DashboardFeedback: Equatable {
     }
 
     case quiet, wait(Wait), buffering, connection(BufferingConnectionNotice)
-    case action(CastActionNotice), captions, consent, episode
+    case action(CastActionNotice), incoming(CastActionNotice), captions, consent, episode
 
     static func resolve(preparing: Bool, episodeBusy: Bool, waitingForChoice: Bool,
                         connection: BufferingConnectionNotice?, action: CastActionNotice?,
@@ -63,7 +64,7 @@ private extension CastActionNotice {
         case .expired: return "Collegamento scaduto. Aggiorna l’elenco delle sorgenti in Stremio."
         case .network: return "Controlla la connessione e riprova."
         case .openFailed: return "Stremio non si apre. Riprova dall’app Stremio."
-        case .sourceChanged: return "La sorgente è cambiata. Scegline una dall’elenco aggiornato."
+        case .sourceChanged: return "Non riesco a identificare la sorgente esatta. Scegline una dall’elenco."
         case .source: return "Questa sorgente non è disponibile. Prova un’altra sorgente."
         case .notReady: return "Il video non è ancora pronto. Prova un’altra sorgente o riprova più tardi."
         case .limited(let seconds):
@@ -101,6 +102,7 @@ struct ContentView: View {
     @State private var showSubtitleSync = false
     @State private var showDiagnostics = false
     @State private var shownWait: DashboardFeedback.WaitTicket?
+    @AccessibilityFocusState private var incomingFocus: Bool
     @State private var showPreferences=false
     @State private var showEpisodes=false
     @State private var trackPicker:TrackPickerSnapshot?
@@ -123,7 +125,7 @@ struct ContentView: View {
     private var dashboard: CastDashboard { cast.dashboard }
     private var showEmptyState: Bool {
         cast.selectedSource == nil && cast.sources.isEmpty && dashboard.primary != .remote &&
-        !cast.busy && !cast.episodeBusy
+        !cast.busy && !cast.episodeBusy && cast.checkingHandoff == nil && cast.incomingChoice == nil
     }
     private var canBrowseSources: Bool {
         guard let source = cast.selectedSource, !cast.sources.isEmpty else { return false }
@@ -137,21 +139,25 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     header
                     status
-                    if cast.isSeries && episodeFirst { episodeControls }
-                    if let source = cast.selectedSource {
-                        sourceCard(source)
-                    } else if !cast.sources.isEmpty {
-                        initialSources
-                    } else if showEmptyState {
-                        emptyState
+                    if let offer = cast.incomingChoice {
+                        incomingSources(offer)
+                    } else {
+                        if cast.isSeries && episodeFirst { episodeControls }
+                        if let source = cast.selectedSource {
+                            sourceCard(source)
+                        } else if !cast.sources.isEmpty {
+                            initialSources
+                        } else if showEmptyState {
+                            emptyState
+                        }
                     }
                     if dashboard.primary == .remote { receiverControls }
-                    if cast.isSeries && !episodeFirst { episodeControls }
+                    if cast.incomingChoice == nil && cast.isSeries && !episodeFirst { episodeControls }
                 }
                 .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 24)
                 .frame(maxWidth: 600).frame(maxWidth: .infinity)
             }
-            .id(cast.sourceRevision)
+            .id(cast.incomingChoice?.id ?? cast.sourceRevision)
             .safeAreaInset(edge: .bottom, spacing: 0) { primaryAction }
             .background {
                 LinearGradient(colors: [CastPalette.header, CastPalette.background],
@@ -213,7 +219,13 @@ struct ContentView: View {
     }
 
     private var feedback: DashboardFeedback {
-        DashboardFeedback.resolve(
+        // A failed new link must not impersonate a playback error on the
+        // current movie. Dismissing it reveals that movie’s own feedback.
+        if !cast.awaitingQualityChoice, cast.bufferingConnectionNotice == nil {
+            if let issue = cast.incomingIssue { return .incoming(issue) }
+            if cast.checkingHandoff != nil { return .wait(.handoff) }
+        }
+        return DashboardFeedback.resolve(
             preparing: cast.busy || cast.loading || cast.remotePreparing,
             episodeBusy: cast.episodeBusy, waitingForChoice: cast.awaitingQualityChoice,
             connection: cast.bufferingConnectionNotice, action: cast.actionNotice,
@@ -222,7 +234,7 @@ struct ContentView: View {
     }
 
     private var waitRequest: DashboardFeedback.WaitTicket? {
-        feedback.ticket(source: cast.sourceRevision, active: updatePhase == .active)
+        feedback.ticket(source: cast.checkingHandoff ?? cast.sourceRevision, active: updatePhase == .active)
     }
 
     @ViewBuilder private var status: some View {
@@ -236,6 +248,19 @@ struct ContentView: View {
             waitLabel("Attendo il video sulla TV…")
         case .connection(let notice):
             bufferingBanner(notice)
+        case .incoming(let notice):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Nuovo video non aperto").font(.headline)
+                    .accessibilityAddTraits(.isHeader).accessibilityFocused($incomingFocus)
+                    .onAppear { incomingFocus = true }
+                Text(notice.explanation).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("incoming-issue")
+                if notice == .setup {
+                    Button { cast.showSetup = true } label: { Text("Configura sorgenti").frame(minHeight: 44) }
+                }
+                Button { cast.dismissIncomingIssue() } label: { Text("Chiudi").frame(minHeight: 44) }
+                    .accessibilityLabel("Chiudi avviso").accessibilityIdentifier("incoming-dismiss")
+            }.frame(maxWidth: .infinity, alignment: .leading).castCard()
         case .action(let notice):
             VStack(alignment: .leading, spacing: 8) {
                 let info = notice == .sourceChanged || notice == .otherMedia || notice == .connect
@@ -456,6 +481,25 @@ struct ContentView: View {
         .accessibilityIdentifier("cast-settings")
     }
 
+    private func incomingSources(_ offer: CastController.IncomingChoice) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Nuovo video da Stremio").font(.title2.bold())
+                .accessibilityAddTraits(.isHeader).accessibilityFocused($incomingFocus)
+                .accessibilityIdentifier("incoming-sources")
+                .onAppear { incomingFocus = true }
+            if offer.wasSelected {
+                Text("Non riesco a identificare la sorgente esatta. Il video attuale non cambia finché non ne scegli una.")
+                    .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Button { cast.cancelIncomingChoice(offer.id) } label: {
+                Text("Mantieni il video attuale").frame(minHeight: 44).contentShape(Rectangle())
+            }.accessibilityIdentifier("incoming-cancel")
+            SourceList(sources: offer.rows, selected: nil, receiver: cast.sourceVideoReceiverModel) { stream in
+                cast.chooseIncoming(offer.id, row: stream.rowID)
+            }
+        }
+    }
+
     private var initialSources: some View {
         let revision = cast.sourceRevision
         return SourceList(sources: cast.sources, selected: nil, receiver: cast.sourceVideoReceiverModel) { stream in
@@ -654,26 +698,6 @@ private struct SourcePickerSnapshot: Identifiable {
     let selected: AddonStream
 }
 
-private extension AddonStream {
-    /// Two entries can share a URL and description but provide different
-    /// tracks or file hints. Don't reload an exact copy of the active file.
-    func sameChoice(as other: Self?) -> Bool {
-        guard let other else { return false }
-        if rowID == other.rowID { return true }
-        guard url == other.url, descriptionText == other.descriptionText,
-              name == other.name, infoHash == other.infoHash,
-              behaviorHints?.filename == other.behaviorHints?.filename,
-              behaviorHints?.bingeGroup == other.behaviorHints?.bingeGroup,
-              behaviorHints?.videoSize == other.behaviorHints?.videoSize,
-              behaviorHints?.videoHash == other.behaviorHints?.videoHash,
-              behaviorHints?.proxyHeaders?.request == other.behaviorHints?.proxyHeaders?.request
-        else { return false }
-        return (subtitles ?? []).elementsEqual(other.subtitles ?? []) {
-            $0.url == $1.url && $0.lang == $1.lang && $0.id == $1.id && $0.label == $1.label
-        }
-    }
-}
-
 private struct SourceList: View {
     let sources: [AddonStream]
     let selected: AddonStream?
@@ -713,6 +737,10 @@ private struct SourceList: View {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 7) {
                             SourceInfo(source: stream, featured: false).equatable()
+                            if let variant = stream.handoffVariant {
+                                Text("Variante \(variant)").font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
                             if current {
                                 Label("Selezionata", systemImage: "checkmark.circle.fill")
                                     .foregroundStyle(CastPalette.accent).font(.caption.bold())

@@ -95,6 +95,7 @@ program = '\n'.join([
     'private final class Stub {',
     'var sourceRevision = UUID(), isSeries = false, fallbackEpisode: Int?, episodeIssue: String?',
     'var busy = false, loading = false, remotePreparing = false, episodeBusy = false, awaitingQualityChoice = false',
+    'var incomingIssue: CastActionNotice?, checkingHandoff: UUID?',
     'var wantsPlayback = true, hasLoaded = false, subtitleDownloadBusy = false, selectedSubtitle = "it"',
     'var subtitlePlaybackWarning: String?, subtitleIssue: String?, bufferingConnectionNotice: BufferingConnectionNotice?',
     observer.replace('@Published private(set) ', ''), caption, '}',
@@ -145,6 +146,19 @@ cast.loading = false; cast.remotePreparing = false; cast.awaitingQualityChoice =
 cast.playbackIssue = "a localised detail not inspected by the player"
 precondition(screen.feedback == .action(.playback))
 cast.playbackIssue = nil
+precondition(screen.feedback == .quiet)
+cast.checkingHandoff = UUID()
+private let link = screen.waitRequest!
+precondition(link.kind == .handoff && link.kind.delay == 1_500_000_000)
+cast.checkingHandoff = UUID()
+precondition(link != screen.waitRequest)
+cast.checkingHandoff = nil
+cast.incomingIssue = .expired
+precondition(screen.feedback == .incoming(.expired) && screen.waitRequest == nil)
+cast.awaitingQualityChoice = true
+precondition(screen.feedback == .consent)
+cast.awaitingQualityChoice = false
+cast.incomingIssue = nil
 precondition(screen.feedback == .quiet)
 cast.busy = true
 private let first = screen.waitRequest!
