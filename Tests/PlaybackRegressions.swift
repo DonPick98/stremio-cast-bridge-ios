@@ -386,6 +386,41 @@ import Foundation
         precondition(!progress.observe(position:2,now:start.addingTimeInterval(17),expectedToAdvance:true),"A new backwards timeline restarts monitoring")
         precondition(!progress.stable)
 
+        var trackIntent = PlaybackTrackIntent.none
+        precondition(!trackIntent.canStart(wantsPlayback:true,retryingFailure:true))
+        trackIntent.enqueue()
+        precondition(!trackIntent.canStart(wantsPlayback:true,retryingFailure:false))
+        precondition(trackIntent.canStart(wantsPlayback:true,retryingFailure:true))
+        trackIntent.enqueue(interruptedStartup:true)
+        trackIntent.enqueue(); trackIntent.enqueue()
+        precondition(trackIntent.canStart(wantsPlayback:true,retryingFailure:false),
+                     "A newer track choice must retain the interrupted remote start")
+        precondition(!trackIntent.canStart(wantsPlayback:false,retryingFailure:true),
+                     "A delayed track request must never undo Stop")
+        trackIntent = .none
+        precondition(!trackIntent.canStart(wantsPlayback:true,retryingFailure:false))
+
+        var wake = PlaybackTimeline()
+        wake.begin(at:120); wake.dispatchedLoad(now:100)
+        precondition(!wake.shouldProbeLoad(now:100.9))
+        precondition(wake.shouldProbeLoad(now:101) && !wake.shouldProbeLoad(now:102))
+        precondition(wake.shouldProbeLoad(now:103) && wake.shouldProbeLoad(now:107))
+        precondition(wake.shouldProbeLoad(now:115) && !wake.shouldProbeLoad(now:170))
+        precondition(!wake.observe(184,ready:true),"An approximate clock cannot confirm a suspended LOAD")
+        precondition(!wake.observe(184,ready:false,freshPlayingLoad:(184,170)))
+        precondition(!wake.observe(184,ready:true,freshPlayingLoad:(120,170)))
+        precondition(!wake.observe(184,ready:true,freshPlayingLoad:(184,101)))
+        precondition(!wake.observe(184,ready:true,freshPlayingLoad:(.nan,170)))
+        precondition(!wake.observe(90,ready:true,freshPlayingLoad:(90,170)))
+        wake.queue(at:300)
+        precondition(wake.observe(184.1,ready:true,freshPlayingLoad:(184,170)))
+        precondition(wake.target == nil && wake.consumeQueued()==300 && !wake.shouldProbeLoad(now:171))
+        wake.begin(at:30)
+        precondition(!wake.observe(185,ready:true,freshPlayingLoad:(185,400)),"Do not apply a prior LOAD allowance to a backward seek")
+        wake.begin(at:0);wake.dispatchedLoad(now:200)
+        precondition(wake.shouldProbeLoad(now:260) && !wake.shouldProbeLoad(now:260.1))
+        precondition(wake.observe(57,ready:true,freshPlayingLoad:(57,260)) && !wake.shouldProbeLoad(now:300))
+
         var timeline = PlaybackTimeline()
         timeline.begin(at:600)
         precondition(!timeline.observe(0,ready:false))

@@ -504,6 +504,21 @@ import Network
         remoteGeneration=UUID()
         remoteJob?.cancel();remoteJob=nil;remotePreparing=false;remoteCaptionError=false
     }
+    private func interruptPreparationForTrackChange() {
+        // The cancelled job no longer owns fallback. Transfer its start intent
+        // to the latest selection, not to an error string or to an old Task.
+        if remotePreparing || awaitingQualityChoice {
+            if !hasLoaded && wantsPlayback {
+                trackIntent.enqueue(interruptedStartup:true)
+                triedPreferredRemote=false
+                playbackIssue=nil
+            } else if hasLoaded {
+                trackIntent.enqueue()
+            }
+        }
+        cancelRemotePreparation()
+        awaitingQualityChoice=false
+    }
     private func askForConversion() {
         awaitingQualityChoice=true
         timeline.cancelActive()
@@ -537,7 +552,7 @@ import Network
     }
     func useRemoteConversion() {
         guard canChangeDelivery,canOfferRemote else{return}
-        trackApplyTask?.cancel();trackApplyTask=nil;trackChangePending=false
+        trackApplyTask?.cancel();trackApplyTask=nil;trackIntent = .none
         playbackIssue=nil
         prepareRemotePlayback(reusing:nil)
     }
@@ -545,7 +560,7 @@ import Network
         guard canChangeDelivery,remoteConverted else{return}
         capturePosition()
         cancelRemotePreparation()
-        trackApplyTask?.cancel();trackApplyTask=nil;trackChangePending=false
+        trackApplyTask?.cancel();trackApplyTask=nil;trackIntent = .none
         activeRemoteURL=nil
         triedPreferredRemote=true
         forceLocalPlayback=false;conversionApproved=false
@@ -585,7 +600,7 @@ import Network
             }
             @MainActor func current() -> Bool {
                 !Task.isCancelled && self.remoteGeneration==generation && self.sourceRequests.accepts(source)
-                    && self.subtitleChoices.accepts(choice) && self.selectedAudio==audio
+                    && self.streamRequests.accepts(stream) && self.subtitleChoices.accepts(choice) && self.selectedAudio==audio
                     && self.prepared?.directURL==media.directURL && self.castSession?.device.ipAddress==peer
             }
             let url:URL
@@ -702,7 +717,8 @@ import Network
     private var lastDevice: GCKDevice?
     private var reconnectTask: Task<Void,Never>?
     private var rejoinStatus = CastRejoinStatus()
-    private var trackChangePending = false
+    private var trackIntent = PlaybackTrackIntent.none
+    private var trackChangePending: Bool { trackIntent != .none }
     private var trackApplyTask: Task<Void,Never>?
     private var subtitleWindowTask: Task<Void,Never>?
     private var seekDispatchTask: Task<Void,Never>?
@@ -864,6 +880,10 @@ import Network
         if retryImmediately && !manager.hasConnectedCastSession() { reconnectControls(immediate:true) }
         updateStatus()
         if resumePendingRecovery() { return }
+        if trackIntent == .resumeStartup && !hasLoaded {
+            applyPendingTrackChange()
+            return
+        }
         if !remotePreparing && !awaitingQualityChoice && connected && !rejoinStatus.pending && wantsPlayback && prepared != nil && !busy && !loading && !hasLoaded && !loadPending {
             if recovery.attempts>0 {
                 if !recoverPlayback(allowVideoConversion:false) {
@@ -900,7 +920,11 @@ import Network
             if hasLoaded || loadPending || expectedContentID != nil { rejoinStatus.disconnected() }
             progress.reset(); bufferingSince = nil
             loadTimeout?.cancel(); loadTimeout = nil
-            subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
+            if let request=subtitleRequest,!finishAutomaticSwitch(request,failed:true) {
+                // Retry a manual receiver track edit after rejoining the same film.
+                trackIntent.enqueue()
+            }
+            subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil; pendingTextID=nil
             finishCommand(false)
             message = "Ricollego i controlli alla TV…"
             reconnectControls()
@@ -1044,8 +1068,15 @@ import Network
             // A transient PLAYING acknowledgement at time zero is not proof
             // that video has started. Keep the timeout armed until real media
             // time advances; a paused load can be acknowledged without motion.
-            let progressed = !loadPending || PlaybackReadiness.progressed(actual:status.streamPosition+streamOffset,start:loadStartPosition,paused:!playWhenReady)
-            let confirmed = timeline.observe(observed,ready:ready && progressed && (!loadPending || loadAccepted))
+            let reportedTime = status.streamPosition+streamOffset
+            let progressed = !loadPending || PlaybackReadiness.progressed(actual:reportedTime,start:loadStartPosition,paused:!playWhenReady)
+            let freshLoad = fresh && loadPending && loadAccepted && playWhenReady && playing
+            let confirmed = timeline.observe(observed,ready:ready && progressed && (!loadPending || loadAccepted),
+                freshPlayingLoad:freshLoad ? (reportedTime,Date.timeIntervalSinceReferenceDate) : nil)
+            if loadPending,loadAccepted,ready,!confirmed,!fresh,
+               timeline.shouldProbeLoad(now:Date.timeIntervalSinceReferenceDate) {
+                client.requestStatus()
+            }
             if confirmed && timeline.queuedTarget == nil {
                 lastGoodPosition = observed
                 let actual=status.streamPosition+streamOffset
@@ -1156,6 +1187,7 @@ import Network
         syncStremioProgress(completed:true,force:true)
         let continueSeries=(UserDefaults.standard.object(forKey:"cast.series.autoplay") as? Bool ?? true) && (SeriesNavigation.autoplayNext(orderedEpisodes,current:currentEpisodeID) != nil)
         directCaptureTask?.cancel();directCaptureKey=nil;CastDirectControl.clear()
+        streamRequests.invalidate()
         stopCaptionDelivery();wantsPlayback=false;lockScreen.clear(reason:"finished")
         reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
         loadPending=false;loading=false;loadTimeout?.cancel();loadRequest=nil
@@ -1439,6 +1471,7 @@ import Network
         guard let prepared, client != nil else { message = "Collega prima il Chromecast e scegli un file."; return }
         guard !loading, !loadPending, !remotePreparing, subtitleRequest == nil else { return }
         guard embeddedCaptionTask == nil || selectedEmbeddedText else { return }
+        if trackIntent == .resumeStartup { trackIntent = .none }
         applyAutomaticSubtitleTimingIfSafe()
         queueAutomaticSubtitleTiming()
         if let handoff {StremioSync.shared.suspendWatchSampling(type:handoff.type,videoID:handoff.id)}
@@ -1764,12 +1797,12 @@ import Network
                         self.selectedOnlineSubtitle=previousChoice.online;self.subtitleDelay=previousChoice.delay
                         self.subtitleSourceFrameRate=previousChoice.sourceFrameRate
                         self.subtitleMeasuredScale=previousChoice.measuredScale
-                        self.trackChangePending=false
+                        self.trackIntent = .none
                     }
                     self.nativeEngine?.setReceiverPaused(!self.playWhenReady)
                     _ = self.playWhenReady ? self.client?.play():self.client?.pause()
                     if blockedConversion {
-                        self.trackChangePending=false
+                        self.trackIntent = .none
                         self.askForConversion()
                         return
                     }
@@ -1922,6 +1955,7 @@ import Network
             if let positionKey { UserDefaults.standard.set(positionKey, forKey: "cast.session.positionKey") }
             samplePlaybackEnergy()
             playbackEnergy.addLoad()
+            timeline.dispatchedLoad(now:Date.timeIntervalSinceReferenceDate)
             let request = client.loadMedia(with:load.build())
             loadRequest = request; request.delegate = self
             message = "Invio il video al Chromecast…"
@@ -1936,9 +1970,17 @@ import Network
     }
     private func armLoadTimeout() {
         loadTimeout?.cancel()
+        let armedAt = Date()
         loadTimeout = Task { [weak self] in
             try? await Task.sleep(nanoseconds:20_000_000_000)
             guard !Task.isCancelled, let self, self.loadPending else { return }
+            if Date().timeIntervalSince(armedAt) > 22,self.connected {
+                // iOS may deliver this timer before the first status on wake.
+                // Give that status a bounded chance to preserve a healthy TV.
+                self.client?.requestStatus()
+                try? await Task.sleep(nanoseconds:2_000_000_000)
+                guard !Task.isCancelled,self.loadPending,!self.rejoinStatus.pending else { return }
+            }
             guard GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
                 self.castConnectionLost(); return
             }
@@ -2092,7 +2134,7 @@ import Network
     }
     func pickSubtitle(_ subtitle:OnlineSubtitle) {
         guard let url = OnlineSubtitle.safeURL(subtitle.url) else { return }
-        cancelRemotePreparation()
+        interruptPreparationForTrackChange()
         cancelAutomaticSubtitleTiming()
         automaticAppliedDelay = nil
         autoSyncBestSubtitle = nil; autoSyncUndo = nil
@@ -2102,7 +2144,15 @@ import Network
         embeddedCaptionTask?.cancel(); embeddedCaptionTask = nil
         subtitlePickTask?.cancel(); subtitleDownloadBusy = true; subtitleIssue = nil
         subtitlePickTask = Task {
-            defer { if subtitleChoices.accepts(choice) { subtitleDownloadBusy = false } }
+            defer {
+                if !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice) {
+                    subtitlePickTask=nil
+                    subtitleDownloadBusy=false
+                    // A failed download keeps the previous text and still
+                    // resumes an interrupted start or a queued audio change.
+                    applyPendingTrackChange()
+                }
+            }
             do {
                 let text:String
                 if let cached=captionCache[url] {text=cached}
@@ -2115,7 +2165,7 @@ import Network
                 PlaybackPreferences.remember(audio:nil,subtitle:subtitle.lang)
                 PlaybackDiagnostics.record(.tracks,["phase":"subtitle_chosen","kind":subtitle.provider == "Stremio" ? "stremio" : "opensubtitles","subtitle":String(contentDigest(subtitle.id).prefix(8)),"codec":"webvtt"])
                 queueAutomaticSubtitleTiming()
-                if hasLoaded { load(preservePosition:true) }
+                if hasLoaded || loading || loadPending || checkingStream { trackIntent.enqueue() }
             } catch {
                 guard !Task.isCancelled, sourceRequests.accepts(source), subtitleChoices.accepts(choice) else { return }
                 subtitleIssue = (error as? SubtitleFetchError)?.localizedDescription ?? "Non riesco a scaricare questa versione dei sottotitoli. Controlla la connessione o scegline un’altra."
@@ -2388,7 +2438,7 @@ import Network
     }
 
     private func setAutoSyncChoice(key:String,online:OnlineSubtitle?,delay:Double,fps:Double?,scale:Double?) {
-        cancelRemotePreparation()
+        interruptPreparationForTrackChange()
         automaticAppliedDelay = nil
         subtitleChoices.invalidate()
         subtitlePickTask?.cancel(); subtitlePickTask = nil
@@ -2401,7 +2451,8 @@ import Network
         // Auto Sync is session-only so existing saved manual values are intact.
         // Existing LOAD logic first tries an exact receiver track switch, then
         // falls back to one ordinary load with the current playback intent.
-        if hasLoaded { load(preservePosition:true) }
+        if hasLoaded { trackIntent.enqueue() }
+        applyPendingTrackChange()
     }
 
     private func restoreSubtitleDelay(fallback:Double = 0) {
@@ -2629,7 +2680,8 @@ import Network
         }
         subtitleChoices.invalidate(); embeddedCaptionTask?.cancel(); embeddedCaptionTask = nil
         trackApplyTask?.cancel(); trackApplyTask = nil
-        selectedSubtitle = "none"; subtitleDelay = 0; subtitlePickTask?.cancel(); subtitleDownloadBusy = false
+        selectedSubtitle = "none"; subtitleDelay = 0; subtitlePickTask?.cancel(); subtitlePickTask=nil; subtitleDownloadBusy = false
+        trackIntent = .none
         streamCheckTask?.cancel(); streamRequests.invalidate(); checkingStream = false
         loadTimeout?.cancel(); loadPending = false; loading = false; subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
         nativeEngine?.setReceiverPaused(false)
@@ -2715,7 +2767,11 @@ import Network
             guard let kind, let id = engine.captionID(kind:kind,delay:delay,timeScale:subtitleTimeScale) else { return false }
             ids = [NSNumber(value:id)]
         }
-        if loadedSubtitle == selectedSubtitle && lastAppliedSubtitleDelay == subtitleDelay && lastAppliedSubtitleScale == subtitleTimeScale { return true }
+        // Auto Sync verifies an override before committing it to the UI.
+        // Comparing against the old UI delay would silently skip this edit.
+        if loadedSubtitle == selectedSubtitle && lastAppliedSubtitleDelay == delay &&
+           lastAppliedSubtitleScale == subtitleTimeScale && activeTextID == ids.first?.intValue { return true }
+        pendingTextID=ids.first?.intValue
         let request = client.setActiveTrackIDs(ids)
         subtitleRequest = request; request.delegate = self
         pendingSubtitle = selectedSubtitle; pendingSubtitleDelay = delay
@@ -2738,9 +2794,7 @@ import Network
         tracksChanged(audio:true)
     }
     func tracksChanged(audio:Bool) {
-        let wasWaiting=awaitingQualityChoice
-        cancelRemotePreparation();awaitingQualityChoice=false
-        if wasWaiting && !hasLoaded { playbackIssue="Verifico le tracce selezionate…" }
+        interruptPreparationForTrackChange()
         subtitleSwitchFailed = false
         PlaybackDiagnostics.record(.tracks,["kind":audio ? "audio" : "subtitle","audio":selectedAudio,"subtitle":selectedSubtitle,"position":PlaybackDiagnostics.number(position)])
         if !audio {
@@ -2751,10 +2805,10 @@ import Network
             if let url=externalSubtitleURL { captionFailures[url]=nil }
         }
         guard let prepared, !busy else { return }
-        trackChangePending = true
+        trackIntent.enqueue()
         if audio { PlaybackPreferences.remember(audio:prepared.audio.first(where:{$0.key == selectedAudio}),subtitle:nil) }
         else {
-            subtitleChoices.invalidate(); subtitlePickTask?.cancel(); subtitleDownloadBusy = false
+            subtitleChoices.invalidate(); subtitlePickTask?.cancel(); subtitlePickTask=nil; subtitleDownloadBusy = false
             directCaptionTask?.cancel();directCaptionTask=nil;directCaptionAttempt="";standardCaptions.cancelPreparation()
             embeddedCaptionTask?.cancel(); embeddedCaptionTask = nil
             restoreSubtitleDelay()
@@ -2774,15 +2828,16 @@ import Network
         // A track selection during LOAD/seek is an intent, not a disposable
         // callback. Use the latest audio and subtitle together after the receiver
         // is ready; a subtitle tap must not erase an earlier queued audio change.
-        guard trackChangePending, trackApplyTask == nil,
+        guard trackChangePending, trackApplyTask == nil, subtitlePickTask == nil,
+              connected, !rejoinStatus.pending, !busy, !episodeBusy, !remotePreparing,
               !loading, !loadPending, !checkingStream, subtitleRequest == nil,
               timeline.target == nil, timeline.queuedTarget == nil else { return }
         if !hasLoaded {
-            guard playbackIssue != nil else { return }
-            trackChangePending=false;load(preservePosition:true);return
+            guard trackIntent.canStart(wantsPlayback:wantsPlayback,retryingFailure:playbackIssue != nil) else { return }
+            trackIntent = .none;load(preservePosition:true);return
         }
         guard ownsCurrentMedia else { return }
-        trackChangePending = false
+        trackIntent = .none
         if loadedAudioKey != selectedAudio {
             if remoteConverted && !canOfferRemote {
                 playbackIssue="La traccia scelta richiede il file originale. Verifico la compatibilità con la TV."
@@ -3057,7 +3112,17 @@ import Network
     }
     func stopPlayback() {
         clearUpcomingEpisode()
-        Task { if !(await handleCommand("stop")) { endPlayback() } }
+        let source = sourceRequests.generation
+        if !hasLoaded,expectedContentID == nil,remotePreparing || trackIntent == .resumeStartup {
+            endPlayback()
+            return
+        }
+        Task {
+            guard sourceRequests.accepts(source) else { return }
+            let stopped = await handleCommand("stop")
+            guard !stopped,sourceRequests.accepts(source) else { return }
+            endPlayback()
+        }
     }
     private func endPlayback() {
         independentCaptions.stop()
@@ -3096,6 +3161,12 @@ import Network
         localProcessing = false; CastActivityCommands.usesLocalStream = false
     }
     private func stopCaptionDelivery(){
+        // A delayed RD response, picker download or debounce must not issue
+        // another LOAD after Stop, completion or a handoff to other media.
+        cancelRemotePreparation()
+        trackApplyTask?.cancel(); trackApplyTask=nil; trackIntent = .none
+        subtitleChoices.invalidate(); subtitlePickTask?.cancel(); subtitlePickTask=nil
+        subtitleRequest=nil; pendingSubtitle=nil; pendingSubtitleDelay=nil
         cancelAutomaticSubtitleTiming()
         automaticSwitch = nil
         subtitleWindowTask?.cancel(); subtitleWindowTask = nil
@@ -3373,7 +3444,6 @@ import Network
         flushQueuedSeek()
     }
     private func resetPlayback(preserveAutoplay:Bool=false) {
-        cancelRemotePreparation()
         fastTextDisabled=false;triedPreferredRemote=false
         conversionApproved=false;awaitingQualityChoice=false;remoteConverted=false;activeRemoteURL=nil;remoteCaptionError=false
         samplePlaybackEnergy()
@@ -3385,7 +3455,6 @@ import Network
         work?.cancel();work=nil;busy=false
         episodeRequest=UUID();episodeBusy=false
         sourceRevision = UUID()
-        trackChangePending = false
         stopCaptionDelivery()
         independentCaptions.clearSource();loadedAudioKey="";loadedSourceInput=nil
         processingDetail = "Automatico"
@@ -3394,8 +3463,7 @@ import Network
         transferCheckpoint=nil
         intentCorrectionRequest?.cancel();intentCorrectionRequest=nil
         wantsPlayback = false; reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
-        trackApplyTask?.cancel(); trackApplyTask = nil; lockScreen.clear()
-        embeddedCaptionTask?.cancel(); embeddedCaptionTask = nil
+        lockScreen.clear()
         seekDispatchTask?.cancel(); seekDispatchTask = nil
         seekIntent.cancel();seekRebuildPending=false
         streamCheckTask?.cancel(); streamCheckTask = nil; checkingStream = false; playbackIssue = nil

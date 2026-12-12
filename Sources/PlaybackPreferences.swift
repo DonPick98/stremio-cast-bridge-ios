@@ -74,6 +74,73 @@ enum PlaybackPreferences {
     }
 }
 
+/// Presentation only. Showing the remote must never trigger a second LOAD.
+/// A restored session can be controlled even before metadata or the SDK
+/// connection is back (the controller may have a direct control channel).
+struct CastDashboard {
+    enum Primary: Equatable { case none, connect, play, remote }
+    let primary: Primary
+    let duration: Double
+    let position: Double
+
+    init(prepared: Bool, connected: Bool, loaded: Bool, playing: Bool,
+         loading: Bool, choosingQuality: Bool, preparing: Bool, hasAudio: Bool,
+         position: Double, duration: Double) {
+        self.duration = Self.cleanTime(duration)
+        let elapsed = Self.cleanTime(position)
+        self.position = self.duration > 0 ? min(elapsed, self.duration) : elapsed
+        if loaded || playing || loading {
+            primary = .remote
+        } else if !prepared || choosingQuality || preparing {
+            primary = .none
+        } else if !connected {
+            primary = .connect
+        } else {
+            primary = hasAudio ? .play : .none
+        }
+    }
+
+    /// The clock formatter uses integer seconds. Reject malformed receiver
+    /// timestamps rather than putting an infinite value into a Slider range.
+    static func cleanTime(_ value: Double) -> Double {
+        value.isFinite && value >= 0 && value <= Double(Int32.max) ? value : 0
+    }
+
+    /// Compare with the current source array, not its index at sheet creation.
+    /// The provider list may be reordered when a TV connects. A stale selection
+    /// must never replace a new episode; tapping the active file is a no-op.
+    static func alternative<Value>(requested: Value, selected: Value?, choices: [Value],
+                                   revision: UUID, currentRevision: UUID,
+                                   id: (Value) -> String) -> Value? {
+        guard revision == currentRevision, let selected else { return nil }
+        let key = id(requested)
+        guard key != id(selected) else { return nil }
+        return choices.first { id($0) == key }
+    }
+}
+
+/// Keep tentative slider values local to the view. A drag interrupted by
+/// backgrounding or a source switch cannot alter the saved Cast position.
+struct CastControlDrag {
+    private var revision: UUID?
+    private(set) var value: Double?
+    var active: Bool { revision != nil }
+
+    mutating func begin(revision: UUID) {
+        self.revision = revision
+        value = nil
+    }
+    mutating func change(_ value: Double, limit: Double) {
+        guard active, value.isFinite, limit.isFinite, limit > 0 else { return }
+        self.value = min(max(0, value), limit)
+    }
+    mutating func finish(revision: UUID, limit: Double) -> Double? {
+        defer { self = Self() }
+        guard self.revision == revision, let value, limit.isFinite, limit > 0 else { return nil }
+        return min(value, limit)
+    }
+}
+
 enum MediaDisplayTitle {
     static func clean(_ value:String) -> String {
         var text = value.replacingOccurrences(of:#"\.(mkv|mp4|m4v|avi|webm|mov|ts)$"#,with:"",options:[.regularExpression,.caseInsensitive])

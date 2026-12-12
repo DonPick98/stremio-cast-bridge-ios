@@ -47,6 +47,22 @@ struct PlaybackRequestState {
     func accepts(_ value: UUID) -> Bool { value == generation }
 }
 
+/// A selection made before the first LOAD can replace an in-flight remote
+/// preparation. Keep that start intent across a burst of audio/text changes;
+/// a selection alone (e.g. after Stop) must not start a movie.
+enum PlaybackTrackIntent {
+    case none, change, resumeStartup
+
+    mutating func enqueue(interruptedStartup: Bool = false) {
+        if interruptedStartup { self = .resumeStartup }
+        else if self == .none { self = .change }
+    }
+
+    func canStart(wantsPlayback: Bool, retryingFailure: Bool) -> Bool {
+        wantsPlayback && (self == .resumeStartup || (self == .change && retryingFailure))
+    }
+}
+
 /// A trailing-edge debounce. A newer tap invalidates both the old timer and
 /// its eventual transport/preparation completion, even after dispatch.
 struct PlaybackSeekIntent {
@@ -236,30 +252,62 @@ struct PlaybackProgressMonitor {
 struct PlaybackTimeline {
     private(set) var target: Double?
     private(set) var queuedTarget: Double?
+    private var loadSentAt: TimeInterval?
+    private var nextStatusProbe: TimeInterval?
+    private var statusProbeCount = 0
+
     mutating func queue(at value:Double) { if value.isFinite { queuedTarget = max(0,value) } }
     mutating func consumeQueued() -> Double? { let value = queuedTarget; queuedTarget = nil; return value }
-    mutating func cancelActive() { target = nil }
+    mutating func cancelActive() {
+        target = nil
+        loadSentAt = nil; nextStatusProbe = nil; statusProbeCount = 0
+    }
     func restoring(_ checkpoint:PlaybackTimeline) -> PlaybackTimeline {
         var restored=checkpoint
         // The failed replacement never reached its requested position. Accept
         // the previous receiver clock again, retaining only newer queued intent.
-        restored.target=nil
+        restored.cancelActive()
         restored.queuedTarget=queuedTarget ?? checkpoint.queuedTarget
         return restored
     }
     mutating func begin(at value: Double) {
         guard value.isFinite else { return }
+        cancelActive()
         target = max(0,value)
     }
-    mutating func observe(_ value: Double, ready: Bool) -> Bool {
-        guard ready, value.isFinite, value >= 0 else { return false }
-        if let target {
-            guard abs(value-target) <= 3 else { return false }
-            self.target = nil
-        }
+    // Measure from the actual LOAD, not the beginning of transcode/preparation.
+    // The clock must include time the phone spent asleep.
+    mutating func dispatchedLoad(now:TimeInterval) {
+        guard now.isFinite else { return }
+        loadSentAt=now; nextStatusProbe=now+1; statusProbeCount=0
+    }
+
+    /// A receiver may only report position zero until explicitly queried.
+    /// Never refresh on every timer tick or replay missed probes after sleep.
+    mutating func shouldProbeLoad(now:TimeInterval) -> Bool {
+        guard let nextStatusProbe,now.isFinite,now >= nextStatusProbe,statusProbeCount < 4 else { return false }
+        statusProbeCount += 1
+        self.nextStatusProbe = now + Double(1 << statusProbeCount)
         return true
     }
-    mutating func reset() { target = nil; queuedTarget = nil }
+
+    mutating func observe(_ value: Double, ready: Bool,
+                          freshPlayingLoad: (reported:Double,now:TimeInterval)? = nil) -> Bool {
+        guard ready, value.isFinite, value >= 0 else { return false }
+        if let target,abs(value-target) > 3 {
+            // A TV can keep playing while iOS suspends the sender. Only a
+            // fresh, owned, accepted PLAYING load may exceed the normal seek
+            // tolerance. Approximate time alone is never confirmation.
+            guard let sample=freshPlayingLoad,let loadSentAt,
+                  sample.now.isFinite,sample.now>=loadSentAt,sample.reported.isFinite,
+                  sample.reported >= target+0.25, value > target,
+                  abs(value-sample.reported) <= 3,
+                  sample.reported-target <= sample.now-loadSentAt+3 else { return false }
+        }
+        cancelActive()
+        return true
+    }
+    mutating func reset() { cancelActive(); queuedTarget = nil }
 }
 
 

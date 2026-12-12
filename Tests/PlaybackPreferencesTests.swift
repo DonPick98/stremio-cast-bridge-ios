@@ -1,7 +1,78 @@
 import Foundation
 
 @main struct PlaybackPreferencesTests {
+    private static func testDashboard() {
+        // An active, loading or restored remote outranks every other action.
+        // Never offer LOAD concurrently with a change, conversion, or prompt.
+        var counts: [CastDashboard.Primary: Int] = [:]
+        for flags in 0..<256 {
+            let prepared = flags & 1 != 0, connected = flags & 2 != 0
+            let loaded = flags & 4 != 0, playing = flags & 8 != 0, loading = flags & 16 != 0
+            let choosing = flags & 32 != 0, preparing = flags & 64 != 0, audio = flags & 128 != 0
+            let state = CastDashboard(prepared: prepared, connected: connected, loaded: loaded,
+                                      playing: playing, loading: loading, choosingQuality: choosing,
+                                      preparing: preparing, hasAudio: audio, position: 99, duration: 60)
+            counts[state.primary, default: 0] += 1
+            precondition(state.position == 60)
+            switch state.primary {
+            case .remote: precondition(loaded || playing || loading)
+            case .connect: precondition(!connected && prepared && !choosing && !preparing)
+            case .play:
+                precondition(prepared && connected && audio && !choosing && !preparing)
+                precondition(!loaded && !playing && !loading)
+            case .none:
+                precondition(!prepared || choosing || preparing || (!audio && connected))
+            }
+        }
+        precondition(counts == [.remote: 224, .play: 1, .connect: 2, .none: 29])
+        for bad in [Double.nan, .infinity, -.infinity, -1, .greatestFiniteMagnitude] {
+            precondition(CastDashboard.cleanTime(bad) == 0)
+        }
+        let restored = CastDashboard(prepared: false, connected: false, loaded: true,
+                                     playing: false, loading: false, choosingQuality: false,
+                                     preparing: false, hasAudio: false, position: 27, duration: .nan)
+        precondition(restored.primary == .remote && restored.duration == 0 && restored.position == 27)
+
+        let rev = UUID(), next = UUID()
+        struct Choice: Equatable { let key: Int; let size: Int }
+        let a = Choice(key: 1, size: 2), b = Choice(key: 2, size: 3), updated = Choice(key: 2, size: 4)
+        func pick(_ requested: Choice, current: Choice?, available: [Choice], at currentRevision: UUID) -> Choice? {
+            CastDashboard.alternative(requested: requested, selected: current, choices: available,
+                                      revision: rev, currentRevision: currentRevision, id: { String($0.key) })
+        }
+        precondition(pick(a, current: a, available: [a, b], at: rev) == nil)
+        precondition(pick(b, current: a, available: [a, b], at: next) == nil)
+        precondition(pick(b, current: nil, available: [a, b], at: rev) == nil)
+        precondition(pick(b, current: a, available: [a], at: rev) == nil)
+        precondition(pick(b, current: a, available: [updated, a], at: rev) == updated)
+
+        var drag = CastControlDrag()
+        drag.change(12, limit: 30)
+        precondition(drag.value == nil && !drag.active)
+        drag.begin(revision: rev)
+        precondition(drag.finish(revision: rev, limit: 30) == nil)
+        drag.begin(revision: rev)
+        for i in 1...1000 { drag.change(Double(i), limit: 300) }
+        precondition(drag.value == 300)
+        precondition(drag.finish(revision: rev, limit: 299) == 299)
+        precondition(!drag.active && drag.value == nil)
+        precondition(drag.finish(revision: rev, limit: 299) == nil)
+        drag.begin(revision: rev)
+        drag.change(45, limit: 100)
+        precondition(drag.finish(revision: next, limit: 100) == nil && !drag.active)
+        drag.begin(revision: rev)
+        drag.change(.infinity, limit: 1)
+        precondition(drag.value == nil)
+        drag.change(-1, limit: 1)
+        precondition(drag.finish(revision: rev, limit: 1) == 0)
+        drag.begin(revision: rev)
+        drag.change(0.7, limit: 1)
+        precondition(drag.finish(revision: rev, limit: 0) == nil)
+        print("Cast dashboard passed: 256 presentation states, source identity/revisions, clocks, drag lifecycle")
+    }
+
     static func main() {
+        testDashboard()
         let suite = "cast.preferences." + UUID().uuidString
         let defaults = UserDefaults(suiteName:suite)!
         defer { defaults.removePersistentDomain(forName:suite) }

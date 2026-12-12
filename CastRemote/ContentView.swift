@@ -2,20 +2,26 @@ import SwiftUI
 import UIKit
 
 enum CastPalette {
-    static let background = Color(red:0.045,green:0.052,blue:0.065)
-    static let surface = Color(red:0.078,green:0.089,blue:0.108)
-    static let accent = Color(red:0.65,green:0.87,blue:0.79)
+    static let background = Color(red: 0.045, green: 0.042, blue: 0.083)
+    static let header = Color(red: 0.105, green: 0.083, blue: 0.177)
+    static let surface = Color(red: 0.104, green: 0.099, blue: 0.158)
+    static let highlight = Color(red: 0.205, green: 0.161, blue: 0.329)
+    static let accent = Color(red: 0.755, green: 0.663, blue: 1.0)
+    static let success = Color(red: 0.504, green: 0.884, blue: 0.746)
 }
 
 struct ContentView: View {
     @EnvironmentObject private var cast: CastController
     @Environment(\.scenePhase) private var updatePhase
+    @Environment(\.dynamicTypeSize) private var dynamicType
+    @State private var sourcePicker: SourcePickerSnapshot?
+    @State private var stopRevision: UUID?
     @AppStorage("cast.updates.automatic") private var autoUpdate=true
     private var allowUpdatePrompt:Bool {
         autoUpdate && updatePhase == .active && !cast.blocksAutomaticUpdate &&
         !showPreferences && !showEpisodes && !cast.showSetup && !showTrackOptions &&
         !showSubtitleAppearance && !showOnlineSubtitles && !showSubtitleSync &&
-        trackPicker == nil && !diagnosticsCopied
+        trackPicker == nil && sourcePicker == nil && stopRevision == nil && !diagnosticsCopied
     }
     @State private var showTrackOptions = false
     @State private var showSubtitleAppearance = false
@@ -55,50 +61,46 @@ struct ContentView: View {
         }.frame(maxWidth:.infinity,alignment:.leading).castCard()
             .accessibilityElement(children:.combine)
     }
+    private var dashboard: CastDashboard { cast.dashboard }
+    private var showEmptyState: Bool {
+        cast.selectedSource == nil && cast.sources.isEmpty && dashboard.primary != .remote &&
+        !cast.busy && !cast.episodeBusy
+    }
+    private var canBrowseSources: Bool {
+        guard let source = cast.selectedSource, !cast.sources.isEmpty else { return false }
+        if cast.prepared == nil && dashboard.primary != .remote { return true }
+        return cast.sources.contains { $0.id != source.id }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment:.leading,spacing:20) {
+                VStack(alignment: .leading, spacing: 16) {
                     header
-                    Button {cast.returnToStremio()} label:{
-                        Label("Torna a Stremio",systemImage:"arrow.uturn.backward")
-                            .font(.subheadline.weight(.medium)).padding(.vertical,6)
-                    }.buttonStyle(.plain).foregroundStyle(CastPalette.accent)
-                    HStack(alignment:.top,spacing:10) {
-                        if cast.busy || cast.loading { ProgressView().controlSize(.small).padding(.top,2) }
-                        Text(cast.message).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                    }.frame(maxWidth:.infinity,alignment:.leading)
-                    if let notice=cast.bufferingConnectionNotice { bufferingBanner(notice) }
-                    if cast.subtitleDownloadBusy {
-                        HStack(spacing:8){ProgressView().controlSize(.small);Text(cast.subtitlePreparation).font(.footnote).foregroundStyle(.secondary)}
-                            .frame(maxWidth:.infinity,alignment:.leading)
+                    status
+                    if cast.isSeries && episodeFirst { episodeControls }
+                    if let source = cast.selectedSource {
+                        sourceCard(source)
+                    } else if !cast.sources.isEmpty {
+                        initialSources
+                    } else if showEmptyState {
+                        emptyState
                     }
-                    if cast.awaitingQualityChoice { qualityOptions }
-                    else if cast.remotePreparing && !cast.subtitleDownloadBusy {
-                        HStack { ProgressView(); Text(cast.remoteActionLabel).font(.footnote) }
-                    }
-                    if let issue = cast.playbackIssue {
-                        Label(issue,systemImage:"exclamationmark.circle").font(.subheadline).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true).castCard()
-                    }
-                    if let warning = cast.subtitlePlaybackWarning {
-                        Button { showTrackOptions = true } label: {
-                            Label(warning,systemImage:"captions.bubble").font(.subheadline).foregroundStyle(.orange).multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true).castCard()
-                        }.buttonStyle(.plain)
-                    }
-                    if cast.canRetryEmbeddedText { Button("Riprova sottotitoli dal file"){cast.retryEmbeddedText()} }
+                    if dashboard.primary == .remote { receiverControls }
+                    if cast.isSeries && !episodeFirst { episodeControls }
+                    if let media = cast.prepared { optionsCard(media) }
                     StremioSyncPrompt()
-                    if cast.isSeries { episodeControls }
-                    if let source = cast.selectedSource { sourceCard(source) }
-                    else if !cast.sources.isEmpty { sourcesCard }
-                    else { emptyState }
-                    if cast.hasLoaded || cast.playing || (cast.loading && cast.duration > 0) { playerCard }
-                    if let media = cast.prepared {
-                        optionsCard(media)
-                        if !cast.hasLoaded && !cast.awaitingQualityChoice { playButton }
-                    }
-                }.padding(.horizontal,22).padding(.top,20).padding(.bottom,32)
-                    .frame(maxWidth:600).frame(maxWidth:.infinity)
-            }.background(CastPalette.background).toolbar(.hidden,for:.navigationBar)
+                }
+                .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 24)
+                .frame(maxWidth: 600).frame(maxWidth: .infinity)
+            }
+            .id(cast.sourceRevision)
+            .safeAreaInset(edge: .bottom, spacing: 0) { primaryAction }
+            .background {
+                LinearGradient(colors: [CastPalette.header, CastPalette.background],
+                               startPoint: .top, endPoint: .center).ignoresSafeArea()
+            }
+            .toolbar(.hidden, for: .navigationBar)
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
             .task(id:updatePhase) {
                 if updatePhase == .active { await updater.checkIfNeeded() }
@@ -108,6 +110,7 @@ struct ContentView: View {
                     AutomaticUpdatePrompt(version:version,cast:cast,updater:updater).id(version)
                 }
             }
+            .sheet(item: $sourcePicker, content: sourceBrowser)
             .sheet(isPresented:$showPreferences) { AppPreferencesView().environmentObject(cast) }
             .sheet(isPresented:$showEpisodes) { EpisodePickerView().environmentObject(cast) }
             .sheet(isPresented:$cast.showSetup) { AddonSetupView().environmentObject(cast) }
@@ -125,8 +128,15 @@ struct ContentView: View {
                 }).equatable()
             }
             .onChange(of:cast.sourceRevision) { _ in
+                sourcePicker = nil; stopRevision = nil
                 pendingTrackAction=nil;trackPicker=nil
                 showTrackOptions = false; showSubtitleAppearance = false; showOnlineSubtitles = false; showSubtitleSync = false
+            }
+            .onChange(of: dashboard.primary) { action in
+                if action != .remote { stopRevision = nil }
+            }
+            .onChange(of: cast.upcomingEpisode?.id) { next in
+                if next != nil { sourcePicker = nil }
             }
             .alert("Diagnostica copiata",isPresented:$diagnosticsCopied) {
                 Button("OK",role:.cancel) { }
@@ -134,6 +144,107 @@ struct ContentView: View {
                 Text("Incollala nella chat con Codex. Contiene gli ultimi 2 minuti, senza link personali o credenziali.")
             }
     }
+    private var episodeFirst: Bool {
+        cast.selectedSource == nil || cast.upcomingEpisode != nil || cast.episodeBusy ||
+        cast.episodeIssue != nil || (cast.playbackIssue != nil && cast.fallbackEpisode != nil)
+    }
+
+    @ViewBuilder private var status: some View {
+        if !showEmptyState && !cast.message.isEmpty && cast.message != cast.playbackIssue {
+            HStack(alignment: .top, spacing: 10) {
+                if cast.busy || cast.loading { ProgressView().controlSize(.small).padding(.top, 2) }
+                Text(cast.message).font(.subheadline).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        if let notice = cast.bufferingConnectionNotice { bufferingBanner(notice) }
+        if cast.subtitleDownloadBusy {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(cast.subtitlePreparation).font(.footnote).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        if cast.awaitingQualityChoice { qualityOptions }
+        else if cast.remotePreparing && !cast.subtitleDownloadBusy {
+            HStack { ProgressView(); Text(cast.remoteActionLabel).font(.footnote) }
+        }
+        if let issue = cast.playbackIssue {
+            Label(issue, systemImage: "exclamationmark.circle").font(.subheadline)
+                .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).castCard()
+        }
+        if let warning = cast.subtitlePlaybackWarning {
+            Button { showTrackOptions = true } label: {
+                Label(warning, systemImage: "captions.bubble").font(.subheadline)
+                    .foregroundStyle(.orange).multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true).castCard()
+            }.buttonStyle(.plain)
+        }
+        if cast.canRetryEmbeddedText {
+            Button("Riprova sottotitoli dal file") { cast.retryEmbeddedText() }
+        }
+    }
+
+    @ViewBuilder private var primaryAction: some View {
+        switch dashboard.primary {
+        case .remote:
+            PlaybackDock(revision: cast.sourceRevision, seekStep: configuredSeekStep,
+                         audio: cast.prepared.map(audioSummary),
+                         subtitles: cast.prepared.map(subtitleSummary),
+                         openTracks: openTracks)
+                .id(cast.sourceRevision)
+        case .play:
+            StartPlaybackButton { }
+        case .connect:
+            HStack(spacing: 12) {
+                Text("Scegli una TV per iniziare").font(.subheadline.weight(.semibold))
+                Spacer(minLength: 0)
+                receiverButton
+            }.padding(.horizontal, 22).padding(.vertical, 8)
+                .frame(maxWidth: 600).frame(maxWidth: .infinity)
+                .background(.regularMaterial)
+        case .none:
+            EmptyView()
+        }
+    }
+
+    private var receiverButton: some View {
+        CastButton().frame(width: 44, height: 44)
+            .accessibilityLabel(cast.connected ? "Dispositivo: \(cast.deviceName)" : "Connetti Chromecast")
+            .accessibilityIdentifier("cast-device")
+    }
+
+    private var returnButton: some View {
+        Button { cast.returnToStremio() } label: {
+            Label("Torna a Stremio", systemImage: "arrow.uturn.backward")
+                .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+        }.accessibilityIdentifier("return-stremio")
+    }
+
+    private func sourceBrowser(_ snapshot: SourcePickerSnapshot) -> some View {
+        NavigationStack {
+            ScrollView {
+                SourceList(sources: snapshot.sources, selected: snapshot.selected,
+                           receiver: cast.sourceVideoReceiverModel) { requested in
+                    guard sourcePicker?.id == snapshot.id else { return }
+                    sourcePicker = nil
+                    if let chosen = CastDashboard.alternative(requested: requested,
+                        selected: cast.selectedSource, choices: cast.sources, revision: snapshot.revision,
+                        currentRevision: cast.sourceRevision, id: { $0.id }) {
+                        cast.choose(chosen)
+                    }
+                }
+                .padding(18).frame(maxWidth: 600).frame(maxWidth: .infinity)
+            }
+            .background(CastPalette.background)
+            .navigationTitle("Cambia sorgente").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Chiudi") { sourcePicker = nil }
+                }
+            }
+        }.preferredColorScheme(.dark).tint(CastPalette.accent)
+    }
+
     private var episodeControls:some View {
         VStack(alignment:.leading,spacing:12) {
             Text(cast.orderedEpisodes.first(where:{$0.id==cast.currentEpisodeID})?.label ?? "Episodi").font(.headline)
@@ -169,18 +280,17 @@ struct ContentView: View {
     private var header: some View {
         HStack(spacing:12) {
             VStack(alignment:.leading,spacing:6) {
-                Text("Cast Bridge").font(.title2.weight(.semibold)).tracking(-0.6)
+                if !showEmptyState {
+                    returnButton
+                } else {
+                    Text("Cast Bridge").font(.title2.weight(.semibold)).tracking(-0.6)
+                }
                 HStack(spacing:6) {
-                    Circle().fill(cast.connected ? CastPalette.accent : Color.gray).frame(width:5,height:5)
-                    Text(cast.connected ? cast.deviceName : cast.hasLoaded ? "Ricollego i controlli…" : "Collega una TV").font(.caption).foregroundStyle(.secondary)
+                    Circle().fill(cast.connected ? CastPalette.success : Color.gray).frame(width: 7, height: 7).accessibilityHidden(true)
+                    Text(cast.connected ? cast.deviceName : dashboard.primary == .remote ? "Ricollego i controlli…" : "Collega una TV").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Spacer()
-            Button {
-                cast.copyDiagnostics(); diagnosticsCopied = true
-            } label: {
-                Image(systemName:"terminal").font(.system(size:17)).frame(width:44,height:44).background(.white.opacity(0.045),in:Circle())
-            }.foregroundStyle(.white).accessibilityLabel("Codex: copia diagnostica")
+            Spacer(minLength: 0)
             Menu {
                 if let update=updater.available {
                     if let store=updater.selected {
@@ -192,6 +302,9 @@ struct ContentView: View {
                 Button("Preferenze app") { showPreferences=true }
                 Button { showSubtitleAppearance = true } label: { Label("Aspetto sottotitoli",systemImage:"textformat.size") }
                 Button { cast.showSetup = true } label: { Label("Configura sorgenti",systemImage:"link") }
+                Button { cast.copyDiagnostics(); diagnosticsCopied = true } label: {
+                    Label("Copia diagnostica", systemImage: "doc.on.doc")
+                }.accessibilityIdentifier("copy-diagnostics")
                 Link("Componenti open source",destination:URL(string:"https://github.com/DonPick98/stremio-cast-bridge-ios/blob/main/THIRD_PARTY_NOTICES.md")!)
             } label: {
                 Image(systemName:"slider.horizontal.3").font(.system(size:17)).frame(width:44,height:44).background(.white.opacity(0.045),in:Circle())
@@ -199,98 +312,124 @@ struct ContentView: View {
                         if updater.available != nil { Circle().fill(Color.orange).frame(width:10,height:10).padding(3) }
                     }
             }.foregroundStyle(.white).accessibilityLabel("Impostazioni")
-            CastButton().frame(width:44,height:44).accessibilityLabel("Connetti Chromecast")
+            if dashboard.primary != .connect { receiverButton }
         }
     }
+    private var initialSources: some View {
+        let revision = cast.sourceRevision
+        return SourceList(sources: cast.sources, selected: nil, receiver: cast.sourceVideoReceiverModel) { stream in
+            guard cast.sourceRevision == revision, cast.selectedSource == nil,
+                  let selected = cast.sources.first(where: { $0.id == stream.id }) else { return }
+            cast.choose(selected)
+        }
+    }
+
+    /// Merely inspecting other sources must not pause the TV or tear down
+    /// a working stream. Only a different, still-available choice calls choose.
+    private func browseSources() {
+        guard let source = cast.selectedSource, !cast.sources.isEmpty else { return }
+        if cast.prepared == nil && dashboard.primary != .remote {
+            // An unresolved or queued file still needs an immediate escape.
+            cast.changeSource()
+        } else {
+            sourcePicker = SourcePickerSnapshot(revision: cast.sourceRevision, sources: cast.sources,
+                                                selected: source)
+        }
+    }
+
     private func sourceCard(_ source: AddonStream) -> some View {
-        VStack(alignment:.leading,spacing:14) {
-            HStack(alignment:.firstTextBaseline) { sectionLabel("Sorgente"); Spacer(); sizeBadge(source) }
-            Text(sourceTitle(source)).font(.headline.weight(.medium)).lineLimit(3).lineSpacing(3)
-            HStack {
-                Text(source.name ?? "Sorgente selezionata").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
-                Button { cast.changeSource() } label: { HStack(spacing:5) { Text("Cambia"); Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold)) } }.font(.caption.weight(.medium))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                sectionLabel("Sorgente")
+                Spacer(minLength: 0)
+                if canBrowseSources {
+                    Button(action: browseSources) {
+                        Label("Cambia", systemImage: "rectangle.stack")
+                            .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+                    }.accessibilityLabel("Cambia sorgente")
+                        .accessibilityIdentifier("browse-sources")
+                }
             }
-        }.castCard()
+            SourceInfo(source: source, featured: true).equatable()
+            if let media = cast.prepared {
+                Divider().padding(.top, 6)
+                trackShortcuts(media)
+            }
+        }
+        .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(LinearGradient(colors: [CastPalette.highlight, CastPalette.surface],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(.white.opacity(0.08), lineWidth: 1)
+                }
+        }
     }
-    private var sourcesCard: some View {
-        VStack(alignment:.leading,spacing:4) {
-            HStack { sectionLabel("Scegli la sorgente"); Spacer(); Text("\(cast.sources.count)").font(.caption).foregroundStyle(.tertiary) }.padding(.bottom,10)
-            Text(cast.sourceVideoReceiverModel == nil
-                 ? "Stima video per Chromecast classico. Audio e sottotitoli esclusi."
-                 : "Stima video dai dati della fonte. Audio e sottotitoli esclusi.")
-                .font(.caption2).foregroundStyle(.secondary).padding(.bottom,5)
-            ForEach(Array(cast.sources.enumerated()),id:\.offset) { item in
-                Button { cast.choose(item.element) } label: {
-                    HStack(spacing:12) {
-                        VStack(alignment:.leading,spacing:5) {
-                            Text(sourceTitle(item.element)).font(.subheadline.weight(.medium)).lineLimit(3).multilineTextAlignment(.leading)
-                            Text(item.element.name ?? "Sorgente").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                            if item.element.videoCompatibilityHint?.mayCopy(on:cast.sourceVideoReceiverModel) == true {
-                                Label("Video compatibile",systemImage:"checkmark.circle")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.green)
-                                    .padding(.horizontal,7).padding(.vertical,4)
-                                    .background(.green.opacity(0.13),in:Capsule())
-                                    .accessibilityLabel("Video probabilmente compatibile")
-                            }
+
+    private func openTracks(audio: Bool) {
+        guard let media = cast.prepared else { return }
+        let actions: [TrackPickerAction] = cast.canTrySeparateText
+            ? [.separate, .auto, .online, .sync] : [.auto, .online, .sync]
+        trackPicker = TrackPickerSnapshot(cast: cast, media: media, audio: audio, actions: audio ? [] : actions)
+    }
+
+    private func trackShortcuts(_ media: RDPreparedMedia) -> some View {
+        let layout = dynamicType.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 14))
+        return layout {
+            Button { openTracks(audio: true) } label: {
+                quickTrackLabel("Audio", selection: audioSummary(media), icon: "waveform")
+            }.accessibilityIdentifier("choose-audio")
+            Button { openTracks(audio: false) } label: {
+                quickTrackLabel("Sottotitoli", selection: subtitleSummary(media), icon: "captions.bubble")
+            }.accessibilityIdentifier("choose-subtitles")
+        }.buttonStyle(.plain)
+    }
+
+    private var receiverControls: some View {
+        VStack(spacing: 4) {
+            if cast.connected {
+                ReceiverVolume(revision: cast.sourceRevision).id(cast.sourceRevision)
+                if cast.deviceMuted {
+                    Button { cast.unmuteDevice() } label: {
+                        Label("Riattiva audio Chromecast", systemImage: "speaker.slash")
+                            .font(.subheadline).frame(minHeight: 44)
+                    }
+                }
+            }
+            let layout = dynamicType.isAccessibilitySize
+                ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 12))
+            layout {
+                if cast.connected && !cast.localProcessing {
+                    Button { cast.openControls() } label: {
+                        Label("Controlli TV", systemImage: "tv").frame(maxWidth: .infinity, minHeight: 44)
+                    }.foregroundStyle(CastPalette.accent)
+                }
+                Button(role: .destructive) { stopRevision = cast.sourceRevision } label: {
+                    Label("Interrompi", systemImage: "stop.fill").frame(maxWidth: .infinity, minHeight: 44)
+                }.accessibilityIdentifier("stop-playback")
+                    .confirmationDialog("Interrompere la riproduzione sulla TV?",
+                                        isPresented: Binding(get: { stopRevision != nil },
+                                                             set: { if !$0 { stopRevision = nil } }),
+                                        titleVisibility: .visible, presenting: stopRevision) { revision in
+                        Button("Interrompi", role: .destructive) {
+                            guard revision == cast.sourceRevision, cast.dashboard.primary == .remote else { return }
+                            cast.stopPlayback()
                         }
-                        Spacer(minLength:0)
-                        sizeBadge(item.element).frame(width:90,alignment:.trailing)
-                        Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(.tertiary)
-                    }.padding(.vertical,12).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                if item.offset < cast.sources.count-1 { Divider().overlay(.white.opacity(0.03)) }
-            }
-        }.castCard()
+                        Button("Annulla", role: .cancel) { }
+                    }
+            }.font(.subheadline.weight(.medium))
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(CastPalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
-    private var playerCard: some View {
-        VStack(spacing:20) {
-            HStack { sectionLabel("Sulla tua TV"); Spacer(); Text(cast.playing ? "In riproduzione" : "TV collegata").font(.caption).foregroundStyle(.secondary) }
-            VStack(spacing:0) {
-                Slider(value:Binding(get:{ min(max(0,cast.position),max(1,cast.duration)) },set:{ cast.position = $0 }),in:0...max(1,cast.duration),onEditingChanged:{ editing in
-                    cast.userSeeking = editing
-                    if !editing { cast.seek(to:cast.position) }
-                }).disabled(cast.duration <= 0)
-                HStack { Text(playbackTime(cast.position)); Spacer(); Text(playbackTime(cast.duration)) }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            HStack(spacing:36) {
-                Button { cast.seek(to:cast.position-configuredSeekStep) } label: { VStack(spacing:2){Image(systemName:"gobackward").font(.system(size:24));Text("\(Int(configuredSeekStep))s").font(.caption2)}.frame(width:48,height:48) }.accessibilityLabel("Indietro di \(Int(configuredSeekStep)) secondi")
-                Button { cast.togglePlayback() } label: {
-                    Image(systemName:cast.playing ? "pause.fill" : "play.fill").font(.system(size:24,weight:.semibold)).foregroundStyle(CastPalette.background)
-                        .frame(width:70,height:70).background(Color.white,in:Circle())
-                }.accessibilityLabel(cast.playing ? "Pausa" : "Riprendi")
-                Button { cast.seek(to:cast.position+configuredSeekStep) } label: { VStack(spacing:2){Image(systemName:"goforward").font(.system(size:24));Text("\(Int(configuredSeekStep))s").font(.caption2)}.frame(width:48,height:48) }.accessibilityLabel("Avanti di \(Int(configuredSeekStep)) secondi")
-            }.foregroundStyle(.white).buttonStyle(.plain)
-            HStack(spacing:12) {
-                Image(systemName:"speaker.fill").font(.caption2).foregroundStyle(.secondary)
-                Slider(value:$cast.volume,in:0...1,onEditingChanged:{ editing in
-                    cast.userAdjustingVolume = editing
-                    if !editing { cast.setVolume(cast.volume) }
-                }).tint(.white.opacity(0.55))
-                Image(systemName:"speaker.wave.3.fill").font(.caption2).foregroundStyle(.secondary)
-            }
-            if cast.deviceMuted {
-                Button { cast.unmuteDevice() } label: { Label("Riattiva audio Chromecast",systemImage:"speaker.slash") }.font(.subheadline)
-            }
-            HStack {
-                if !cast.localProcessing { Button("Controlli TV") { cast.openControls() } }
-                Spacer()
-                Button("Interrompi") { cast.stopPlayback() }
-            }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
-        }.castCard()
-    }
+
     private func optionsCard(_ media: RDPreparedMedia) -> some View {
         VStack(spacing:0) {
-            HStack(spacing:16) {
-                Button { trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:true) }
-                    label: { quickTrackLabel("Audio",selection:audioSummary(media),icon:"waveform") }
-                    .buttonStyle(.plain)
-                Divider().frame(height:40)
-                Button { trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:false,actions:cast.canTrySeparateText ? [.separate,.auto,.online,.sync] : [.auto,.online,.sync]) }
-                    label: { quickTrackLabel("Sottotitoli",selection:subtitleSummary(media),icon:"captions.bubble") }
-                    .buttonStyle(.plain)
-            }.padding(.vertical,18).id(cast.sourceRevision)
             Button { showTrackOptions = true } label: { optionRow(icon:"slider.horizontal.3",title:"Opzioni di riproduzione",detail:"Real-Debrid, audio e sottotitoli") }.buttonStyle(.plain)
             Divider().padding(.leading,38)
             Button { showSubtitleAppearance = true } label: { optionRow(icon:"textformat.size",title:"Aspetto sottotitoli",detail:"Anteprima e preferenze") }.buttonStyle(.plain)
@@ -315,8 +454,10 @@ struct ContentView: View {
                 .font(.headline)
             Text("Puoi cambiare sorgente o traccia. La conversione può ridurre risoluzione e qualità e alterare l’HDR.")
                 .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            Button { cast.changeSource() } label: {
-                Label("Scegli un’altra sorgente",systemImage:"rectangle.stack")
+            if canBrowseSources {
+                Button(action: browseSources) {
+                    Label("Scegli un’altra sorgente",systemImage:"rectangle.stack")
+                }
             }
             if cast.canOfferRemote {
                 Button { cast.useRemoteConversion() } label: {
@@ -337,12 +478,6 @@ struct ContentView: View {
                 .font(.footnote).foregroundStyle(.secondary)
         }.buttonStyle(.plain).foregroundStyle(CastPalette.accent).castCard()
     }
-    private var playButton: some View {
-        Button { cast.load(preservePosition:cast.hasLoaded) } label: {
-            HStack(spacing:9) { Image(systemName:"play.rectangle"); Text(cast.loading ? "Attendo la TV…" : "Riproduci sulla TV") }.font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,17)
-        }.buttonStyle(.plain).foregroundStyle(CastPalette.background).background(Color.white,in:RoundedRectangle(cornerRadius:18))
-            .opacity(!cast.connected || cast.busy || cast.loading ? 0.45 : 1).disabled(!cast.connected || cast.busy || cast.loading || cast.episodeBusy || cast.selectedAudio.isEmpty)
-    }
     private func quickTrackLabel(_ title:String,selection:String,icon:String) -> some View {
         VStack(alignment:.leading,spacing:7) {
             Label(title,systemImage:icon).font(.subheadline.weight(.medium))
@@ -351,21 +486,25 @@ struct ContentView: View {
                 Spacer(minLength:0)
                 Image(systemName:"chevron.down").font(.caption2)
             }.font(.caption).foregroundStyle(CastPalette.accent)
-        }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+        }.frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(Rectangle())
             .accessibilityElement(children:.combine)
     }
     private var emptyState: some View {
         VStack(spacing:16) {
-            Image(systemName:"tv").font(.system(size:38,weight:.ultraLight)).foregroundStyle(CastPalette.accent).padding(.top,15)
-            VStack(spacing:7) {
-                Text("Apri un film da Stremio").font(.headline.weight(.medium))
-                Text("La sorgente e i controlli compariranno qui.").font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Image(systemName: "play.tv").font(.system(size: 44, weight: .light))
+                .foregroundStyle(CastPalette.accent).accessibilityHidden(true)
+            Text("Scegli cosa guardare").font(.title2.bold()).multilineTextAlignment(.center)
+            if !cast.message.isEmpty && cast.message != cast.playbackIssue {
+                Text(cast.message).font(.subheadline).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-        }.padding(.vertical,26).frame(maxWidth:.infinity).castCard()
-    }
-    private func sizeBadge(_ source: AddonStream) -> some View {
-        Text(source.fileSizeLabel == "Dimensione non disponibile" ? "Non disponibile" : source.fileSizeLabel)
-            .font(.caption.monospacedDigit().weight(.medium)).foregroundStyle(CastPalette.accent).multilineTextAlignment(.trailing).accessibilityLabel("Dimensione: " + source.fileSizeLabel)
+            Button { cast.returnToStremio() } label: {
+                Label("Apri Stremio", systemImage: "arrow.up.right")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
+                    .foregroundStyle(CastPalette.background)
+                    .background(CastPalette.accent, in: Capsule())
+            }.buttonStyle(.plain).accessibilityIdentifier("open-stremio")
+        }.padding(.vertical, 16).frame(maxWidth: .infinity).castCard()
     }
     private func optionRow(icon: String, title: String, detail: String) -> some View {
         HStack(spacing:14) {
@@ -383,10 +522,322 @@ struct ContentView: View {
         return trackLanguage(track)
     }
     private func subtitleSummary(_ media: RDPreparedMedia) -> String {
-        if cast.selectedSubtitle == "none" { return "Sottotitoli disattivati" }
+        if cast.selectedSubtitle == "none" { return "Disattivati" }
         if cast.selectedSubtitle == "embedded" { return cast.embeddedSubtitleLabel }
         if cast.selectedSubtitle == "external" { return cast.externalSubtitleLabel }
         return media.subtitles.first(where:{$0.key == cast.selectedSubtitle}).map(trackLanguage) ?? "Sottotitoli"
+    }
+}
+
+private struct SourcePickerSnapshot: Identifiable {
+    let id = UUID()
+    let revision: UUID
+    let sources: [AddonStream]
+    let selected: AddonStream
+}
+
+private struct SourceList: View {
+    let sources: [AddonStream]
+    let selected: AddonStream?
+    let receiver: String?
+    let choose: (AddonStream) -> Void
+    @State private var compatibleOnly = false
+
+    var body: some View {
+        let compatible = sources.indices.filter { sources[$0].videoCompatibilityHint?.mayCopy(on: receiver) == true }
+        let canFilter = !compatible.isEmpty && compatible.count < sources.count
+        let showingMatches = canFilter && compatibleOnly
+        let indices = showingMatches ? compatible : Array(sources.indices)
+        LazyVStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(selected == nil ? "Scegli una sorgente" : "Sorgenti disponibili").font(.title3.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Text("\(indices.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if canFilter {
+                Toggle("Solo video compatibili (\(compatible.count))", isOn: $compatibleOnly)
+                    .font(.subheadline).frame(minHeight: 44)
+                    .accessibilityHint("Mostra solo i video stimati compatibili. Audio e sottotitoli esclusi.")
+                    .accessibilityIdentifier("source-compatible-only")
+            }
+            Text(receiver == nil
+                 ? "Stima video per Chromecast classico. Audio e sottotitoli esclusi."
+                 : "Stima video dai dati della fonte. Audio e sottotitoli esclusi.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ForEach(indices, id: \.self) { index in
+                let stream = sources[index]
+                let current = selected?.id == stream.id
+                Button { choose(stream) } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            SourceInfo(source: stream, featured: false).equatable()
+                            if current {
+                                Label("Selezionata", systemImage: "checkmark.circle.fill")
+                                    .foregroundStyle(CastPalette.accent).font(.caption.bold())
+                            }
+                            if stream.videoCompatibilityHint?.mayCopy(on: receiver) == true {
+                                Label("Video compatibile", systemImage: "checkmark.circle")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(CastPalette.success)
+                                    .accessibilityLabel("Video probabilmente compatibile")
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        if !current {
+                            Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary).accessibilityHidden(true)
+                        }
+                    }.multilineTextAlignment(.leading).padding(16).contentShape(Rectangle())
+                        .background(CastPalette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }.buttonStyle(.plain)
+                    .accessibilityIdentifier("source-row-\(index)")
+                    .accessibilityAddTraits(current ? .isSelected : [])
+            }
+        }.onChange(of: receiver) { _ in compatibleOnly = false }
+    }
+}
+
+/// Keep title cleanup and size parsing out of the one-second playback tick.
+/// No image fetch, metadata probe or additional media request is involved.
+private struct SourceInfo: View, Equatable {
+    let source: AddonStream
+    let featured: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.featured == rhs.featured && lhs.source.name == rhs.source.name &&
+        lhs.source.descriptionText == rhs.source.descriptionText && lhs.source.url == rhs.source.url &&
+        lhs.source.behaviorHints?.filename == rhs.source.behaviorHints?.filename &&
+        lhs.source.behaviorHints?.videoSize == rhs.source.behaviorHints?.videoSize
+    }
+
+    private var metadata: String {
+        var parts: [String] = []
+        if let video = source.videoCompatibilityHint?.video {
+            parts.append("\(video.height)p")
+            if video.isH264 { parts.append("H.264") }
+            else if video.isHEVC { parts.append("HEVC") }
+        } else if let height = SourcePreferences.resolution(source.filename ?? source.descriptionText) {
+            parts.append("\(height)p")
+        }
+        let size = source.fileSizeLabel
+        if size != "Dimensione non disponibile" { parts.append(size) }
+        return parts.joined(separator: "  ·  ")
+    }
+
+    var body: some View {
+        let details = metadata
+        VStack(alignment: .leading, spacing: 5) {
+            Text(sourceTitle(source)).font(featured ? .title2.bold() : .headline)
+                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            if let provider = source.name, !provider.isEmpty {
+                Text(provider.replacingOccurrences(of: "\n", with: " · "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            if !details.isEmpty {
+                Text(details).font(.subheadline.monospacedDigit().weight(.medium))
+                    .foregroundStyle(CastPalette.accent)
+            }
+        }
+    }
+}
+
+private extension CastController {
+    var dashboard: CastDashboard {
+        CastDashboard(prepared: prepared != nil, connected: connected, loaded: hasLoaded,
+                      playing: playing, loading: loading, choosingQuality: awaitingQualityChoice,
+                      preparing: busy || episodeBusy || remotePreparing || upcomingEpisode != nil,
+                      hasAudio: !selectedAudio.isEmpty, position: position, duration: duration)
+    }
+}
+
+/// The same gate protects the main screen and playback-options sheet.
+private struct StartPlaybackButton: View {
+    @EnvironmentObject private var cast: CastController
+    let didStart: () -> Void
+
+    var body: some View {
+        Button {
+            guard cast.dashboard.primary == .play else { return }
+            cast.load()
+            didStart()
+        } label: {
+            Label("Riproduci sulla TV", systemImage: "play.fill")
+                .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
+                .foregroundStyle(CastPalette.background)
+                .background(CastPalette.accent, in: Capsule())
+        }
+        .buttonStyle(.plain).accessibilityIdentifier("play-on-tv")
+        .padding(.horizontal, 18).padding(.vertical, 12)
+        .frame(maxWidth: 600).frame(maxWidth: .infinity)
+        .background(.regularMaterial)
+    }
+}
+
+private struct PlaybackDock: View {
+    @EnvironmentObject private var cast: CastController
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.verticalSizeClass) private var heightClass
+    @State private var scrub = CastControlDrag()
+    let revision: UUID
+    let seekStep: Double
+    let audio: String?
+    let subtitles: String?
+    let openTracks: (Bool) -> Void
+
+    private var current: Bool { cast.sourceRevision == revision && cast.dashboard.primary == .remote }
+    private var changing: Bool { cast.loading || !cast.connected || cast.bufferingConnectionNotice != nil }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            timeline
+            HStack(spacing: 0) {
+                if let audio {
+                    trackButton(audio: true, value: audio)
+                    Spacer(minLength: 0)
+                }
+                skipButton(forward: false)
+                Spacer(minLength: 0)
+                Button { if current { cast.togglePlayback() } } label: {
+                    Image(systemName: changing ? "playpause.fill" : cast.playing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 22, weight: .semibold)).foregroundStyle(CastPalette.background)
+                        .frame(width: 56, height: 56).background(CastPalette.accent, in: Circle())
+                }.accessibilityLabel(changing ? "Riproduci o metti in pausa" : cast.playing ? "Pausa" : "Riprendi")
+                    .accessibilityIdentifier("toggle-playback")
+                Spacer(minLength: 0)
+                skipButton(forward: true)
+                if let subtitles {
+                    Spacer(minLength: 0)
+                    trackButton(audio: false, value: subtitles)
+                }
+            }.foregroundStyle(.white).buttonStyle(.plain)
+        }
+        .padding(.horizontal, 20).padding(.top, 4)
+        .padding(.bottom, heightClass == .compact ? 4 : 12)
+        .frame(maxWidth: 600).frame(maxWidth: .infinity)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) { Divider() }
+        .onDisappear { cancelScrub() }
+        .onChange(of: phase) { if $0 != .active { cancelScrub() } }
+        .onChange(of: cast.dashboard.duration > 0) { if !$0 { cancelScrub() } }
+    }
+
+    @ViewBuilder private var timeline: some View {
+        let state = cast.dashboard
+        if state.duration > 0 {
+            let time = min(scrub.value ?? state.position, state.duration)
+            HStack(spacing: 10) {
+                Text(playbackTime(time)).accessibilityHidden(true)
+                Slider(value: Binding(get: { time }, set: { scrub.change($0, limit: state.duration) }),
+                       in: 0...state.duration, onEditingChanged: editTime)
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Posizione di riproduzione")
+                    .accessibilityValue("\(playbackTime(time)) di \(playbackTime(state.duration))")
+                    .accessibilityIdentifier("playback-timeline")
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: skip(forward: true)
+                        case .decrement: skip(forward: false)
+                        @unknown default: break
+                        }
+                    }
+                Text(playbackTime(state.duration)).accessibilityHidden(true)
+            }
+            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        }
+    }
+
+    private func editTime(_ editing: Bool) {
+        guard current, phase == .active else { cancelScrub(); return }
+        if editing {
+            scrub.begin(revision: revision)
+            cast.userSeeking = true
+        } else if scrub.active {
+            let target = scrub.finish(revision: cast.sourceRevision, limit: cast.dashboard.duration)
+            cast.userSeeking = false
+            if let target { cast.seek(to: target) }
+        }
+    }
+    private func cancelScrub() {
+        guard scrub.active else { return }
+        scrub = CastControlDrag()
+        cast.userSeeking = false
+    }
+
+    private func skip(forward: Bool) {
+        guard current else { return }
+        let state = cast.dashboard
+        let target = max(0, state.position + (forward ? seekStep : -seekStep))
+        cast.seek(to: state.duration > 0 ? min(target, state.duration) : target)
+    }
+
+    private func skipButton(forward: Bool) -> some View {
+        Button { skip(forward: forward) } label: {
+            VStack(spacing: 2) {
+                Image(systemName: forward ? "goforward" : "gobackward").font(.system(size: 20, weight: .medium))
+                Text("\(Int(seekStep)) s").font(.caption2.monospacedDigit().weight(.medium))
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            }.frame(width: 48, height: 48)
+        }.accessibilityLabel("\(forward ? "Avanti" : "Indietro") di \(Int(seekStep)) secondi")
+            .accessibilityIdentifier(forward ? "skip-forward" : "skip-back")
+    }
+
+    private func trackButton(audio: Bool, value: String) -> some View {
+        let selected = !audio && cast.selectedSubtitle != "none"
+        return Button { if current { openTracks(audio) } } label: {
+            Image(systemName: audio ? "waveform" : selected ? "captions.bubble.fill" : "captions.bubble")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(selected ? CastPalette.accent : .white)
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }.accessibilityLabel(audio ? "Audio" : "Sottotitoli").accessibilityValue(value)
+            .accessibilityIdentifier(audio ? "dock-audio" : "dock-subtitles")
+    }
+}
+
+private struct ReceiverVolume: View {
+    @EnvironmentObject private var cast: CastController
+    @Environment(\.scenePhase) private var phase
+    @State private var drag = CastControlDrag()
+    let revision: UUID
+
+    private var volume: Double { cast.volume.isFinite ? min(1, max(0, cast.volume)) : 0 }
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: cast.deviceMuted ? "speaker.slash.fill" : "speaker.fill").accessibilityHidden(true)
+            Slider(value: Binding(get: { drag.value ?? volume }, set: { drag.change($0, limit: 1) }),
+                   in: 0...1, onEditingChanged: editVolume)
+                .tint(.white.opacity(0.65)).frame(minHeight: 44)
+                .accessibilityLabel("Volume Chromecast")
+                .accessibilityIdentifier("receiver-volume")
+                .accessibilityAdjustableAction { direction in
+                    guard cast.connected, cast.sourceRevision == revision else { return }
+                    switch direction {
+                    case .increment: cast.setVolume(min(1, volume + 0.05))
+                    case .decrement: cast.setVolume(max(0, volume - 0.05))
+                    @unknown default: break
+                    }
+                }
+            Image(systemName: "speaker.wave.3.fill").accessibilityHidden(true)
+        }.font(.caption).foregroundStyle(.secondary)
+            .onDisappear { cancelDrag() }
+            .onChange(of: phase) { if $0 != .active { cancelDrag() } }
+    }
+
+    private func editVolume(_ editing: Bool) {
+        guard cast.connected, cast.sourceRevision == revision, phase == .active else { cancelDrag(); return }
+        if editing {
+            drag.begin(revision: revision)
+            cast.userAdjustingVolume = true
+        } else if drag.active {
+            let value = drag.finish(revision: cast.sourceRevision, limit: 1)
+            cast.userAdjustingVolume = false
+            if let value { cast.volume = value; cast.setVolume(value) }
+        }
+    }
+    private func cancelDrag() {
+        guard drag.active else { return }
+        drag = CastControlDrag()
+        cast.userAdjustingVolume = false
     }
 }
 
@@ -447,13 +898,16 @@ private struct TrackSelectionSheet:View,Equatable {
                     }
                 }
                 Section(snapshot.audio ? "Tracce audio":"Tracce sottotitoli") {
+                    if snapshot.choices.isEmpty {
+                        Text("Nessuna traccia audio selezionabile.").foregroundStyle(.secondary)
+                    }
                     ForEach(snapshot.choices) { choice in
                         Button { onSelect(choice.id);dismiss() } label: {
                             HStack(spacing:12) {
                                 Text(choice.title).foregroundStyle(.primary).multilineTextAlignment(.leading)
                                 Spacer(minLength:8)
                                 if choice.id == snapshot.selected { Image(systemName:"checkmark").foregroundStyle(CastPalette.accent) }
-                            }.padding(.vertical,6).contentShape(Rectangle())
+                            }.frame(minHeight: 44).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                             .accessibilityIdentifier("track-choice-"+choice.id)
                             .accessibilityAddTraits(choice.id == snapshot.selected ? .isSelected:[])
@@ -567,13 +1021,8 @@ private struct TrackOptionsView: View {
                 }
             }.navigationTitle("Opzioni di riproduzione").navigationBarTitleDisplayMode(.inline)
                 .safeAreaInset(edge:.bottom) {
-                    if !cast.hasLoaded {
-                    Button { cast.load(preservePosition:cast.hasLoaded); dismiss() } label: {
-                        Text(cast.loading ? "Verifica e caricamento…" : cast.hasLoaded ? "Applica modifiche" : "Riproduci sulla TV").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,15)
-                    }.buttonStyle(.plain).foregroundStyle(.black).background(.white,in:RoundedRectangle(cornerRadius:16))
-                        .opacity(!cast.connected || cast.busy || cast.loading ? 0.45 : 1)
-                        .disabled(!cast.connected || cast.busy || cast.loading || cast.selectedAudio.isEmpty)
-                        .padding(.horizontal,20).padding(.vertical,12).background(.ultraThinMaterial)
+                    if cast.dashboard.primary == .play {
+                        StartPlaybackButton { dismiss() }
                     }
                 }
                 .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Chiudi") { dismiss() } } }
@@ -1167,8 +1616,7 @@ private func trackLabel(_ track: RDTrack, in tracks: [RDTrack]) -> String {
 }
 private func qualityName(_ quality: RDQuality) -> String { switch quality { case .medium: return "720p"; case .high: return "1080p"; case .original: return "Originale" } }
 private func playbackTime(_ seconds: Double) -> String {
-    guard seconds.isFinite, seconds >= 0 else { return "0:00" }
-    let n = Int(seconds)
+    let n = Int(CastDashboard.cleanTime(seconds))
     return n >= 3600 ? String(format:"%d:%02d:%02d",n/3600,(n/60)%60,n%60) : String(format:"%d:%02d",n/60,n%60)
 }
 
