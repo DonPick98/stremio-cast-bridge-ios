@@ -1,3 +1,7 @@
+# 0.8.24 (85) · FT-007 · fix/castbridge-reliability-75
+
+Base 84 5a6c566b. Avvio Real-Debrid facoltativo quando la TV non può leggere il video direttamente. Cambio audio con piano temporaneo per account e file, URL verificato prima del LOAD. Sul ricevitore standard si dichiarano sei URL WebVTT monouso. Ogni lingua e sincronizzazione viene elaborata su richiesta. Nessun riuso di URL già richiesti dalla TV per un altro documento. Esaurimento o incompatibilità consentono il percorso precedente. Test di rete loopback e resolver simulato. Verificare su TV reale tracce esterne e incorporate, ritorno a una lingua precedente, cambio audio da pausa e sotto blocco, tempi e consumi.
+
 # 0.8.23 (84) · FT-005 · fix/castbridge-reliability-75
 
 Base 83 0a367dc2. Con PAL e Classic installati, il link generico poteva aprire PAL. Rilevamento e installazione usano esclusivamente altstore-classic://install per Classic 2.2+, con preferenza salvata invariata. Prima installazione della correzione da My Apps → + in Classic. Test su schema, plist, preferenze e link. Da verificare su iPhone con PAL e Classic insieme.

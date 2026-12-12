@@ -1,6 +1,17 @@
 import Foundation
 import CryptoKit
 
+struct RemoteCaptionKey:Hashable,Sendable {
+    static let reserved=71001...71006
+    let identity:String
+    let delay:Double
+    let scale:Double
+    func registered(_ id:Int?,urls:[Int:URL],loaded:[Int:URL])->Int? {
+        guard let id,Self.reserved.contains(id),let url=urls[id],url==loaded[id] else{return nil}
+        return id
+    }
+}
+
 enum PlaybackResume {
     static func validated(_ value:Double,duration:Double) -> Double {
         guard value.isFinite, value > 0 else { return 0 }

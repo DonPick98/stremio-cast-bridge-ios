@@ -522,22 +522,57 @@ struct RDNativeResolver {
     }
     // Conversion is opt-in. The service does not promise video packet copy,
     // even for a playlist named "original". Never auto-select such a playlist.
+    struct RemotePlan {
+        let id:String
+        let input:URL
+        let account:String
+        let audio:[RDTrack]
+        let urls:[String:URL]
+        let created:TimeInterval
+        func usable(id:String,media:RDPreparedMedia,account:String,now:TimeInterval)->Bool {
+            self.id==id && input==media.directURL && self.account==account && audio==media.audio &&
+            now>=created && now-created<600
+        }
+    }
     func remoteCompatibilityURL(id:String,original:RDPreparedMedia,audioKey:String) async throws -> URL {
+        try await remoteSelection(id:id,original:original,audioKey:audioKey,cached:nil).url
+    }
+    func remoteSelection(id:String,original:RDPreparedMedia,audioKey:String,cached:RemotePlan?) async throws -> (url:URL,plan:RemotePlan) {
         guard validID(id),original.downloadID==id,
               CastQualityPolicy.uniqueAudio(original.audio,key:audioKey) != nil else {throw RDResolverError.invalidTrack}
+        if let plan=cached,plan.usable(id:id,media:original,account:account,now:ProcessInfo.processInfo.systemUptime),
+           let url=plan.urls[audioKey],original.audio.count>1 {
+            do {
+                try await validateRendition(url)
+                return (url,plan)
+            } catch RDResolverError.invalidStream {
+                try Task.checkCancellation()
+            }
+        }
+        async let conversion=api("streaming/transcode/\(id)")
         let metadata=try await api("streaming/mediaInfos/\(id)")
         try Task.checkCancellation()
         guard let details=metadata["details"] as? [String:Any],
               let streams=details["audio"] as? [String:Any],streams.count==original.audio.count,
-              let track=CastQualityPolicy.remoteAudio(original.audio,key:audioKey,server:tracks(streams)) else {throw RDResolverError.invalidTrack}
-        let response=try await api("streaming/transcode/\(id)")
+              streams.count<=64 else {throw RDResolverError.invalidTrack}
+        let server=tracks(streams)
+        guard CastQualityPolicy.remoteAudio(original.audio,key:audioKey,server:server) != nil else {throw RDResolverError.invalidTrack}
+        let response=try await conversion
         try Task.checkCancellation()
         guard let variants=response["apple"] as? [String:Any],let high=variants["high"] as? String else {throw RDResolverError.invalidStream}
-        let remote=RDPreparedMedia(audio:[track],subtitles:[],defaultAudioKey:track.key,directURL:original.directURL,
+        let remote=RDPreparedMedia(audio:server,subtitles:[],defaultAudioKey:original.defaultAudioKey,directURL:original.directURL,
             directContentType:original.directContentType,directCompatible:false,videoDescription:original.videoDescription,
             duration:original.duration,requiresVideoConversion:true,variants:["high":high])
-        let url=try remote.streamURL(audio:track.key,quality:.high)
-        if original.audio.count>1 {
+        var urls=[String:URL]()
+        for local in original.audio {
+            guard let match=CastQualityPolicy.remoteAudio(original.audio,key:local.key,server:server) else{continue}
+            urls[local.key]=try remote.streamURL(audio:match.key,quality:.high)
+        }
+        guard let url=urls[audioKey] else{throw RDResolverError.invalidTrack}
+        if original.audio.count>1 {try await validateRendition(url)}
+        return (url,RemotePlan(id:id,input:original.directURL,account:account,audio:original.audio,urls:urls,created:ProcessInfo.processInfo.systemUptime))
+    }
+    private func validateRendition(_ url:URL) async throws {
             // Validate this rendition before replacing the TV session. Never send the API bearer to the CDN.
             var request=URLRequest(url:url)
             request.timeoutInterval=10
@@ -554,8 +589,6 @@ struct RDNativeResolver {
             let playlist=String(decoding:data,as:UTF8.self)
             guard playlist.hasPrefix("#EXTM3U"),playlist.contains("#EXTINF:") || playlist.contains("#EXT-X-STREAM-INF:"),
                   !playlist.contains("TYPE=AUDIO") else{throw RDResolverError.invalidStream}
-        }
-        return url
     }
 
     /// Legacy RD conversion metadata, retained for resolver regression coverage.

@@ -75,7 +75,7 @@ struct ContentView: View {
                     }
                     if cast.awaitingQualityChoice { qualityOptions }
                     else if cast.remotePreparing && !cast.subtitleDownloadBusy {
-                        HStack { ProgressView(); Text("Preparo i sottotitoli per la TV…").font(.footnote) }
+                        HStack { ProgressView(); Text(cast.remoteActionLabel).font(.footnote) }
                     }
                     if let issue = cast.playbackIssue {
                         Label(issue,systemImage:"exclamationmark.circle").font(.subheadline).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true).castCard()
@@ -327,6 +327,7 @@ struct ContentView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if !cast.canOfferRemote {
+                Text("Dai prossimi video, mantieni il file originale quando la TV lo legge direttamente. Altrimenti, con questa opzione attiva, prova prima la conversione sul server.")
                 Text(cast.remoteOptionHint)
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -468,12 +469,14 @@ private struct TrackSelectionSheet:View,Equatable {
 }
 
 private struct DeliveryOptions:View {
+    @AppStorage("cast.remote.prefer") private var preferRemote=false
     @EnvironmentObject private var cast:CastController
     @Environment(\.dismiss) private var dismiss
     var body:some View {
         Section {
             Label(cast.deliveryLabel,systemImage:cast.localProcessing ? "iphone":"play.tv")
                 .font(.subheadline)
+            Toggle("Preferisci Real-Debrid",isOn:$preferRemote)
             if cast.remoteConverted {
                 Button {
                     cast.useOriginalSource()

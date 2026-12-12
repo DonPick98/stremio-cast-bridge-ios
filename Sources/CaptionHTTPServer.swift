@@ -68,6 +68,19 @@ final class CaptionHTTPServer: @unchecked Sendable {
             c.resume(returning:URL(string:"http://\(self.localIP):\(self.port)\(path)")!)
         }}
     }
+    // Never change a URL that a receiver might already have cached.
+    func bindUnused(_ data:Data,to candidates:[URL]) async -> URL? {
+        await withCheckedContinuation { result in
+            queue.async {
+                let empty=Data("WEBVTT\n\n".utf8)
+                guard self.port>0,data.count<=2_097_152,
+                      let url=candidates.first(where:{ !self.requestedAssets.contains($0.path) &&
+                          self.assets[$0.path]?.0==empty }) else{result.resume(returning:nil);return}
+                self.assets[url.path]=(data,"text/vtt; charset=utf-8")
+                result.resume(returning:url)
+            }
+        }
+    }
     private func accept(_ connection:NWConnection){
         guard connections.count < 8, case .hostPort(let host,_) = connection.endpoint, String(describing:host).replacingOccurrences(of:"::ffff:",with:"") == peer else {connection.cancel();return}
         let id=UUID();connections[id]=connection;connection.start(queue:queue)
@@ -120,6 +133,55 @@ final class CaptionHTTPServer: @unchecked Sendable {
     private func close(_ id:UUID){connections.removeValue(forKey:id)?.cancel()}
     private func finish(){let c=opening;opening=nil;c?.resume(throwing:CaptionFailure.network);listener?.cancel();listener=nil;for id in Array(connections.keys){close(id)};assets.removeAll();order.removeAll();port=0}
     func stop(){queue.async{self.finish()}}
+}
+
+/// The receiver only accepts tracks announced in LOAD. Each reserved URL
+/// becomes immutable on its first assignment or GET, including speculative GETs.
+@MainActor final class RemoteCaptionSlots {
+    private var server:CaptionHTTPServer?
+    private var peer=""
+    private var address=""
+    private var generation=UUID()
+    private(set) var urls:[Int:URL]=[:]
+    private var bound=[RemoteCaptionKey:Int]()
+    func open(peer:String,localIP:String) async {
+        if server != nil,self.peer==peer,address==localIP {return}
+        stop()
+        let token=generation
+        let host=CaptionHTTPServer(localIP:localIP,peer:peer)
+        var adopted=false
+        defer {if !adopted {host.stop()}}
+        do {
+            _ = try await host.start()
+            var reserved=[Int:URL]()
+            for id in RemoteCaptionKey.reserved {
+                try Task.checkCancellation()
+                reserved[id]=try await host.publish(Data("WEBVTT\n\n".utf8),format:.vtt)
+            }
+            guard token==generation,!Task.isCancelled else{return}
+            server=host;self.peer=peer;address=localIP;urls=reserved;adopted=true
+        } catch {return}
+    }
+    func id(_ key:RemoteCaptionKey,peer:String?)->Int? {
+        guard peer==self.peer else{return nil}
+        return bound[key]
+    }
+    func bind(_ key:RemoteCaptionKey,text:String) async -> Int? {
+        if let existing=bound[key] {return existing}
+        guard let server else{return nil}
+        let options=urls.filter{!bound.values.contains($0.key)}.map{$0.value}
+        guard !options.isEmpty else{return nil}
+        let data=await Task.detached(priority:.userInitiated) {
+            try? WebVTTTimeline.rebased(text,offset:0,delay:key.delay,timeScale:key.scale)
+        }.value
+        guard let data,!Task.isCancelled,self.server===server,
+              let url=await server.bindUnused(data,to:options),self.server===server,
+              let id=urls.first(where:{$0.value==url})?.key else{return nil}
+        bound[key]=id
+        return id
+    }
+    func received(_ url:URL) async ->Bool {await server?.receivedGET(for:url.path) ?? false}
+    func stop(){generation=UUID();server?.stop();server=nil;urls=[:];bound=[:];peer="";address=""}
 }
 
 /// Standard receiver text service. It never reads or relays video bytes.

@@ -62,14 +62,17 @@ actor ProgressLog {
         let subtitleCodec = "ass"
         var unavailable = false
         var responseHost = "1.download.real-debrid.com"
+        var expectedAudio="eng1"
+        var cachedOnly=false
         var mockPlaylist="#EXTM3U\n#EXTINF:6,\npart.ts"
         var audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
         StubProtocol.handler = { request in
             if request.url?.host=="stream.real-debrid.com" {
                 precondition(request.value(forHTTPHeaderField:"Authorization")==nil)
-                precondition(request.url?.path=="/t/test/eng1/none/aac/high.m3u8")
+                precondition(request.url?.path=="/t/test/\(expectedAudio)/none/aac/high.m3u8")
                 return (200,["mockPlaylist":mockPlaylist])
             }
+            precondition(!cachedOnly,"Unexpected metadata request on a warm language switch")
             precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + String(repeating: "a", count: 30))
             switch request.url!.lastPathComponent {
             case "link":
@@ -106,8 +109,16 @@ actor ProgressLog {
         unavailable=false
         var multi=multiple
         multi.downloadID="test"
-        let remote=try await resolver.remoteCompatibilityURL(id:"test",original:multi,audioKey:"eng1")
-        precondition(remote.path=="/t/test/eng1/none/aac/high.m3u8")
+        let remote=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"eng1",cached:nil)
+        precondition(remote.url.path=="/t/test/eng1/none/aac/high.m3u8")
+        let plan=remote.plan
+        precondition(!plan.usable(id:"other",media:multi,account:plan.account,now:plan.created))
+        precondition(!plan.usable(id:"test",media:multi,account:"different",now:plan.created))
+        precondition(!plan.usable(id:"test",media:multi,account:plan.account,now:plan.created+601))
+        expectedAudio="jpn1";cachedOnly=true
+        let changed=try await resolver.remoteSelection(id:"test",original:multi,audioKey:"jpn1",cached:plan)
+        precondition(changed.url.path=="/t/test/jpn1/none/aac/high.m3u8")
+        expectedAudio="eng1";cachedOnly=false
         mockPlaylist="<html>expired</html>"
         do { _ = try await resolver.remoteCompatibilityURL(id:"test",original:multi,audioKey:"eng1"); fatalError("Invalid playlist accepted") } catch RDResolverError.invalidStream {}
         audioDetails = ["jpn1":["lang_iso":"jpn","codec":"aac"]]
