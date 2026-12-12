@@ -3,7 +3,7 @@ import Foundation
 enum SubtitleLanguage {
     static func code(_ value:String) -> String {
         let v = value.lowercased().split(separator:"-").first.map(String.init) ?? value.lowercased()
-        return ["ita":"it","eng":"en","fra":"fr","fre":"fr","spa":"es","deu":"de","ger":"de","jpn":"ja","por":"pt","zho":"zh","chi":"zh","rus":"ru","kor":"ko","nld":"nl","dut":"nl"][v] ?? v
+        return ["italian":"it","english":"en","french":"fr","german":"de","spanish":"es","ita":"it","eng":"en","fra":"fr","fre":"fr","spa":"es","deu":"de","ger":"de","jpn":"ja","por":"pt","zho":"zh","chi":"zh","rus":"ru","kor":"ko","nld":"nl","dut":"nl"][v] ?? v
     }
     static func name(_ value:String) -> String { Locale.current.localizedString(forLanguageCode:code(value))?.capitalized ?? value }
 }
@@ -59,6 +59,19 @@ enum SubtitleCatalogError:LocalizedError {
 }
 
 enum SubtitleCatalog {
+    static func sourceURL(_ subtitles:[OnlineSubtitle],language:String,fallback:URL?,fallbackLanguage:String?,automatic:Bool=false) -> URL? {
+        let wanted=SubtitleLanguage.code(language)
+        guard !["none","off","und", ""].contains(wanted) else{return nil}
+        if automatic,["auto","unk","unknown","xxx","mis","mul","zxx"].contains(wanted) {return nil}
+        for subtitle in subtitles where SubtitleLanguage.code(subtitle.lang)==wanted {
+            if let url=OnlineSubtitle.safeURL(subtitle.url){return url}
+        }
+        // A legacy manual handoff may omit the language. This is not
+        // evidence of English for an automatic selection.
+        guard let fallback,let label=fallbackLanguage ?? (automatic ? nil:"en"),
+              SubtitleLanguage.code(label)==wanted else{return nil}
+        return OnlineSubtitle.safeURL(fallback)
+    }
     static func requestURL(type:String,id:String,filename:String?,size:Int64?,hash:String?) throws -> URL {
         guard ["movie","series"].contains(type), id.range(of:#"^tt[0-9]+(?::[0-9]+:[0-9]+)?$"#,options:.regularExpression) != nil else { throw SubtitleCatalogError.identity }
         var extra:[URLQueryItem] = []
@@ -104,19 +117,61 @@ enum SubtitleCatalog {
 
 struct SubtitleWindow {
     let center:Double
-    static func normalized(_ value:Double) -> Double { value.isFinite ? (min(300,max(-300,value))*2).rounded()/2 : 0 }
-    init(center:Double) { self.center = Self.normalized(center) }
+    // Keep the number of Cast tracks and the server's memory budget stable.
+    // Tenth-second adjustments cluster around the applied delay.
+    private static let offsets = [-50,-40,-30,-20,-10,-5,-4,-3,-2,-1,0,1,2,3,4,5,10,20,30,40,50]
+    private let centerTenths:Int
+    private static func tenths(_ value:Double) -> Int {
+        value.isFinite ? Int((min(300,max(-300,value))*10).rounded()) : 0
+    }
+    static func normalized(_ value:Double) -> Double { Double(tenths(value))/10 }
+    static func alignmentDelay(playbackTime:Double,cueEnd:Double) -> Double? {
+        guard playbackTime.isFinite, cueEnd.isFinite, playbackTime >= 0, cueEnd >= 0 else { return nil }
+        let delay = playbackTime-cueEnd
+        guard (-300...300).contains(delay) else { return nil }
+        return normalized(delay)
+    }
+    init(center:Double) {
+        centerTenths = Self.tenths(center)
+        self.center = Double(centerTenths)/10
+    }
     func identifier(kind:Int,delay:Double) -> Int? {
-        let delta = Int(((Self.normalized(delay)-center)*2).rounded())
-        guard abs(delta) <= 10 else { return nil }
-        return delta == 0 ? kind : kind*10000 + delta+10
+        guard delay.isFinite,(-300...300).contains(delay) else { return nil }
+        let delta = Self.tenths(delay)-centerTenths
+        guard Self.offsets.contains(delta) else { return nil }
+        if delta == 0 { return kind }
+        let suffix = delta.isMultiple(of:5) ? delta/5 + 10 : 100 + delta
+        return kind*10000 + suffix
+    }
+    func delay(for id:Int) -> Double {
+        guard id >= 10000 else { return center }
+        let suffix = id%10000
+        let delta = suffix < 21 ? (suffix-10)*5 : suffix-100
+        return Double(centerTenths+delta)/10
     }
     func variants(kind:Int) -> [(id:Int,delay:Double)] {
-        (-10...10).compactMap { step in
-            let delay = center+Double(step)/2
+        Self.offsets.compactMap { delta in
+            let delay = Double(centerTenths+delta)/10
             guard (-300.0...300.0).contains(delay), let id = identifier(kind:kind,delay:delay) else { return nil }
             return (id,delay)
         }
     }
     static func kind(_ id:Int) -> Int { id < 10000 ? id : id/10000 }
+}
+
+enum SubtitleFrameRate {
+    static let options:[Double] = [24000.0/1001,24,25,30000.0/1001,30,50,60000.0/1001,60]
+    static func canonical(_ value:Double) -> Double? {
+        guard value.isFinite,(10...120).contains(value) else { return nil }
+        return options.first(where:{abs($0-value)<0.001}) ?? value
+    }
+    static func scale(source:Double?,video:Double?) -> Double {
+        guard let source = source.flatMap(canonical), let video = video.flatMap(canonical),
+              (0.25...4).contains(source/video) else { return 1 }
+        return source/video
+    }
+    static func anchoredDelay(at playbackTime:Double,delay:Double,from oldScale:Double,to newScale:Double) -> Double? {
+        let sourceTime = max(0,(playbackTime-delay)/oldScale)
+        return SubtitleWindow.alignmentDelay(playbackTime:playbackTime,cueEnd:sourceTime*newScale)
+    }
 }

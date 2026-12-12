@@ -43,12 +43,12 @@ enum ReceiverConfiguration {
     private var input:URL?
     private var sourceTracks:[RDTrack]=[]
     private var chosen="none",external:URL?,externalText:String?
-    private var duration:Double=0,position:Double=0,offset:Double=0,delay:Double=0
+    private var duration:Double=0,position:Double=0,offset:Double=0,delay:Double=0,timeScale:Double=1
     private var revision=0,choice=UUID(),snapshot:CaptionSnapshot?,snapshotURL:URL?
     private var fontURLs:[URL]=[],fontSource=""
     private var visibleRevision=0
     private var fallbackVTT=false
-    private var helper:VLCMediaPlayer?
+    private let audioOwner="independent-caption-"+UUID().uuidString
     private var pendingRefresh=false
     private var lastRestart=Date.distantPast
     private var failedUntil=Date.distantPast
@@ -86,12 +86,12 @@ enum ReceiverConfiguration {
         var data:[String:Any]=["epoch":epoch,"offset":offset]
         if let stateURL{data["stateURL"]=stateURL.absoluteString};return data
     }
-    func synchronize(input:URL,tracks:[RDTrack],selected:String,extractedKey:String,external:URL?,externalText:String?,source:String,position:Double,duration:Double,delay:Double){
+    func synchronize(input:URL,tracks:[RDTrack],selected:String,extractedKey:String,external:URL?,externalText:String?,source:String,position:Double,duration:Double,delay:Double,timeScale:Double=1){
         guard enabled else{return}
-        self.position=position;self.duration=duration;self.delay=delay
+        self.position=position;self.duration=duration;self.delay=delay;self.timeScale=timeScale
         let selection=selected == "embedded" ? extractedKey:selected
         let styleChoice=ReceiverConfiguration.preserveASS ? "ass":"vtt"
-        let next=source+"|"+selection+"|"+(external?.absoluteString ?? "")+"|"+styleChoice
+        let next=source+"|"+selection+"|"+(external?.absoluteString ?? "")+"|"+styleChoice+"|"+String(timeScale)
         if self.source != source{
             catalogTask?.cancel();catalogTask=nil;fontURLs=[];fontSource="";gateway?.clearAssets()
         }
@@ -144,7 +144,8 @@ enum ReceiverConfiguration {
                     else if let external{ text=try await WebVTTTimeline.fetch(external) }
                     else{throw CaptionFailure.input}
                     guard !Task.isCancelled,choice==token else{return}
-                    let value=CaptionSnapshot(data:Data(text.utf8),format:.vtt,start:0,coveredUntil:max(1,duration),sourceComplete:true,fonts:[])
+                    let data = timeScale == 1 ? Data(text.utf8) : try WebVTTTimeline.rebased(text,offset:0,timeScale:timeScale)
+                    let value=CaptionSnapshot(data:data,format:.vtt,start:0,coveredUntil:max(1,duration),sourceComplete:true,fonts:[])
                     await publish(value,gateway:gateway,token:token);work=nil;return
                 }
                 guard let ordinal=sourceTracks.firstIndex(where:{$0.key==selected}) else{throw CaptionFailure.track}
@@ -154,6 +155,17 @@ enum ReceiverConfiguration {
                 try Task.checkCancellation();guard choice==token else{return}
                 let track=try catalog.selected(ordinal:ordinal,vlcID:Int(selected.dropFirst(4)),language:native.language,codec:native.codec)
                 PlaybackDiagnostics.record(.tracks,["phase":"caption_mapped","subtitle":selected,"codec":track.codec,"tracks":String(catalog.tracks.count)])
+                if timeScale != 1 {
+                    let scale = timeScale
+                    let text = try await CaptionExtractor.fullDocument(input:input,track:track)
+                    try Task.checkCancellation()
+                    guard choice == token else { return }
+                    let data = try WebVTTTimeline.rebased(text,offset:0,timeScale:scale)
+                    let value = CaptionSnapshot(data:data,format:.vtt,start:0,coveredUntil:max(1,duration),sourceComplete:true,fonts:[])
+                    await publish(value,gateway:gateway,token:token)
+                    if choice == token { work = nil }
+                    return
+                }
                 let format:CaptionFormat=track.isASS&&ReceiverConfiguration.preserveASS && !fallbackVTT ? .ass:.vtt
                 if format == .ass,fontSource != source{
                     let fonts=(try? await CaptionExtractor.fonts(input,catalog:catalog)) ?? []
@@ -199,11 +211,10 @@ enum ReceiverConfiguration {
     }
     func retry(){failedUntil = .distantPast;work?.cancel();work=nil;extractor.stop();catalogTask?.cancel();catalogTask=nil;choice=UUID();prepare(at:position)}
     private func keepAlive(_ active:Bool){
-        if !active{helper?.stop();helper=nil;return}
-        guard helper==nil else{return}
-        try? AVAudioSession.sharedInstance().setCategory(.playback,mode:.moviePlayback);try? AVAudioSession.sharedInstance().setActive(true)
-        let player=VLCMediaPlayer(options:["--demux=rawaud"]);player.media=VLCMedia(path:"/dev/zero");helper=player;player.play()
+        if active{CastAudioSession.shared.acquire(audioOwner)}
+        else{CastAudioSession.shared.release(audioOwner)}
     }
     func clearSource(){choice=UUID();work?.cancel();work=nil;extractor.stop();catalogTask?.cancel();catalogTask=nil;source="";key="";chosen="none";snapshot=nil;snapshotURL=nil;fontURLs=[];fontSource="";visibleRevision=0;gateway?.clearAssets();publishState();keepAlive(false)}
     func stop(){clearSource();helloTask?.cancel();serverTask?.cancel();session?.remove(channel);session=nil;gateway?.stop();gateway=nil;stateURL=nil;epoch=""}
 }
+

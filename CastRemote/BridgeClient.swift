@@ -14,6 +14,9 @@ struct BridgeHandoff: Decodable {
 
 struct AddonResponse: Decodable { let streams: [AddonStream] }
 struct AddonStream: Decodable, Identifiable {
+    // Opaque per-response identity for list diffs. Unlike the matching key
+    // below it contains no URLs, survives sorting, and distinguishes twins.
+    let rowID = UUID()
     var id: String { url + "|" + descriptionText }
     let url: String
     let name: String?
@@ -22,6 +25,7 @@ struct AddonStream: Decodable, Identifiable {
     let infoHash: String?
     let behaviorHints: Hints?
     let subtitles: [Subtitle]?
+    private(set) var videoCompatibilityHint: SourceVideoCompatibility.Hint? = nil
     enum CodingKeys: String, CodingKey { case url, name, description, title, infoHash, behaviorHints, subtitles }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy:CodingKeys.self)
@@ -32,6 +36,7 @@ struct AddonStream: Decodable, Identifiable {
         infoHash = try? c.decode(String.self, forKey:.infoHash)
         behaviorHints = try? c.decode(Hints.self, forKey:.behaviorHints)
         subtitles = try? c.decode([Subtitle].self, forKey:.subtitles)
+        videoCompatibilityHint = SourceVideoCompatibility.hint(filename ?? descriptionText)
     }
     struct Subtitle: Decodable { let url: String; let lang: String?; let id:String?; let label:String? }
     struct Hints: Decodable {
@@ -126,6 +131,16 @@ final class BridgeClient {
               ["torrentio", "comet"].contains(result.provider), !result.id.isEmpty, result.id.count <= 300 else { throw BridgeError.invalidLink }
         return result
     }
+    func episodes(videoID:String) async throws -> [SeriesEpisode] {
+        guard let id=SeriesNavigation.seriesID(videoID),
+              let url=URL(string:"https://v3-cinemeta.strem.io/meta/series/\(id).json") else { throw BridgeError.invalidLink }
+        let (data,response)=try await session.data(from:url)
+        guard (response as? HTTPURLResponse)?.statusCode==200,data.count<=2_000_000 else{throw BridgeError.network}
+        struct Response:Decodable { struct Meta:Decodable {let id:String;let videos:[SeriesEpisode]?};let meta:Meta }
+        let decoded=try JSONDecoder().decode(Response.self,from:data)
+        guard decoded.meta.id==id else{throw BridgeError.invalidHandoffResponse}
+        return decoded.meta.videos ?? []
+    }
     func sources(_ handoff: BridgeHandoff, manifest: URL) async throws -> [AddonStream] {
         guard var parts = URLComponents(url:manifest, resolvingAgainstBaseURL:false) else { throw BridgeError.invalidLink }
         let allowed = CharacterSet(charactersIn:"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
@@ -143,6 +158,41 @@ final class BridgeClient {
         }
         guard !sources.isEmpty else { throw BridgeError.noSources }
         return Array(sources.prefix(150))
+    }
+    // Rank only the provider metadata already on the device. Never probe a
+    // list of URLs, filter results, or replace a handoff's explicit selection.
+    static func orderedSources(_ sources:[AddonStream],receiver:CastReceiverVideoProfile?=nil,
+                               constrained:Bool=false,defaults:UserDefaults = .standard)->[AddonStream] {
+        let order = defaults.string(forKey:"cast.sources.order") ?? "auto"
+        let automatic = order == "auto" &&
+            ![720,1080,2160].contains(defaults.integer(forKey:"cast.sources.resolution"))
+        // The disconnected source badge estimates a classic Chromecast. Match
+        // that estimate on constrained paths, not an imaginary HEVC receiver.
+        let profile:CastReceiverVideoProfile? = receiver ?? (automatic && constrained ? .classic:nil)
+        let legacy = profile?.allowsHEVC == false
+        func compatibility(_ source:AddonStream)->Int {
+            if let video=source.videoCompatibilityHint?.video {
+                if let profile,!profile.canCopy(video) {return 3}
+                if video.height>1080 || video.width>1920 {return 2}
+                return video.height>=720 ? 0:1
+            }
+            // Ambiguous labels are not evidence of compatibility. In particular
+            // a 4K file containing "x264" must not beat a playable 1080p24.
+            let label=String((source.filename ?? source.descriptionText).prefix(4096))
+            if legacy,label.range(of:#"(?i)(?<![a-z0-9])(?:4k|uhd|2160p|4320p|x265|h[ ._-]?265|hevc|av0?1|vp0?[89]|hi10p|10[ ._-]?bit)(?![a-z0-9])"#,options:.regularExpression) != nil {return 3}
+            return 2
+        }
+        if automatic && (legacy || constrained) {
+            let rows=sources.enumerated().map { index,source in
+                let bytes=SourceFileSize.estimate(bytes:source.behaviorHints?.videoSize,description:source.descriptionText)
+                return (value:source,key:(compatibility(source),bytes ?? Int64.max,index))
+            }
+            return rows.sorted{$0.key<$1.key}.map(\.value)
+        }
+        return SourcePreferences.ordered(sources,defaults:defaults,compatibility:legacy && order != "addon" ? compatibility:nil){source in
+            (SourcePreferences.resolution(source.filename ?? source.descriptionText),
+             SourceFileSize.estimate(bytes:source.behaviorHints?.videoSize,description:source.descriptionText))
+        }
     }
     func resolveDirect(_ stream: AddonStream) async throws -> URL {
         guard stream.behaviorHints?.proxyHeaders?.request?.isEmpty != false, let url = URL(string:stream.url), url.scheme == "https" else { throw BridgeError.cannotResolve }
@@ -174,7 +224,7 @@ enum AddonConfigError: LocalizedError {
         switch self {
         case .invalidProvider: return "Add-on non supportato."
         case .invalidManifest: return "Il collegamento dell’add-on non è valido."
-        case .missingRealDebrid: return "Il collegamento non contiene una configurazione Real-Debrid valida."
+        case .missingRealDebrid: return "Non riesco a leggere Real-Debrid da questo link. Copia il collegamento personale di installazione (manifest.json), dopo aver configurato Real-Debrid nell’add-on. Non è una verifica della validità del tuo account."
         case .keychain: return "Non riesco a salvare la configurazione nel portachiavi dell’iPhone."
         }
     }
@@ -210,10 +260,15 @@ struct AddonConfigStore {
             var base64 = encoded.replacingOccurrences(of:"-",with:"+").replacingOccurrences(of:"_",with:"/")
             base64 += String(repeating:"=", count:(4 - base64.count % 4) % 4)
             if let data = Data(base64Encoded:base64),
-               let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
-               let services = object["debridServices"] as? [[String:Any]],
-               let service = services.first(where:{ ($0["service"] as? String)?.lowercased() == "realdebrid" }) {
-                key = service["apiKey"] as? String
+               let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any] {
+                if let raw=object["debridServices"],!(raw is NSNull),!(raw is [[String:Any]]) {throw AddonConfigError.missingRealDebrid}
+                // Match Comet's normalization: a nonempty modern list takes
+                // precedence; otherwise existing single-service installs work.
+                if let services=object["debridServices"] as? [[String:Any]],!services.isEmpty {
+                    key=services.first(where:{($0["service"] as? String)?.lowercased()=="realdebrid"})?["apiKey"] as? String
+                } else if (object["debridService"] as? String)?.lowercased()=="realdebrid" {
+                    key=object["debridApiKey"] as? String
+                } else { key=nil }
             } else { key = nil }
         }
         guard let key, key.range(of:#"^[A-Za-z0-9_-]{20,150}$"#,options:.regularExpression) != nil else { throw AddonConfigError.missingRealDebrid }
@@ -246,3 +301,5 @@ struct AddonConfigStore {
         guard SecItemAdd(record as CFDictionary,nil) == errSecSuccess else { throw AddonConfigError.keychain }
     }
 }
+
+

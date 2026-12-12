@@ -24,6 +24,20 @@ import Foundation
         precondition(window.identifier(kind:1,delay:49) == nil)
         precondition(SubtitleWindow.kind(20009) == 2)
         precondition(SubtitleWindow.normalized(.nan) == 0 && SubtitleWindow.normalized(500) == 300)
+        let fine = SubtitleWindow(center:42.3)
+        precondition(fine.center == 42.3 && SubtitleWindow.normalized(-0.14) == -0.1)
+        precondition(fine.identifier(kind:2,delay:42.2) != fine.identifier(kind:2,delay:42.4))
+        precondition(fine.variants(kind:2).allSatisfy { fine.delay(for:$0.id) == $0.delay && SubtitleWindow.kind($0.id) == 2 })
+        precondition(fine.identifier(kind:2,delay:42.9) == nil,"Off-window delays must rebuild around their exact tenth")
+        precondition(SubtitleWindow.alignmentDelay(playbackTime:92.14,cueEnd:93.2) == -1.1)
+        precondition(SubtitleWindow.alignmentDelay(playbackTime:94.24,cueEnd:93.2) == 1)
+        precondition(SubtitleWindow.alignmentDelay(playbackTime:0,cueEnd:400) == nil)
+        let slow = SubtitleFrameRate.scale(source:24,video:23.976)
+        precondition(abs(slow-1.001) < 0.0000001)
+        precondition(SubtitleFrameRate.scale(source:nil,video:25) == 1)
+        precondition(SubtitleFrameRate.anchoredDelay(at:3600,delay:0,from:1,to:slow) == -3.6)
+        let anchored = SubtitleFrameRate.anchoredDelay(at:400,delay:2,from:1,to:24.0/25)
+        precondition(anchored == 17.9)
         let srt = "1\r\n00:00:04,250 --> 00:00:06,750\r\nCiao mondo\r\n"
         let vtt = try SubtitleDocument.normalize(Data(srt.utf8))
         precondition(vtt.contains("00:00:04.250 --> 00:00:06.750") && vtt.hasPrefix("WEBVTT"))
@@ -34,6 +48,32 @@ import Foundation
         let decodedASS = try SubtitleDocument.normalize(Data(ass.utf8))
         precondition(decodedASS.contains("Ciao\nmondo"))
         do { _ = try SubtitleDocument.normalize(Data("<html>Error</html>".utf8)); fatalError("HTML accepted") } catch StreamHeaderError.invalid {}
+        let compact="1\n00:00:01,000 --> 00:00:02,000\nFirst\n2\n00:00:03,000 --> 00:00:04,000\nSecond"
+        let fixed=try SubtitleDocument.normalize(Data(compact.utf8))
+        precondition(fixed.contains("First\n\n00:00:03.000") && !fixed.contains("First\n2"))
+        let numeric="00:00:01,000 --> 00:00:02,000\n2024\n00:00:03,000 --> 00:00:04,000\nSecond"
+        let numberText=try SubtitleDocument.normalize(Data(numeric.utf8));precondition(numberText.contains("2024"))
+        for bad in ["WEBVTT","WEBVTTgarbage\n\n00:00:01.000 --> 00:00:02.000\nBad", "WEBVTT\n\nNOTE No captions", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nFirst\n00:00:03.000 --> 00:00:04.000\nSecond"] {
+            do {_ = try SubtitleDocument.normalize(Data(bad.utf8));fatalError("Invalid complete WebVTT accepted")}
+            catch StreamHeaderError.invalid {}
+        }
+        let annotated="WEBVTT\n\nNOTE Comment --> ignored\n\ncue-id\n00:00:01.000 --> 00:00:02.000 align:start\n<i>Valid</i>"
+        let annotationText=try SubtitleDocument.normalize(Data(annotated.utf8));precondition(annotationText.contains("<i>Valid</i>"))
+        let fr=OnlineSubtitle(id:"fr",url:URL(string:"https://example.com/fr.srt")!,lang:"fra")
+        let wrong=OnlineSubtitle(id:"en",url:URL(string:"https://example.com/en.srt")!,lang:"eng")
+        precondition(SubtitleCatalog.sourceURL([wrong,fr],language:"fr-CA",fallback:nil,fallbackLanguage:nil)==fr.url)
+        precondition(SubtitleCatalog.sourceURL([wrong],language:"fr",fallback:wrong.url,fallbackLanguage:"eng")==nil)
+        precondition(SubtitleCatalog.sourceURL([],language:"it",fallback:wrong.url,fallbackLanguage:"ita")==wrong.url)
+        precondition(SubtitleCatalog.sourceURL([fr],language:"off",fallback:fr.url,fallbackLanguage:"fr")==nil)
+        precondition(SubtitleLanguage.code("English")=="en")
+        precondition(SubtitleCatalog.sourceURL([],language:"en",fallback:wrong.url,fallbackLanguage:nil)==wrong.url)
+        precondition(SubtitleCatalog.sourceURL([],language:"en",fallback:wrong.url,fallbackLanguage:nil,automatic:true)==nil)
+        precondition(SubtitleCatalog.sourceURL([wrong],language:"en",fallback:fr.url,fallbackLanguage:nil,automatic:true)==wrong.url)
+        precondition(SubtitleCatalog.sourceURL([],language:"en",fallback:wrong.url,fallbackLanguage:"eng",automatic:true)==wrong.url)
+        precondition(SubtitleCatalog.sourceURL([],language:"en",fallback:fr.url,fallbackLanguage:"fra",automatic:true)==nil)
+        for label in ["und","off","unknown","unk","mul","xxx","auto","mis","zxx",""] {
+            precondition(SubtitleCatalog.sourceURL([],language:label,fallback:wrong.url,fallbackLanguage:label,automatic:true)==nil)
+        }
         print("Subtitle catalogue, exact episode ranking, transport, hash, encodings, SRT/ASS and timing-window tests passed")
     }
 }

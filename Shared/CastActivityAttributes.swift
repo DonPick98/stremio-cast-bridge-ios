@@ -12,6 +12,8 @@ struct CastActivityAttributes: ActivityAttributes {
         var position: Double
         var duration: Double
         var updatedAt: Date
+        var title:String? = nil
+        var skipSeconds:Int? = nil
     }
     var title: String
 }
@@ -23,17 +25,13 @@ struct CastActivityAttributes: ActivityAttributes {
 #if !CAST_WIDGET
         if let handler { return await handler(command) }
         if usesLocalStream { return false }
+        if CastDirectControl.hasSavedSession { return await CastDirectControl.perform(command) }
 #endif
         for _ in 0..<20 {
             if let handler {
-                if await handler(command) { return true }
-#if !CAST_WIDGET
-                return await CastDirectControl.perform(command)
-#else
-                return false
-#endif
+                return await handler(command)
             }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch {return false}
         }
 #if !CAST_WIDGET
         return await CastDirectControl.perform(command)
@@ -71,17 +69,31 @@ struct CastSeekIntent: LiveActivityIntent {
 }
 
 @available(iOS 17.0, *)
+struct CastStopIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Interrompi trasmissione"
+    static var openAppWhenRun: Bool = false
+    func perform() async throws -> some IntentResult {
+        guard await CastActivityCommands.send("stop") else { throw CastControlFailure() }
+        return .result()
+    }
+}
+
+struct CastControlFailure:LocalizedError {
+    var errorDescription:String? { "TV non raggiungibile o sessione terminata. Controlla la rete Wi-Fi." }
+}
+
+@available(iOS 17.0, *)
 struct CastToggleIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Riproduci o metti in pausa"
     static var openAppWhenRun: Bool = false
     func perform() async throws -> some IntentResult {
-        await CastActivityCommands.perform("toggle")
+        guard await CastActivityCommands.send("toggle") else { throw CastControlFailure() }
         return .result()
     }
 }
 @available(iOS 17.0, *)
 struct CastBackIntent: LiveActivityIntent {
-    static var title: LocalizedStringResource = "Indietro di 30 secondi"
+    static var title: LocalizedStringResource = "Indietro"
     static var openAppWhenRun: Bool = false
     func perform() async throws -> some IntentResult {
         await CastActivityCommands.perform("back")
@@ -90,7 +102,7 @@ struct CastBackIntent: LiveActivityIntent {
 }
 @available(iOS 17.0, *)
 struct CastForwardIntent: LiveActivityIntent {
-    static var title: LocalizedStringResource = "Avanti di 30 secondi"
+    static var title: LocalizedStringResource = "Avanti"
     static var openAppWhenRun: Bool = false
     func perform() async throws -> some IntentResult {
         await CastActivityCommands.perform("forward")

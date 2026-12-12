@@ -6,17 +6,24 @@ import Network
 final class CaptionHTTPServer: @unchecked Sendable {
     private let queue = DispatchQueue(label:"app.castbridge.caption-http")
     private let localIP:String, peer:String
+    private let hlsDirectory:URL?
     private let token = UUID().uuidString.replacingOccurrences(of:"-",with:"")
     private var listener:NWListener?
     private var opening:CheckedContinuation<URL,Error>?
     private var connections:[UUID:NWConnection] = [:]
     private var assets:[String:(Data,String)] = [:]
     private var order:[String] = []
+    private var requestedAssets=Set<String>()
+    func receivedGET(for path:String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning:self.requestedAssets.contains(path)) }
+        }
+    }
     private var state = Data("{}".utf8)
     private var stateEpoch = ""
     private var port:UInt16 = 0
     var onPosition:(@Sendable (String,Double,Bool)->Void)?
-    init(localIP:String,peer:String){self.localIP=localIP;self.peer=peer}
+    init(localIP:String,peer:String,hlsDirectory:URL?=nil){self.localIP=localIP;self.peer=peer;self.hlsDirectory=hlsDirectory}
     var prefix:String { "/captions/\(token)/" }
     func start() async throws -> URL {
         guard (CastWire.localIPv4(localIP) && CastWire.localIPv4(peer)) || (localIP == "127.0.0.1" && peer == "127.0.0.1") else { throw CaptionFailure.network }
@@ -41,7 +48,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
         }
     }
     func setState(epoch:String,data:Data){queue.async { if data.count <= 16384 {self.stateEpoch=epoch;self.state=data} }}
-    func clearAssets(){queue.async{self.assets.removeAll();self.order.removeAll()}}
+    func clearAssets(){queue.async{self.assets.removeAll();self.order.removeAll();self.requestedAssets.removeAll()}}
     func publish(_ data:Data,format:CaptionFormat) async throws -> URL {
         try await publish(data,extension:format.rawValue,type:format == .vtt ? "text/vtt; charset=utf-8":"text/plain; charset=utf-8",font:false)
     }
@@ -56,10 +63,23 @@ final class CaptionHTTPServer: @unchecked Sendable {
             let path=self.prefix+UUID().uuidString+"."+ext
             self.assets[path]=(data,type);if !font{self.order.append(path)}
             while !self.order.isEmpty && (self.order.count > 24 || self.assets.values.reduce(0,{$0+$1.0.count}) > 33_554_432) {
-                let old=self.order.removeFirst();self.assets.removeValue(forKey:old)
+                let old=self.order.removeFirst();self.assets.removeValue(forKey:old);self.requestedAssets.remove(old)
             }
             c.resume(returning:URL(string:"http://\(self.localIP):\(self.port)\(path)")!)
         }}
+    }
+    // Never change a URL that a receiver might already have cached.
+    func bindUnused(_ data:Data,to candidates:[URL]) async -> URL? {
+        await withCheckedContinuation { result in
+            queue.async {
+                let empty=Data("WEBVTT\n\n".utf8)
+                guard self.port>0,data.count<=2_097_152,
+                      let url=candidates.first(where:{ !self.requestedAssets.contains($0.path) &&
+                          self.assets[$0.path]?.0==empty }) else{result.resume(returning:nil);return}
+                self.assets[url.path]=(data,"text/vtt; charset=utf-8")
+                result.resume(returning:url)
+            }
+        }
     }
     private func accept(_ connection:NWConnection){
         guard connections.count < 8, case .hostPort(let host,_) = connection.endpoint, String(describing:host).replacingOccurrences(of:"::ffff:",with:"") == peer else {connection.cancel();return}
@@ -76,6 +96,10 @@ final class CaptionHTTPServer: @unchecked Sendable {
                 let parts=line.split(separator:" ");guard parts.count == 3, ["GET","HEAD","OPTIONS"].contains(String(parts[0])),parts[1].hasPrefix(self.prefix),
                     let url=URLComponents(string:"http://local"+parts[1]) else {self.reply(id,status:404);return}
                 if parts[0] == "OPTIONS" {self.reply(id,status:204);return}
+                if let directory=self.hlsDirectory {
+                    let name=String(url.path.dropFirst(self.prefix.count))
+                    self.serveHLS(id,directory:directory,name:name,head:parts[0] == "HEAD");return
+                }
                 if url.path == self.prefix+"state" {
                     let values=Dictionary(url.queryItems?.map{($0.name,$0.value ?? "")} ?? [],uniquingKeysWith:{_,last in last})
                     guard values["epoch"] == self.stateEpoch else {self.reply(id,status:410);return}
@@ -85,17 +109,140 @@ final class CaptionHTTPServer: @unchecked Sendable {
                     self.reply(id,status:200,type:"application/json",body:self.state,head:parts[0] == "HEAD");return
                 }
                 guard let asset=self.assets[url.path] else {self.reply(id,status:410);return}
+                if parts[0]=="GET",url.path.hasSuffix(".vtt") {self.requestedAssets.insert(url.path)}
                 self.reply(id,status:200,type:asset.1,body:asset.0,head:parts[0] == "HEAD")
             }else if done || error != nil{self.close(id)}else{self.read(connection,id:id,buffer:buffer)}
         }
     }
+    private func serveHLS(_ id:UUID,directory:URL,name:String,head:Bool) {
+        guard name.range(of:#"^(master|media|text)\.m3u8$|^init\.mp4$|^video[0-9]+\.m4s$|^cue[0-9]+\.vtt$"#,options:.regularExpression) != nil else {
+            reply(id,status:404);return
+        }
+        let url=directory.appendingPathComponent(name)
+        guard let size=try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=32*1024*1024,
+              let data=try? Data(contentsOf:url,options:.mappedIfSafe) else {reply(id,status:404);return}
+        let type=name.hasSuffix(".m3u8") ? "application/vnd.apple.mpegurl":name.hasSuffix(".vtt") ? "text/vtt; charset=utf-8":"video/mp4"
+        reply(id,status:200,type:type,body:data,head:head)
+    }
     private func reply(_ id:UUID,status:Int,type:String="text/plain",body:Data=Data(),head:Bool=false){
         guard let connection=connections[id] else{return}
-        var data=Data("HTTP/1.1 \(status) Response\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n".utf8)
+        var data=Data("HTTP/1.1 \(status) Response\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\n\(CastWire.localMediaCORS)Connection: close\r\n\r\n".utf8)
         if !head{data.append(body)}
         connection.send(content:data,completion:.contentProcessed{_ in self.close(id)})
     }
     private func close(_ id:UUID){connections.removeValue(forKey:id)?.cancel()}
     private func finish(){let c=opening;opening=nil;c?.resume(throwing:CaptionFailure.network);listener?.cancel();listener=nil;for id in Array(connections.keys){close(id)};assets.removeAll();order.removeAll();port=0}
     func stop(){queue.async{self.finish()}}
+}
+
+/// The receiver only accepts tracks announced in LOAD. Each reserved URL
+/// becomes immutable on its first assignment or GET, including speculative GETs.
+@MainActor final class RemoteCaptionSlots {
+    private var server:CaptionHTTPServer?
+    private var peer=""
+    private var address=""
+    private var generation=UUID()
+    private(set) var urls:[Int:URL]=[:]
+    private var bound=[RemoteCaptionKey:Int]()
+    func open(peer:String,localIP:String) async {
+        if server != nil,self.peer==peer,address==localIP {return}
+        stop()
+        let token=generation
+        let host=CaptionHTTPServer(localIP:localIP,peer:peer)
+        var adopted=false
+        defer {if !adopted {host.stop()}}
+        do {
+            _ = try await host.start()
+            var reserved=[Int:URL]()
+            for id in RemoteCaptionKey.reserved {
+                try Task.checkCancellation()
+                reserved[id]=try await host.publish(Data("WEBVTT\n\n".utf8),format:.vtt)
+            }
+            guard token==generation,!Task.isCancelled else{return}
+            server=host;self.peer=peer;address=localIP;urls=reserved;adopted=true
+        } catch {return}
+    }
+    func id(_ key:RemoteCaptionKey,peer:String?)->Int? {
+        guard peer==self.peer else{return nil}
+        return bound[key]
+    }
+    func bind(_ key:RemoteCaptionKey,text:String) async -> Int? {
+        if let existing=bound[key] {return existing}
+        guard let server else{return nil}
+        let options=urls.filter{!bound.values.contains($0.key)}.map{$0.value}
+        guard !options.isEmpty else{return nil}
+        let data=await Task.detached(priority:.userInitiated) {
+            try? WebVTTTimeline.rebased(text,offset:0,delay:key.delay,timeScale:key.scale)
+        }.value
+        guard let data,!Task.isCancelled,self.server===server,
+              let url=await server.bindUnused(data,to:options),self.server===server,
+              let id=urls.first(where:{$0.value==url})?.key else{return nil}
+        bound[key]=id
+        return id
+    }
+    func received(_ url:URL) async ->Bool {await server?.receivedGET(for:url.path) ?? false}
+    func stop(){generation=UUID();server?.stop();server=nil;urls=[:];bound=[:];peer="";address=""}
+}
+
+/// Standard receiver text service. It never reads or relays video bytes.
+@MainActor final class StandardCaptionHost {
+    private var server:CaptionHTTPServer?
+    private var previous:CaptionHTTPServer?
+    private var revision=UUID()
+    private var scale=1.0
+    private(set) var urls:[Int:URL]=[:]
+    private(set) var identity=""
+    private(set) var peer=""
+    private(set) var window=SubtitleWindow(center:0)
+    func identifier(kind:Int,delay:Double,timeScale:Double=1)->Int?{
+        guard scale==timeScale,let id=window.identifier(kind:kind,delay:delay),urls[id] != nil else{return nil};return id
+    }
+    func prepare(text:String,kind:Int,identity:String,delay:Double,peer:String,localIP:String,timeScale:Double=1) async throws {
+        let token=UUID();revision=token
+        let candidate=CaptionHTTPServer(localIP:localIP,peer:peer)
+        var installed=false;defer{if !installed{candidate.stop()}}
+        _ = try await candidate.start()
+        let nextWindow=SubtitleWindow(center:delay)
+        var next:[Int:URL]=[:]
+        for variant in nextWindow.variants(kind:kind){
+            try Task.checkCancellation();guard revision==token else{throw CancellationError()}
+            next[variant.id]=try await candidate.publish(WebVTTTimeline.rebased(text,offset:0,delay:variant.delay,timeScale:timeScale),format:.vtt)
+        }
+        try Task.checkCancellation();guard revision==token else{throw CancellationError()}
+        // Keep the previous URLs alive until the replacement LOAD is acknowledged.
+        previous?.stop();previous=server;server=candidate;installed=true
+        urls=next;window=nextWindow;scale=timeScale;self.identity=identity;self.peer=peer
+    }
+    func receivedRequest(for url:URL) async -> Bool {
+        guard let server,url.path.hasPrefix(server.prefix) else {return false}
+        return await server.receivedGET(for:url.path)
+    }
+    func acknowledge(){previous?.stop();previous=nil}
+    func cancelPreparation(){revision=UUID()}
+    func stop(){revision=UUID();server?.stop();previous?.stop();server=nil;previous=nil;urls=[:];identity="";peer=""}
+    static func supportsDirectMedia(_ url:URL) async -> Bool {
+        guard url.scheme=="https",url.user==nil,url.password==nil else{return false}
+        let config=URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest=4;config.timeoutIntervalForResource=6
+        config.httpCookieStorage=nil;config.urlCredentialStorage=nil;config.urlCache=nil
+        func headers(_ request:URLRequest) async throws -> HTTPURLResponse{
+            let session=URLSession(configuration:config);defer{session.invalidateAndCancel()}
+            let (_,response)=try await session.bytes(for:request)
+            guard let response=response as? HTTPURLResponse,response.url?.scheme=="https" else{throw CaptionFailure.network}
+            return response
+        }
+        do{
+            // Read headers only, even if a server ignores Range and returns a movie.
+            var request=URLRequest(url:url);request.setValue("https://www.gstatic.com",forHTTPHeaderField:"Origin")
+            request.setValue("bytes=0-0",forHTTPHeaderField:"Range")
+            let response=try await headers(request)
+            guard DirectCaptionPolicy.allows(response:response,preflight:false) else{return false}
+            try Task.checkCancellation()
+            request.httpMethod="OPTIONS";request.setValue(nil,forHTTPHeaderField:"Range")
+            request.setValue("GET",forHTTPHeaderField:"Access-Control-Request-Method")
+            request.setValue("range, content-type, accept-encoding",forHTTPHeaderField:"Access-Control-Request-Headers")
+            let preflight=try await headers(request)
+            return DirectCaptionPolicy.allows(response:preflight,preflight:true)
+        }catch{return false}
+    }
 }

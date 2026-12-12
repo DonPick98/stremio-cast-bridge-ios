@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {makePGS} from './make-pgs-fixture.mjs';
+import {identityFilter} from './frame-identity-fixture.mjs';
 const root=path.resolve(process.argv[2]||'codec-matrix');
 fs.mkdirSync(root,{recursive:true});
 const binary=process.env.CAST_FIXTURE_FFMPEG||'ffmpeg';
@@ -47,7 +49,7 @@ run(['-f','lavfi','-i','testsrc2=size=720x480:rate=30000/1001',...tone,'-f','lav
 for(const [name,burn,start,selectAlternate] of [['legacy_asp',false,0,false],['legacy_asp_subtitles',true,0,false],['legacy_asp_seek',false,3.25,true],['legacy_asp_subtitles_seek',true,3.25,false]]) cases.push({name,filename:'quality-legacy-asp.mkv',burn,start,selectAlternate,native:true});
 // The first subtitle is deliberately wrong and always visible. The selected
 // second subtitle appears only at source 6-9 s, after a non-keyframe seek.
-// Black frames allow the verifier to prove actual rendered text and timing,
+// Flat-color frames allow the verifier to prove actual rendered text and timing,
 // independently of a successful video decode or a transient PLAYING status.
 fs.writeFileSync(path.join(root,'wrong.srt'),'1\n00:00:00,000 --> 00:00:12,000\nWRONG TRACK\n');
 fs.writeFileSync(path.join(root,'seek.srt'),'1\n00:00:06,000 --> 00:00:09,000\nEMBEDDED CAPTION AFTER SEEK\n');
@@ -55,17 +57,30 @@ for(const codec of ['srt','ass']){
  const filename=`caption-${codec}-seek.mkv`;
  run(['-f','lavfi','-i','color=black:size=640x360:rate=24',...tone,'-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-i',path.join(root,'wrong.srt'),'-i',path.join(root,'seek.srt'),'-t','12','-map','0:v','-map','1:a','-map','2:a','-map','3:s','-map','4:s','-c:v','libx264','-pix_fmt','yuv420p','-preset','ultrafast','-g','48','-threads','2','-c:a','aac','-ac','2','-c:s',codec,'-metadata:s:a:0','language=eng','-metadata:s:a:1','language=ita','-metadata:s:s:0','language=eng','-metadata:s:s:1','language=ita',path.join(root,filename)]);
  cases.push({name:`caption_${codec}_seek`,filename,burn:true,start:3.25,selectAlternate:true,selectLastSubtitle:true});
+ run(['-i',path.join(root,filename),'-map','0','-c','copy','-vf','scale=1920:1080,fps=24000/1001,lutyuv=y=80','-c:v','libx264','-preset','veryfast','-profile:v','high','-pix_fmt','yuv420p','-bf','2','-g','48','-threads','2','-c:a','eac3','-ac','6',path.join(root,`caption-streaming-${codec}.mkv`)]);
 }
+// Reproduce a seek after a long HEVC GOP with AC-3 and distinguish the
+// selected dialogue from a same-language subtitle track.
+const hevcMarker="scale=1920:1080,fps=24000/1001,format=yuv420p10le,lutyuv=y=320,drawbox=x=0:y=0:w=120:h=120:color=white:t=fill:enable='between(t,6,6.25)'";
+run(['-i',path.join(root,'caption-srt-seek.mkv'),'-map','0','-c','copy','-vf',hevcMarker,
+ '-c:v','libx265','-pix_fmt','yuv420p10le','-preset','ultrafast','-x265-params','pools=2:frame-threads=2:log-level=error:keyint=120:min-keyint=120:scenecut=0:open-gop=0',
+ '-c:a','ac3','-ac','6','-filter:a:1',"volume=0:enable='not(between(t,6,6.25))'",'-metadata:s:s:0','language=ita',path.join(root,'caption-streaming-hevc.mkv')]);
+run(['-i',path.join(root,'caption-streaming-srt.mkv'),'-map','0','-c','copy','-c:a','aac','-ac','2','-c:s','mov_text',path.join(root,'caption-streaming-mov-text.mp4')]);
 // Startup versus seek: HEVC 10-bit 1080p, FLAC/EAC3/AAC/AAC, 13 ASS tracks.
 // Select the second audio (440 Hz EAC3) and the first, correctly timed caption.
 const animeMaps=['-map','0:v',...Array.from({length:4},(_,i)=>['-map',`${i+1}:a`]).flat(),'-map','5:s',...Array.from({length:12},()=>['-map','6:s']).flat()];
-run(['-f','lavfi','-i','color=black:size=1920x1080:rate=24000/1001',...tone,'-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-f','lavfi','-i','sine=frequency=660:sample_rate=48000','-f','lavfi','-i','sine=frequency=550:sample_rate=48000','-i',path.join(root,'seek.srt'),'-i',path.join(root,'wrong.srt'),'-t','12',...animeMaps,'-c:v','libx265','-pix_fmt','yuv420p10le','-preset','ultrafast','-x265-params','pools=2:frame-threads=2:log-level=error','-threads','2','-g','48','-c:a:0','flac','-c:a:1','eac3','-c:a:2','aac','-c:a:3','aac','-ac','2','-c:s','ass','-metadata:s:a:0','language=jpn','-metadata:s:a:1','language=eng','-metadata:s:s:0','language=eng',path.join(root,'caption-hevc-eac3.mkv')]);
+run(['-f','lavfi','-i',identityFilter,...tone,'-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-f','lavfi','-i','sine=frequency=660:sample_rate=48000','-f','lavfi','-i','sine=frequency=550:sample_rate=48000','-i',path.join(root,'seek.srt'),'-i',path.join(root,'wrong.srt'),'-t','12',...animeMaps,'-c:v','libx265','-pix_fmt','yuv420p10le','-preset','ultrafast','-x265-params','pools=2:frame-threads=2:log-level=error','-threads','2','-g','48','-c:a:0','flac','-c:a:1','eac3','-c:a:2','aac','-c:a:3','aac','-ac','2','-c:s','ass','-metadata:s:a:0','language=jpn','-metadata:s:a:1','language=eng','-metadata:s:s:0','language=eng',path.join(root,'caption-hevc-eac3.mkv')]);
 for(const [name,start] of [['caption_hevc_eac3_start',0],['caption_hevc_eac3_seek',3.25]]) cases.push({name,filename:'caption-hevc-eac3.mkv',burn:true,start,audioIndex:1});
 const font='/System/Library/Fonts/Supplemental/Arial.ttf';
 if(!fs.existsSync(font))throw new Error('Synthetic caption font fixture is required');
 fs.copyFileSync(font,path.join(root,'caption-font.ttf'));
 run(['-i',path.join(root,'caption-hevc-eac3.mkv'),'-map','0','-c','copy','-attach',font,'-metadata:s:t:0','filename=caption-font.ttf','-metadata:s:t:0','mimetype=application/x-truetype-font',path.join(root,'caption-with-font.mkv')]);
 fs.renameSync(path.join(root,'caption-with-font.mkv'),path.join(root,'caption-hevc-eac3.mkv'));
+// Sparse bitmap captions and a long GOP exercise the failing post-seek route.
+makePGS(path.join(root,'correct.sup'),6,9);
+makePGS(path.join(root,'wrong.sup'),0,12);
+run(['-f','lavfi','-i','color=black:size=640x360:rate=24',...tone,'-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-i',path.join(root,'wrong.sup'),'-i',path.join(root,'correct.sup'),'-t','12','-map','0:v','-map','1:a','-map','2:a','-map','3:s','-map','4:s','-c:v','libx265','-pix_fmt','yuv420p10le','-preset','ultrafast','-x265-params','pools=2:frame-threads=2:log-level=error','-g','192','-threads','2','-c:a','aac','-ac','6','-c:s','copy','-metadata:s:a:0','language=eng','-metadata:s:a:1','language=ita','-metadata:s:s:0','language=eng','-metadata:s:s:1','language=ita',path.join(root,'caption-pgs.mkv')]);
+for(const [name,start] of [['caption_pgs_start',0],['caption_pgs_seek',3.25]])cases.push({name,filename:'caption-pgs.mkv',burn:true,start,selectAlternate:true,selectLastSubtitle:true});
 fs.writeFileSync(path.join(root,'manifest.json'),JSON.stringify(cases,null,2));
 fs.writeFileSync(path.join(root,'late.srt'),'1\n00:01:40,000 --> 00:01:45,000\nLATE CAPTION\n');
 run(['-f','lavfi','-i','color=black:size=160x90:rate=1',...tone,'-i',path.join(root,'late.srt'),'-t','150','-map','0:v','-map','1:a','-map','2:s','-c:v','libx264','-preset','ultrafast','-g','1','-threads','2','-c:a','aac','-c:s','srt',path.join(root,'caption-late.mkv')]);
@@ -75,4 +90,5 @@ for(const [name,size,rate] of [['1080-23976','1920x1080','24000/1001'],['25','32
  run(['-f','lavfi','-i',`testsrc2=size=${size}:rate=${rate}`,...tone,'-t','4','-c:v','libx264','-preset','veryfast','-crf','23','-threads','2','-g',String(Math.round(rate.split('/').map(Number).reduce((a,b)=>a/b))),'-c:a','ac3','-ac','2',path.join(root,`quality-${name}.mkv`)]);
 }
 run(['-f','lavfi','-i','testsrc2=size=320x180:rate=24',...tone,'-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','12','-map','0:v','-map','1:a','-map','2:a','-c:v','libx264','-preset','ultrafast','-threads','2','-g','48','-c:a:0','truehd','-strict','-2','-c:a:1','aac','-ac','2','-metadata:s:a:0','language=eng','-metadata:s:a:1','language=ita',path.join(root,'quality-seek.mkv')]);
+
 

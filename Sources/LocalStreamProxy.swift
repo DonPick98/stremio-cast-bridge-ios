@@ -2,7 +2,14 @@ import Foundation
 import Network
 import Darwin
 
-enum LocalStreamError: Error { case address, listener, request, upstream, initialization }
+enum LocalStreamError: Error { case address, listener, request, upstream, initialization, header, endOfStream, unsupported, limit, network, timeout }
+
+struct LocalTransferMetrics:Sendable {
+    let bytes:Int
+    let upstreamWait:TimeInterval
+    let downstreamWait:TimeInterval
+    let receiverNetworkErrorAt:TimeInterval?
+}
 
 /// An anonymous socket pair retains every encoder packet. Unlike VLC's live
 /// HTTP circular buffer, it cannot skip an initial GOP or overwrite a slow reader.
@@ -15,6 +22,7 @@ final class MediaOutputChannel: @unchecked Sendable {
     private var source:DispatchSourceRead?
     private var suspended = false
     private var stopped = false
+    private var lastOutput = Date()
     private var opening:CheckedContinuation<Void,Error>?
     init() throws {
         var pair:[Int32] = [-1,-1]
@@ -78,6 +86,7 @@ final class MediaOutputChannel: @unchecked Sendable {
         var bytes = [UInt8](repeating:0,count:16_384)
         let count = Darwin.read(reader,&bytes,16_384)
         if count > 0 {
+            lastOutput = Date()
             client.send(content:Data(bytes.prefix(count)),completion:.contentProcessed { [weak self] error in
                 guard let self, !self.stopped else { return }
                 if error != nil { self.finish() }
@@ -91,6 +100,23 @@ final class MediaOutputChannel: @unchecked Sendable {
     // Close only our descriptor. VLC's duplicate must remain writable until
     // the muxer has flushed its last fragment and closed that duplicate.
     func endWriting() { queue.async { if self.writer >= 0 { Darwin.close(self.writer); self.writer = -1 } } }
+    /// END_S precedes VLC's mux cleanup. Do not interrupt a blocked writer or
+    /// a Network.framework send when asking VLC to release the final muxer.
+    func waitForDrain() async -> Bool {
+        while !Task.isCancelled {
+            let state:(Bool,Bool) = await withCheckedContinuation { c in queue.async {
+                guard !self.stopped else { c.resume(returning:(true,false)); return }
+                var byte:UInt8 = 0
+                let count = Darwin.recv(self.reader,&byte,1,MSG_PEEK)
+                let empty = count == 0 || (count < 0 && errno == EAGAIN)
+                c.resume(returning:(self.stopped,!self.suspended && empty && Date().timeIntervalSince(self.lastOutput) >= 1))
+            } }
+            if state.0 { return false }
+            if state.1 { return true }
+            try? await Task.sleep(nanoseconds:100_000_000)
+        }
+        return false
+    }
     func stop() { queue.async { self.finish() } }
     private func finish() {
         guard !stopped else { return }; stopped = true
@@ -114,7 +140,11 @@ final class LocalStreamProxy: @unchecked Sendable {
     private let peer: String
     private let producerPort: UInt16
     private let contentType: String
-    private let captions: [Int:Data]
+    private let expectsHEVC:Bool
+    private var captions: [Int:Data]
+    private var captionRenderers: [Int:@Sendable () throws -> Data] = [:]
+    private var reservedCaptions = Set<Int>()
+    private var mediaRequested = false
     private var listener: NWListener?
     private var opening: CheckedContinuation<URL,Error>?
     private var pairs: [UUID:Pair] = [:]
@@ -122,6 +152,9 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var producerEnded = false
     private var paused = false
     private var deliveredBytes = 0
+    private var upstreamWait:TimeInterval = 0
+    private var downstreamWait:TimeInterval = 0
+    private var receiverNetworkErrorAt:TimeInterval?
     private func trace(_ message:String) {
 #if CAST_ENGINE_TESTING
         FileHandle.standardOutput.write(Data("Cast proxy \(Date().timeIntervalSince1970): \(message)\n".utf8))
@@ -146,8 +179,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         var lastData = Date()
         init(_ client: NWConnection) { self.client = client }
     }
-    init(localIP:String, peer:String, producerPort:UInt16, contentType:String = "video/mp4", captions:[Int:Data] = [:]) {
-        self.localIP = localIP; self.peer = peer; self.producerPort = producerPort; self.contentType = contentType; self.captions = captions
+    init(localIP:String, peer:String, producerPort:UInt16, contentType:String = "video/mp4", captions:[Int:Data] = [:], expectsHEVC:Bool = false) {
+        self.localIP = localIP; self.peer = peer; self.producerPort = producerPort; self.contentType = contentType; self.captions = captions; self.expectsHEVC = expectsHEVC
     }
     var path: String { "/\(token)/stream.mp4" }
     func start() async throws -> URL {
@@ -175,6 +208,37 @@ final class LocalStreamProxy: @unchecked Sendable {
             }
         }
     }
+    /// Called only before publishing the candidate URL to the receiver. The
+    /// short queue barrier changes the manifest atomically without touching
+    /// the warmed producer connection or permitting late stream reuse.
+    func installCaptionsBeforePlayback(_ documents:[Int:Data]) -> Bool {
+        queue.sync {
+            guard !stopped, !mediaRequested, listener != nil else { return false }
+            captions.merge(documents) { _,new in new }
+            return true
+        }
+    }
+    func reserveCaptions(_ ids:Set<Int>) -> Bool {
+        queue.sync {
+            guard !stopped, !mediaRequested, listener != nil else { return false }
+            reservedCaptions.formUnion(ids)
+            return true
+        }
+    }
+    func installCaptionRenderers(_ renderers:[Int:@Sendable () throws -> Data], reservedOnly:Bool) -> Bool {
+        queue.sync {
+            guard !stopped,listener != nil else { return false }
+            let ids = Set(renderers.keys)
+            if reservedOnly {
+                guard ids.isSubset(of:reservedCaptions), ids.isDisjoint(with:captionRenderers.keys),
+                      ids.isDisjoint(with:captions.keys) else { return false }
+            } else {
+                guard !mediaRequested else { return false }
+            }
+            captionRenderers.merge(renderers) { _,new in new }
+            return true
+        }
+    }
     func stop() { queue.async { self.finish() } }
     func setPaused(_ paused:Bool) {
         queue.async {
@@ -183,6 +247,11 @@ final class LocalStreamProxy: @unchecked Sendable {
                 for (id,pair) in self.pairs where pair.streaming && !pair.waiting && !pair.sending { self.pipe(id) }
             }
         }
+    }
+    func transferMetrics() async -> LocalTransferMetrics {
+        await withCheckedContinuation { c in queue.async {
+            c.resume(returning:LocalTransferMetrics(bytes:self.deliveredBytes,upstreamWait:self.upstreamWait,downstreamWait:self.downstreamWait,receiverNetworkErrorAt:self.receiverNetworkErrorAt))
+        } }
     }
 #if CAST_ENGINE_TESTING
     func testingDeliveredBytes() async -> Int { await withCheckedContinuation { c in queue.async { c.resume(returning:self.deliveredBytes) } } }
@@ -208,11 +277,15 @@ final class LocalStreamProxy: @unchecked Sendable {
                     } else if case .failed = state { self.failPreparation(error:.upstream) }
                 }
                 stream.connection.start(queue:self.queue)
-                self.queue.asyncAfter(deadline:.now()+15) { if self.preparing != nil { self.failPreparation() } }
+                self.queue.asyncAfter(deadline:.now()+15) { if self.preparing != nil { self.failPreparation(error:.timeout) } }
             }
         }
     }
     private func failPreparation(error:LocalStreamError = .initialization) {
+        if preparing != nil {
+            let bytes=warm?.body.count ?? 0
+            Task { @MainActor in PlaybackDiagnostics.record(.error,["phase":"proxy_prepare","code":String(describing:error),"bytes":String(bytes)]) }
+        }
         warm?.connection.stateUpdateHandler = nil; warm?.connection.cancel(); warm = nil
         let c = preparing; preparing = nil; c?.resume(throwing:error)
     }
@@ -225,24 +298,30 @@ final class LocalStreamProxy: @unchecked Sendable {
                     stream.header = header; stream.body = body; stream.complete = complete
                     onHeaders?()
                     self.validateWarm(stream)
-                } else if complete || error != nil { self.failPreparation() }
+                } else if complete || error != nil { self.failPreparation(error:error != nil ? .network:.endOfStream) }
                 else { self.readWarmHeader(stream,buffer:received,onHeaders:onHeaders) }
-            } catch { self.failPreparation() }
+            } catch { self.failPreparation(error:.header) }
         }
     }
     private func validateWarm(_ stream:Warm) {
         do {
-            if try PlayableStreamHeader.check(stream.body,contentType:contentType) {
+            if try PlayableStreamHeader.check(stream.body,contentType:contentType,expectsHEVC:expectsHEVC) {
                 stream.ready = true
                 let c = preparing; preparing = nil; c?.resume(); return
             }
-            guard !stream.complete, stream.body.count < 1_048_576 else { failPreparation(); return }
+            guard !stream.complete, stream.body.count < 1_048_576 else { failPreparation(error:stream.complete ? .endOfStream:.limit); return }
             stream.connection.receive(minimumIncompleteLength:1,maximumLength:min(65_536,1_048_576-stream.body.count)) { [weak self] data,_,complete,error in
                 guard let self, self.warm === stream, self.preparing != nil else { return }
                 if let data { stream.body.append(data) }; stream.complete = complete
-                if error != nil { self.failPreparation() } else { self.validateWarm(stream) }
+                if error != nil { self.failPreparation(error:.network) } else { self.validateWarm(stream) }
             }
-        } catch { failPreparation() }
+        } catch StreamHeaderError.rejected(let reason) {
+            let bytes=stream.body.count
+            Task { @MainActor in PlaybackDiagnostics.record(.error,["phase":"header_validation","code":reason.rawValue,"bytes":String(bytes)]) }
+            failPreparation(error:.unsupported)
+        } catch StreamHeaderError.unsupported { failPreparation(error:.unsupported) }
+        catch StreamHeaderError.tooLarge { failPreparation(error:.limit) }
+        catch { failPreparation(error:.header) }
     }
     func producerDidEnd() { queue.async { self.producerEnded = true; self.finishDrainedStreams() } }
     private func finishDrainedStreams() {
@@ -267,12 +346,25 @@ final class LocalStreamProxy: @unchecked Sendable {
         pair.client.stateUpdateHandler = nil; pair.producer?.stateUpdateHandler = nil
         pair.client.cancel(); pair.producer?.cancel()
     }
+    static func receiverNetworkError(_ error: NWError) -> Bool {
+        guard case let .posix(code) = error else { return false }
+        // An ordinary Cast stop, pause, or socket reset is not proof of bad Wi-Fi.
+        return [.ETIMEDOUT, .ENETDOWN, .ENETUNREACH, .EHOSTUNREACH].contains(code)
+    }
+    private func observeReceiverError(_ error: NWError?) {
+        guard let error, Self.receiverNetworkError(error) else { return }
+        receiverNetworkErrorAt = ProcessInfo.processInfo.systemUptime
+    }
     private func accept(_ client: NWConnection) {
         trace("accept \(client.endpoint)")
         guard !stopped, pairs.count < 8, case .hostPort(let host,_) = client.endpoint,
               String(describing:host).components(separatedBy:"%")[0] == peer else { client.cancel(); return }
         let id = UUID(); pairs[id] = Pair(client)
-        client.stateUpdateHandler = { [weak self] state in if case .failed = state { self?.close(id) } }
+        client.stateUpdateHandler = { [weak self] state in
+            guard let self, case let .failed(error) = state else { return }
+            if self.pairs[id]?.streaming == true { self.observeReceiverError(error) }
+            self.close(id)
+        }
         client.start(queue:queue)
         request(id,buffer:Data())
         queue.asyncAfter(deadline:.now()+20) { [weak self] in
@@ -296,20 +388,28 @@ final class LocalStreamProxy: @unchecked Sendable {
             guard let self, let pair = self.pairs[id] else { return }
             var received = buffer; if let data { received.append(data) }
             do {
-                let captionPaths = self.captions.keys.map { "/\(self.token)/subtitle-\($0).vtt" }
+                let captionKeys = self.reservedCaptions.union(self.captions.keys).union(self.captionRenderers.keys)
+                let captionPaths = captionKeys.map { "/\(self.token)/subtitle-\($0).vtt" }
                 if let method = try Self.method(received,path:self.path,additionalPaths:captionPaths) {
                     self.trace("request \(method), warm=\(self.warm?.ready == true)")
                     if method == "OPTIONS" {
-                        let reply = "HTTP/1.1 204 No Content\r\n\(Self.cors)Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        let reply = "HTTP/1.1 204 No Content\r\n\(CastWire.localMediaCORS)Content-Length: 0\r\nConnection: close\r\n\r\n"
                         pair.client.send(content:Data(reply.utf8),completion:.contentProcessed { _ in self.close(id) })
                     } else {
                         let firstLine = String(data:received,encoding:.utf8)?.components(separatedBy:"\r\n").first ?? ""
                         let parts = firstLine.split(separator:" ")
                         let requested = parts.count > 1 ? String(parts[1]) : ""
-                        if let key = self.captions.keys.first(where:{requested == "/\(self.token)/subtitle-\($0).vtt"}), let caption = self.captions[key] {
-                            let head = "HTTP/1.1 200 OK\r\n\(Self.cors)Content-Type: text/vtt; charset=utf-8\r\nContent-Length: \(caption.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-                            let content = Data(head.utf8) + (method == "HEAD" ? Data() : caption)
-                            pair.client.send(content:content,isComplete:true,completion:.contentProcessed { _ in self.close(id) })
+                        if let key = captionKeys.first(where:{requested == "/\(self.token)/subtitle-\($0).vtt"}) {
+                            if let caption = self.captions[key] {
+                                self.sendCaption(caption,head:method == "HEAD",id:id)
+                            } else if let render = self.captionRenderers[key] {
+                                DispatchQueue.global(qos:.utility).async {
+                                    let caption = try? render()
+                                    self.queue.async { self.sendCaption(caption,head:method == "HEAD",id:id) }
+                                }
+                            } else {
+                                self.sendCaption(nil,head:method == "HEAD",id:id)
+                            }
                         } else { self.connectProducer(id,method:method) }
                     }
                 } else if complete || error != nil { self.close(id) }
@@ -317,7 +417,13 @@ final class LocalStreamProxy: @unchecked Sendable {
             } catch { self.close(id) }
         }
     }
-    private static let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type, Accept\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n"
+    private func sendCaption(_ caption:Data?,head:Bool,id:UUID) {
+        guard let pair = pairs[id] else { return }
+        let status = caption == nil ? "503 Service Unavailable" : "200 OK"
+        let header = "HTTP/1.1 \(status)\r\n\(CastWire.localMediaCORS)Content-Type: text/vtt; charset=utf-8\r\nContent-Length: \(caption?.count ?? 0)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        let body = head ? Data() : (caption ?? Data())
+        pair.client.send(content:Data(header.utf8)+body,isComplete:true,completion:.contentProcessed { _ in self.close(id) })
+    }
     static func responseHeader(_ data: Data, contentType: String = "video/mp4") throws -> (Data,Data)? {
         guard data.count <= 81_920 else { throw LocalStreamError.upstream }
         guard let range = data.range(of:Data("\r\n\r\n".utf8)) else {
@@ -334,16 +440,17 @@ final class LocalStreamProxy: @unchecked Sendable {
             return !forbidden.contains(line[..<colon].trimmingCharacters(in:.whitespaces).lowercased())
         }
         guard ["video/mp4","video/webm"].contains(contentType) else { throw LocalStreamError.upstream }
-        let head = "HTTP/1.1 200 OK\r\n" + lines.map{$0+"\r\n"}.joined() + cors + "Content-Type: \(contentType)\r\nCache-Control: no-store\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n"
+        let head = "HTTP/1.1 200 OK\r\n" + lines.map{$0+"\r\n"}.joined() + CastWire.localMediaCORS + "Content-Type: \(contentType)\r\nCache-Control: no-store\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n"
         return (Data(head.utf8),Data(data[range.upperBound...]))
     }
     private func connectProducer(_ id: UUID, method: String) {
         guard let pair = pairs[id], let port = NWEndpoint.Port(rawValue:producerPort) else { close(id); return }
         if method == "HEAD" {
-            let header = Data("HTTP/1.1 200 OK\r\n\(Self.cors)Content-Type: \(contentType)\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+            let header = Data("HTTP/1.1 200 OK\r\n\(CastWire.localMediaCORS)Content-Type: \(contentType)\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
             pair.client.send(content:header,contentContext:.finalMessage,isComplete:true,completion:.contentProcessed { [weak self] _ in self?.close(id) })
             return
         }
+        mediaRequested = true
         if let stream = warm, stream.ready {
             trace("warm transfer header=\(stream.header.count) body=\(stream.body.count)")
             if method == "HEAD" {
@@ -355,6 +462,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             stream.connection.stateUpdateHandler = { [weak self] state in if case .failed = state { self?.close(id) } }
             pair.client.send(content:stream.header+stream.body,contentContext:stream.complete ? .finalMessage : .defaultMessage,isComplete:true,completion:.contentProcessed { [weak self] error in
                 guard let self else { return }
+                self.observeReceiverError(error)
                 self.trace("warm send done error=\(String(describing:error))")
                 if error != nil || stream.complete { self.close(id) } else { self.pipe(id) }
             })
@@ -397,11 +505,16 @@ final class LocalStreamProxy: @unchecked Sendable {
         pair.streaming = true
         guard !paused else { return }
         pair.waiting = true
+        let readBegan=Date()
         upstream.receive(minimumIncompleteLength:1,maximumLength:65_536) { [weak self] data,_,complete,error in
             guard let self, let pair = self.pairs[id] else { return }
+            self.upstreamWait += Date().timeIntervalSince(readBegan)
             pair.waiting = false; pair.lastData = Date(); pair.sending = true
             if error != nil { self.close(id); return }
+            let sendBegan=Date()
             pair.client.send(content:data,contentContext:complete ? .finalMessage : .defaultMessage,isComplete:complete,completion:.contentProcessed { error in
+                self.downstreamWait += Date().timeIntervalSince(sendBegan)
+                self.observeReceiverError(error)
                 pair.sending = false
                 if error == nil { self.deliveredBytes += data?.count ?? 0 }
                 if error != nil || complete { self.close(id) } else { self.pipe(id) }
@@ -409,4 +522,5 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
     }
 }
+
 
