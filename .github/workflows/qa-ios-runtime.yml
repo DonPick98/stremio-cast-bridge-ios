@@ -1,0 +1,98 @@
+name: Cast Bridge · paired simulator 89
+
+on:
+  push:
+    branches:
+      - test/qa-ios-runtime-89
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cast-runtime-test-89
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    if: github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/qa-ios-runtime-89' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 80
+    env:
+      COCOAPODS_DISABLE_STATS: "true"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      LANG: en_US.UTF-8
+    steps:
+      - name: Checkout harness and pinned application ancestors
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 7
+          persist-credentials: false
+
+      - name: Pin both app trees and the isolated comparison harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=$(git rev-parse HEAD~5)
+          trial=$(git rev-parse HEAD^1)
+          test "$(git rev-parse "$base^{tree}")" = 5cb0bd566cc9657b3efb2f1e08dfc43f70b7778b
+          test "$(git rev-parse "$trial^{tree}")" = 52018ea19e3c6ec5d5101537083a38abe8fdbd1b
+          test -z "$(git rev-list --merges "$base..HEAD")"
+          python3 -B - <<'PY'
+          import subprocess as sp
+          import sys
+          expected={
+              '.github/workflows/qa-ios-runtime.yml',
+              'Tests/QARuntime/QAEnvironment.swift',
+              'Tests/QARuntime/QAPlayerUITests.swift',
+              'Tests/QARuntime/QAReceiver.swift',
+              'Tests/QARuntime/compare89.py',
+              'Tests/QARuntime/fixtures89.py',
+              'Tests/QARuntime/loopback89.py',
+              'Tests/QARuntime/score89.py',
+              'Tests/QARuntime/stage89.py',
+              'Tests/QARuntime/verify-index.mjs',
+          }
+          paths=sp.check_output(['git','diff','--no-renames','--name-status','-z','HEAD^1','HEAD']).decode().rstrip('\0').split('\0')
+          if len(paths)!=2*len(expected) or set(paths[::2])!={'A'} or set(paths[1::2])!=expected:
+              raise SystemExit('Only the reviewed isolated comparison files may be added')
+          for path in expected:
+              if not sp.check_output(['git','ls-tree','HEAD','--',path]).startswith(b'100644 blob '):
+                  raise SystemExit('Lab files must be regular files')
+          sys.path.insert(0,'Tests/QARuntime')
+          import compare89
+          if not __debug__ or compare89.contract()!='68569a009db2c80b484c91414d04f2a764f695ee767e85dc1f86845946e2e98b':
+              raise SystemExit('Unexpected lab checksum')
+          PY
+          echo "APP_BASE=$base" >> "$GITHUB_ENV"
+          echo "APP_TRIAL=$trial" >> "$GITHUB_ENV"
+
+      - name: Check native toolchain and local video encoders
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          pod --version
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+          ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/qa-encoders"
+          grep -q 'libx264 ' "$RUNNER_TEMP/qa-encoders"
+          grep -q 'libx265 ' "$RUNNER_TEMP/qa-encoders"
+          node --version
+
+      - name: Synthesize timecoded MKVs and two HLS streams on runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B Tests/QARuntime/fixtures89.py "$RUNNER_TEMP/qa-media" --4k
+          node Tests/QARuntime/verify-index.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/qa-media"
+
+      - name: Compare original and candidate under identical stimuli
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B Tests/QARuntime/compare89.py "$GITHUB_WORKSPACE" "$APP_BASE" "$APP_TRIAL" \
+            --ios --fixtures "$RUNNER_TEMP/qa-media" --report "$RUNNER_TEMP/qa-report.json"
