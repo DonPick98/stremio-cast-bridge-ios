@@ -4,7 +4,7 @@
 <dict>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
-		<string>altstore</string>
+		<string>altstore-classic</string>
 		<string>sidestore</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>

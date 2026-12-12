@@ -37,7 +37,22 @@ import Foundation
         precondition(UpdateStore.sidestore.resolved(in:[.altstore]) == nil)
         precondition(good.installURL(for:.automatic) == nil)
         let alt=URLComponents(url:good.installURL(for:.altstore)!,resolvingAgainstBaseURL:false)!
-        precondition(alt.scheme=="altstore" && alt.host=="install")
+        precondition(alt.scheme=="altstore-classic" && alt.host=="install")
+        precondition(UpdateStore(rawValue:"altstore") == .altstore)
+        precondition(UpdateStore.automatic.installEndpoint == nil)
+        let endpoint=UpdateStore.altstore.installEndpoint
+        precondition(endpoint?.absoluteString=="altstore-classic://install")
+        let genericOnly=Set(UpdateStore.allCases.filter { $0.installEndpoint?.scheme=="altstore" })
+        precondition(UpdateStore.automatic.resolved(in:genericOnly)==nil)
+        let plist=try Data(contentsOf:URL(fileURLWithPath:"CastRemote/Info.plist"))
+        let config=try PropertyListSerialization.propertyList(from:plist,format:nil) as! [String:Any]
+        let schemes=Set(config["LSApplicationQueriesSchemes"] as! [String])
+        precondition(!schemes.contains("altstore"))
+        for store in [UpdateStore.altstore,.sidestore] {
+            let probe=store.installEndpoint!
+            let target=good.installURL(for:store)!
+            precondition(schemes.contains(probe.scheme!) && probe.scheme==target.scheme && probe.host==target.host)
+        }
         precondition(alt.queryItems == [URLQueryItem(name:"url",value:base+"CastBridge.ipa")])
         let components=URLComponents(url:good.installURL(for:.sidestore)!,resolvingAgainstBaseURL:false)!
         precondition(components.scheme=="sidestore" && components.host=="install")

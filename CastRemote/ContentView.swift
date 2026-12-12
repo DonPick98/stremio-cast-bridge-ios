@@ -1180,7 +1180,7 @@ private struct UpdateStorePicker:View {
         if compact && updater.installed.count>1 {
             Picker("Store preferito",selection:$updater.preference) {
                 Text("Auto").tag(UpdateStore.automatic)
-                Text("AltStore").tag(UpdateStore.altstore)
+                Text("Classic").tag(UpdateStore.altstore)
                 Text("SideStore").tag(UpdateStore.sidestore)
             }.pickerStyle(.segmented)
         } else {
@@ -1358,7 +1358,7 @@ private struct AppPreferencesView:View {
                         }
                         Link("Scarica IPA da GitHub",destination:update.ipa)
                     }
-                } header:{Text("Aggiornamenti")} footer:{Text("In modalità automatica, AltStore Classic ha la precedenza su SideStore. A riproduzione ferma hai 10 secondi per rimandare. Completa la firma e l’installazione nello store scelto.")}
+                } header:{Text("Aggiornamenti")} footer:{Text("In modalità automatica, AltStore Classic 2.2 o successivo ha la precedenza su SideStore. AltStore PAL non è supportato. A riproduzione ferma hai 10 secondi per rimandare. Completa la firma e l’installazione nello store scelto.")}
                 Section("Memoria locale") {
                     LabeledContent("Cache sottotitoli",value:ByteCountFormatter.string(fromByteCount:Int64(cast.captionCacheBytes),countStyle:.file))
                     Button("Svuota cache sottotitoli",role:.destructive){confirmCacheClear=true}

@@ -37,6 +37,14 @@ struct AppUpdateManifest:Decodable {
 }
 enum UpdateStore:String,CaseIterable {
     case automatic, altstore, sidestore
+    // rawValue is persisted by older builds. The generic altstore scheme can open PAL.
+    var installEndpoint:URL? {
+        switch self {
+        case .automatic:return nil
+        case .altstore:return URL(string:"altstore-classic://install")
+        case .sidestore:return URL(string:"sidestore://install")
+        }
+    }
     var title:String {
         switch self {
         case .automatic:return "Automatico"
@@ -56,8 +64,8 @@ struct AvailableAppUpdate {
     let ipa:URL
     let notes:String
     func installURL(for store:UpdateStore)->URL? {
-        guard store != .automatic else{return nil}
-        var components=URLComponents();components.scheme=store.rawValue;components.host="install"
+        guard let endpoint=store.installEndpoint,
+              var components=URLComponents(url:endpoint,resolvingAgainstBaseURL:false) else{return nil}
         components.queryItems=[URLQueryItem(name:"url",value:ipa.absoluteString)]
         return components.url
     }
@@ -108,14 +116,17 @@ enum AppUpdatePolicy {
     var selected:UpdateStore? { preference.resolved(in:installed) }
     var storeHint:String {
         guard let selected else {
-            return installed.isEmpty ? "Nessuno store rilevato. Puoi scaricare l’IPA da GitHub." : "\(preference.title) non disponibile. Scegli un altro store."
+            if preference == .altstore || installed.isEmpty {
+                return "Per aprire AltStore Classic serve la versione 2.2 o successiva. Puoi anche scaricare l’IPA e importarla in Classic da My Apps → +."
+            }
+            return "SideStore non disponibile. Scegli un altro store."
         }
         let status=installed.count>1 ? "Entrambi rilevati. Uso \(selected.title)." : "Rilevato \(selected.title)."
         return selected == .altstore ? status+" Assicurati che AltServer sia raggiungibile." : status
     }
     func detectStores() {
         let found=Set(UpdateStore.allCases.filter { store in
-            guard store != .automatic,let url=URL(string:store.rawValue+"://install") else{return false}
+            guard let url=store.installEndpoint else{return false}
             return UIApplication.shared.canOpenURL(url)
         })
         if found != installed { installed=found }

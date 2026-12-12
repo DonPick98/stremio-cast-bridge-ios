@@ -1,3 +1,7 @@
+# 0.8.23 (84) · FT-005 · fix/castbridge-reliability-75
+
+Base 83 0a367dc2. Con PAL e Classic installati, il link generico poteva aprire PAL. Rilevamento e installazione usano esclusivamente altstore-classic://install per Classic 2.2+, con preferenza salvata invariata. Prima installazione della correzione da My Apps → + in Classic. Test su schema, plist, preferenze e link. Da verificare su iPhone con PAL e Classic insieme.
+
 # 0.8.22 (83) · FT-007 · fix/castbridge-reliability-75
 
 Base 82 45107536. Opzioni di riproduzione permette di avviare Real-Debrid o tornare al file originale. Su più tracce serve una corrispondenza univoca di lingua e una playlist HLS valida prima del cambio. L’URL si riusa solo per lo stesso audio e file. Audio con lingua duplicata o non identificata resta sul percorso originale. L’API non garantisce il contenuto sonoro delle varianti. Test offline per cambio lingua, errori playlist e sottotitoli di testo. Da provare su TV con account reale, pausa e cambio audio, sottotitoli incorporati ed esterni.
