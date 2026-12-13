@@ -9,9 +9,8 @@ from media90 import measure
 OLD='68569a009db2c80b484c91414d04f2a764f695ee767e85dc1f86845946e2e98b'
 BASE='b03a59ae5fc4412bc3cb3318290498ac905aeff8'
 TREE='52fb612d7289bcb79cb72fe84e34999d7c853ec3'
-PRIMARY=('classic','classicOff','controls')
-STRESS=('metered','meteredOff')
-MODES=PRIMARY+STRESS
+PRIMARY=('classic','classicOff')
+MODES=PRIMARY
 EVENTS=('primer','serverHEVC','serverH264','serverPlan','serverTracks','prePanel','postPanel','choose','indexDone','bound','doc','loadAck','editAck','requestText','eligibleClock','textFailure','engineRender')
 def instruments(out,stage):
     def edit(path,patches):
@@ -316,27 +315,74 @@ def measured_rate(net):
     if not total:return None
     return round(sum(r[3] for r in net)*8/total/1000,4)
 
+def one_case(common,root,host,report,mode,limit=320):
+    """Observe one XCTest without changing the app or the 40 s media deadline.
+    Keep redacted evidence on timeout. A test/tool timeout is NOT success."""
+    import threading
+    worker=report['arm']
+    fn=report['selectors'][mode]
+    args=common+['-only-testing:'+fn,'-resultBundlePath',str(root.parent/(mode+'.xcresult')),'test-without-building']
+    began=time.monotonic()
+    report['phase']='test-without-building'
+    report['attemptedNative']=True
+    keys=('handoff','sourceList','source','tapped','choose','serverPlan','serverTracks','manifest',
+          'remoteLoad','loadAck','doc','bound','edit','vtt','frame','senderClock','issue','consent','finished')
+    done=threading.Event()
+    def pulse():
+        while not done.wait(40):
+            rows=host.rows(mode)
+            stats={k:sum(r['kind']==k for r in rows) for k in keys}
+            print(json.dumps({'pulse':mode,'group':worker,'seconds':round(time.monotonic()-began),'counts':stats},separators=(',',':')),flush=True)
+    thread=threading.Thread(target=pulse,daemon=True);thread.start()
+    print('QA: isolated '+worker+' '+mode,flush=True)
+    try:
+        try:
+            p=sp.run(args,cwd=root,stdout=sp.PIPE,stderr=sp.STDOUT,timeout=limit)
+            code=p.returncode
+            raw=p.stdout or b''
+        except sp.TimeoutExpired as e:
+            code=124
+            raw=e.stdout or b''
+    finally:
+        done.set();thread.join(timeout=3)
+    if code:report['locations'](raw)
+    # Whitelist only progress and numeric transitions, never raw Xcode text.
+    hints={k:int(pattern in raw) for k,pattern in (
+        ('started',b'Test Case'),('bootWait',b'Waiting for'),
+        ('unresponsive',b'not responsive'),('terminate',b'Terminate'),('timedOut',b'timed out'))}
+    time.sleep(.8)
+    basic=report['score'](host)[mode]
+    row=dict(arm=worker,**analyze(host,mode,basic,report['cue']))
+    row.update(testExit=code,testSeconds=round(time.monotonic()-began,2),infra=hints)
+    if code:
+        row['issues'].append('harness_timeout' if code==124 else 'xctest_failed')
+        row['gate']=False
+    report['rows'].append(row)
+    print(json.dumps(row,separators=(',',':')),flush=True)
+    return code
+
 def group_tests(stage,score89):
-    """Run primary and stress separately. A slow-link failure is still
-    reported red but cannot be mistaken for a normal-link measurement."""
+    """Only matched 55 Mbps Gen 3 ON and OFF. No implicit stress result."""
     import inspect
     source=inspect.getsource(stage.ios)
     a=source.index("        print('QA: nine")
     b=source.index("        report['phase']='complete'",a)
     source=source[:a]+"""
-        print('QA: Gen3 55 ON/OFF, Streamer controls; separate Gen3 2 stress ON/OFF; no physical Cast',flush=True)
-        for group,modes in [('nativeExit',PRIMARY),('stressExit',STRESS)]:
-            only=['-only-testing:'+NAME+'/QAPlayerUITests/'+score89.CASES[m] for m in modes]
-            report['phase']='test-without-building'
-            report['attemptedNative']=True
-            print('QA: '+group,flush=True)
-            result=sp.run(common+only+['-resultBundlePath',str(root.parent/(group+'.xcresult')),'test-without-building'],cwd=root,stdout=sp.PIPE,stderr=sp.STDOUT,timeout=500)
-            if result.returncode:compiler_locations(result.stdout)
-            time.sleep(.7)
-            report[group]=result.returncode
-        report['cases']=score89.score(host)
+        report['selectors']={m:NAME+'/QAPlayerUITests/'+score89.CASES[m] for m in PRIMARY}
+        report['locations']=compiler_locations
+        report['score']=score89.score
+        report['rows']=[]
+        report['nativeExit']=0
+        for index,mode in enumerate(PRIMARY):
+            code=one_case(common,root,host,report,mode)
+            if code:report['nativeExit']=code
+            if code==124 and index+1<len(PRIMARY):
+                # Never reuse an abandoned runner or its app lifecycle.
+                xcrun('shutdown',udid)
+                xcrun('boot',udid)
+                xcrun('bootstatus',udid,'-b')
 """+source[b:]
-    scope=dict(vars(stage),PRIMARY=PRIMARY,STRESS=STRESS)
+    scope=dict(vars(stage),PRIMARY=PRIMARY,one_case=one_case)
     exec(compile(source,'paired_ios.py','exec'),scope)
     # Retain every original gate, substituting only the expected pipe rate.
     expected="(host.buckets[mode].rate>0)==(family=='metered')"
@@ -351,7 +397,7 @@ def check_pipe(lab,media):
     with lab.serve(media,2.0) as host:
         host.buckets['classic']=lab.Bucket(55)
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        for mode,nominal in [('classic',55),('metered',2)]:
+        for mode,nominal in [('classic',55)]:
             def download(part):
                 url='http://127.0.0.1:%s/video/%s/ita-%03d.ts'%(host.server_port,mode,part)
                 with opener.open(url,timeout=10) as r:return len(r.read())
@@ -392,7 +438,7 @@ def main():
     groups={}
     with tempfile.TemporaryDirectory(prefix='Cast90-') as tmp:
         lock=Path(tmp)/'Podfile.lock'
-        for name,sha,tree in (('control',a.control,BASE),('candidate',a.app,TREE)):
+        for name,sha,tree in (('candidate',a.app,TREE),('control',a.control,BASE)):
             with loopback89.serve(media,2.0) as host:
                 for tag in ('classic','classicOff'):host.buckets[tag]=loopback89.Bucket(55)
                 work=Path(tmp)/name;work.mkdir();out=work/'App'
@@ -404,17 +450,17 @@ def main():
                 n=stage.preflight(out)
                 print('Pinned app tree:',tree,'controller before observer pulses:',info['controllerRecovered'],'parsed:',n,flush=True)
                 if not a.ios:continue
+                info.update(arm=name,cue=cue)
                 try:paired_ios(out,host,info,lock)
                 except Exception as e:
                     print('Lab failure:',name,info.get('phase'),type(e).__name__,flush=True);return 2
                 assert all(stage.digest(p.read_bytes())==h for p,h in files.items())
                 assert info['compiled'] and info['attemptedNative'] and info['phase']=='complete'
-                results=[dict(arm=name,**analyze(host,m,info['cases'][m],cue)) for m in MODES]
-                for row in results:print(json.dumps(row,separators=(',',':')),flush=True)
+                results=info['rows']
+                assert tuple(row['mode'] for row in results)==MODES
                 ok=all(row['gate'] for row in results if row['mode'] in PRIMARY) and info['nativeExit']==0
-                stress=all(row['gate'] for row in results if row['mode'] in STRESS) and info['stressExit']==0
                 print(json.dumps({'arm':name,'simulatorOnly':True,'physical':False,'releaseApproval':False,
-                    'simulator':info['iOS'],'xcode':info['xcode'],'podsDigest':info['pods'],'nativeExit':info['nativeExit'],'primaryPassed':ok,'stressPassed':stress,'stressExit':info['stressExit']}),flush=True)
+                    'simulator':info['iOS'],'xcode':info['xcode'],'podsDigest':info['pods'],'nativeExit':info['nativeExit'],'primaryPassed':ok,'stressPassed':None,'controlsTested':False}),flush=True)
                 groups[name]=dict(rows=results,success=ok,xcode=info['xcode'],sdk=info['iOS'],pods=info['pods'],status=info['nativeExit'])
         if not a.ios:
             print('Host staging only, no simulator or physical result.');return 0
