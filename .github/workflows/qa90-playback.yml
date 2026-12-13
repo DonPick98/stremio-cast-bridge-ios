@@ -1,0 +1,83 @@
+name: Cast Bridge · 90 HLS and first cue
+
+on:
+  push:
+    branches: [test/qa-ios-runtime-90]
+    paths:
+      - .github/workflows/qa90-playback.yml
+      - Tests/QARuntime90/media90.py
+      - Tests/QARuntime90/playback90.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cast-bridge-90-playback
+  cancel-in-progress: false
+
+jobs:
+  playback:
+    if: github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/qa-ios-runtime-90' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 50
+    env:
+      COCOAPODS_DISABLE_STATS: "true"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      LANG: en_US.UTF-8
+      APP_REV: 415d50035156d52372c3b1179d637b400f8f5c1d
+      LAB_REV: 056581159669a85be171978203538ce30fed71bd
+    steps:
+      - name: Checkout only the pinned app and its test wrappers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: candidate
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Reuse the reviewed simulator instrumentation at a fixed commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: lab
+          ref: 056581159669a85be171978203538ce30fed71bd
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify that only CI and test files differ from the actual iPhone build
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C lab rev-parse HEAD)" = "$LAB_REV"
+          test "$(git -C candidate rev-parse "$APP_REV^{tree}")" = b03a59ae5fc4412bc3cb3318290498ac905aeff8
+          git -C candidate merge-base --is-ancestor "$APP_REV" HEAD
+          python3 -B - <<'PY'
+          import os,subprocess
+          actual=subprocess.check_output(['git','-C','candidate','diff','--name-status','--no-renames',os.environ['APP_REV'],'HEAD']).decode().splitlines()
+          files=['.github/workflows/qa90-native.yml','.github/workflows/qa90-playback.yml','Tests/QARuntime90/media90.py','Tests/QARuntime90/playback90.py']
+          assert sorted(actual)==sorted('A\t'+p for p in files)
+          for p in files:assert subprocess.check_output(['git','-C','candidate','ls-tree','HEAD',p]).startswith(b'100644 blob ')
+          PY
+          xcodebuild -version
+          pod --version
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+          ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/qa-encoders"
+          grep -q 'libx264 ' "$RUNNER_TEMP/qa-encoders"
+          grep -q 'libx265 ' "$RUNNER_TEMP/qa-encoders"
+
+      - name: Measure an attributed public trailer with unambiguous synthetic audio/text markers
+        run: |
+          set -euo pipefail
+          # (c) copyright 2008, Blender Foundation / www.bigbuckbunny.org, CC BY 3.0
+          # https://peach.blender.org/about/ https://creativecommons.org/licenses/by/3.0/
+          # Only temporary test media on the runner. No footage published.
+          curl --proto '=https' --retry 2 -fsS --max-time 120 --max-filesize 18000000 -o "$RUNNER_TEMP/test.mov" https://download.blender.org/peach/trailer/trailer_720p.mov
+          python3 -B candidate/Tests/QARuntime90/media90.py lab/Tests/QARuntime "$RUNNER_TEMP/test.mov" "$RUNNER_TEMP/frames"
+          node lab/Tests/QARuntime/verify-index.mjs candidate "$RUNNER_TEMP/frames"
+
+      - name: Real HLS decode and HTTP VTT in an isolated simulator (no device certification)
+        run: |
+          set -euo pipefail
+          python3 -B candidate/Tests/QARuntime90/playback90.py candidate "$APP_REV" lab/Tests/QARuntime "$RUNNER_TEMP/frames" --ios
