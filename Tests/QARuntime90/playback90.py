@@ -365,9 +365,25 @@ def group_tests(stage,score89):
     """Only matched 55 Mbps Gen 3 ON and OFF. No implicit stress result."""
     import inspect
     source=inspect.getsource(stage.ios)
+    # A cold iOS runtime can exceed the old general 140 s simctl timeout.
+    # Compile first, then boot exactly the new device with one bootstatus -b.
+    # Do not change any XCTest, media or timing acceptance budget.
+    old_boot="        xcrun('boot',udid)\n        xcrun('bootstatus',udid,'-b')"
+    assert source.count(old_boot)==1
+    source=source.replace(old_boot,"        print('QA: isolated device created; compile before boot',flush=True)")
     a=source.index("        print('QA: nine")
     b=source.index("        report['phase']='complete'",a)
     source=source[:a]+"""
+        def boot_private_device():
+            report['phase']='dedicated-simulator-boot'
+            before=time.monotonic()
+            print('QA: cold isolated boot starting',flush=True)
+            try:
+                call(['xcrun','simctl','bootstatus',udid,'-b'],timeout=420,opaque=True)
+            finally:
+                print('QA: cold boot phase seconds',round(time.monotonic()-before,2),flush=True)
+            print('QA: isolated boot complete',flush=True)
+        boot_private_device()
         report['selectors']={m:NAME+'/QAPlayerUITests/'+score89.CASES[m] for m in PRIMARY}
         report['locations']=compiler_locations
         report['score']=score89.score
@@ -379,8 +395,7 @@ def group_tests(stage,score89):
             if code==124 and index+1<len(PRIMARY):
                 # Never reuse an abandoned runner or its app lifecycle.
                 xcrun('shutdown',udid)
-                xcrun('boot',udid)
-                xcrun('bootstatus',udid,'-b')
+                boot_private_device()
 """+source[b:]
     scope=dict(vars(stage),PRIMARY=PRIMARY,one_case=one_case)
     exec(compile(source,'paired_ios.py','exec'),scope)
