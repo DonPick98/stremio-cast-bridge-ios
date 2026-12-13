@@ -1,0 +1,85 @@
+name: Package Cast Bridge build 90
+on:
+  push:
+    branches: [test/qa-ios-runtime-90]
+    paths: ['.github/workflows/qa90-private-ipa.yml']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: c53c37b098cd4da2925883f821dadae4944c8b34
+          persist-credentials: false
+      - name: Build exact iPhone candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = c53c37b098cd4da2925883f821dadae4944c8b34
+          test "$(git rev-parse 'HEAD^{tree}')" = 52fb612d7289bcb79cb72fe84e34999d7c853ec3
+          pod install --repo-update --silent
+          if ! xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -jobs 2 -derivedDataPath "$RUNNER_TEMP/Release90" CAST_BRIDGE_RECEIVER_APP_ID=CC1AD845 SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$RUNNER_TEMP/build90.log" 2>&1; then
+            grep -E 'error:|failed:|BUILD FAILED' "$RUNNER_TEMP/build90.log" | head -40 || :
+            exit 1
+          fi
+          git diff --exit-code HEAD -- CastRemote Sources Shared Resources CastLiveActivity ThirdParty Podfile
+      - name: Verify and encrypt the unsigned IPA
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os, plistlib
+          from pathlib import Path
+          app = Path(os.environ["RUNNER_TEMP"]) / "Release90/Build/Products/Release-iphoneos/CastRemote.app"
+          for target, ident in ((app, "app.example.castbridge"), (app/"PlugIns/CastLiveActivity.appex", "app.example.castbridge.liveactivity")):
+              p = plistlib.loads((target/"Info.plist").read_bytes())
+              assert (p["CFBundleIdentifier"], p["CFBundleShortVersionString"], str(p["CFBundleVersion"])) == (ident, "0.8.27", "90")
+              binary=(target/p["CFBundleExecutable"]).read_bytes()
+              assert len(binary)>4096 and b'CAST_ENGINE_SELFTEST' not in binary and b'CAST_QA_CASE' not in binary
+          for name in ("Frameworks/ffmpegkit.framework/ffmpegkit", "Assets.car", "LGPL-2.1.txt", "LGPL-3.0.txt", "GPL-3.0.txt"):
+              assert (app/name).is_file()
+          PY
+          mkdir -p "$RUNNER_TEMP/pkg/Payload"
+          ditto "$RUNNER_TEMP/Release90/Build/Products/Release-iphoneos/CastRemote.app" "$RUNNER_TEMP/pkg/Payload/CastRemote.app"
+          cd "$RUNNER_TEMP/pkg"
+          zip -qry CastBridge-0.8.27-90-beta.ipa Payload
+          unzip -tq CastBridge-0.8.27-90-beta.ipa
+          shasum -a 256 CastBridge-0.8.27-90-beta.ipa
+          cat >"$RUNNER_TEMP/transport.pem" <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIEPTCCAqWgAwIBAgIUV2eY7HP54taF7nYtLFHq4t3W1C4wDQYJKoZIhvcNAQEL
+          BQAwLjEsMCoGA1UEAwwjQ2FzdCBCcmlkZ2UgcHJpdmF0ZSBidWlsZCB0cmFuc3Bv
+          cnQwHhcNMjYxMjEzMjAzMDQ4WhcNMjYxMjI3MjAzMDQ4WjAuMSwwKgYDVQQDDCND
+          YXN0IEJyaWRnZSBwcml2YXRlIGJ1aWxkIHRyYW5zcG9ydDCCAaIwDQYJKoZIhvcN
+          AQEBBQADggGPADCCAYoCggGBAMkbRHINH7pV7lQEej2Y4zzcgnMA4I7aCZ2MlFwt
+          beaPMiU7pz4OJwAyJBgPy1Xfeu7uUOzNtYmBk+fMQMeJ0GVAa42BJYHauTHh36GC
+          VHmq9o77ypPbeSM0hA0KNPlvYr+iR0olXmWq85cLjhA3F1SjSMwDR4t2a9KvHnri
+          nr8JpVRXd0BlcW63cIeOY7URTzZkH5420Baf+2UVTo+wguFCdmjZ7wd6wJBfspjK
+          qDqj69gYvBW7teUDTpzc9EYDvmi8ljMRpeNd5mhaQwohChgEUwkmkb/uYgzEhYZa
+          f0XOMABS3MsBfDtEmBcUse6/kbVXmbySBr846xzwr4tAeEpzZW000GLdAC7rTWp6
+          Sf0TuZPFdbNjZaB8xvpeWsSqt/0+kw/SoIFTnus4d92Oq+02jJeoa3S2ulUD4p0I
+          g9iGC07boLwEEHcqFHB0i4QSOH2UwMOSx0sBOdCred0d6EcFgS2OudoU+F2HohqQ
+          1jwM/MbkVKpTbnaCl2DaMZJVtQIDAQABo1MwUTAdBgNVHQ4EFgQUSS9UGVAP3bG7
+          NyEL26Uk4eXlQT4wHwYDVR0jBBgwFoAUSS9UGVAP3bG7NyEL26Uk4eXlQT4wDwYD
+          VR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEANPGVNi3sHfAFmIyORJg4
+          FK5sui/3WN5Si8lfOOo3CZ+j6xhPEaiwe/sWGblpEDN8136NewBbo5knD7DULVON
+          hL1vlEP7iWsqdi2exjFr60BiKSXBRJxG+fi3b8KPqDmVAKqgeU4y3AFq9PQxLWok
+          27mBCVmP5xw5VYZ/mRM03aqhtTGak+0GAJmcSSYKRPWiq/94kxPQEHtYF+4ObS3s
+          0ivU53Qx1Kv0pCe+NKYMr+3dWPzkJKHbkSYwa4J2VUBu9kPw39u9MJNfebP2qgpl
+          tzaHloOWImCanvo2aZWmIxRfbmxMS0BoNc5HwPJH1NnL6mbaAUxjDF60A7gJ6yxs
+          ngkN5NMeuS/+uzu5+pWfX33M5TgWp+rOzKFwLTiY7WCOPWv6o0T+J8b2aldoUCXO
+          BO28nj1ZrDcDKkDzeXAr3xnGQ1LGvzgLXcz2t2rQEHQpM5HcC9nRzQV9Pg/J5Qyr
+          7ReGVzwMaMGpL6gVQSkc5LDNwL0N6mY723tXB3Xhr4J1
+          -----END CERTIFICATE-----
+          PEM
+          openssl="$(brew --prefix openssl@3)/bin/openssl"
+          test -x "$openssl"
+          "$openssl" cms -encrypt -binary -aes-256-cbc -in CastBridge-0.8.27-90-beta.ipa -outform DER -out "$GITHUB_WORKSPACE/CastBridge90.cms" "$RUNNER_TEMP/transport.pem"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CastBridge-90-encrypted
+          path: CastBridge90.cms
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
