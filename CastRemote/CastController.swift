@@ -351,7 +351,8 @@ enum CastActionNotice: Equatable {
     private var timer: Timer?
     private var lastPersistedPosition: Double?
     private var lastGoodPosition: Double = 0
-    private var loadPending = false
+    private var pendingHLSError:PendingHLSError?
+    private var loadPending = false { didSet { if !loadPending {pendingHLSError=nil} } }
     private var loadAccepted = false
     private var loadTimeout: Task<Void, Never>?
     private var sourceRequests = PlaybackRequestState()
@@ -521,6 +522,9 @@ enum CastActionNotice: Equatable {
     private var remotePlan:RDNativeResolver.RemotePlan?
     private let remoteSlots=RemoteCaptionSlots()
     private var startupText:RemoteTextStartup?
+    // Once RD loses the video we can still use its single, bounded index read.
+    // The old receiver slots must never be activated on the new stream.
+    private var fallbackText:(context:RemoteTextStartup.Context,text:String?)?
     private var preparingTextID:UUID?
     private var startupSource:(input:URL,downloadID:String?,ordinal:Int,track:RDTrack)?
     private var startupOpening:Task<Void,Never>?
@@ -735,7 +739,18 @@ enum CastActionNotice: Equatable {
         subtitlePreparation="Preparo i sottotitoli…"
         PlaybackDiagnostics.record(.tracks,["phase":"remote_text_deferred","subtitle":selectedSubtitle])
     }
+    private func retireTextForLocalRecovery() {
+        guard let state=startupText,startupContext==state.context else{return}
+        fallbackText=(state.context,startupDocument?.text)
+        startupText=nil;subtitleDownloadBusy=false
+    }
+    private var ownsFallbackText:Bool {
+        guard let context=fallbackText?.context,let session=castSession else{return false}
+        return startupSourceMatches && sourceRequests.accepts(context.source) && subtitleChoices.accepts(context.choice)
+            && ObjectIdentifier(session)==context.session && selectedAudio==context.audio && selectedSubtitle==context.subtitle
+    }
     private func cancelStartupText() {
+        fallbackText=nil
         guard startupText != nil || preparingTextID != nil else{return}
         startupOpening?.cancel();startupOpening=nil
         preparingTextID=nil;startupSource=nil;startupFailure=nil
@@ -816,6 +831,7 @@ enum CastActionNotice: Equatable {
                       ObjectIdentifier(currentSession)==sessionID,currentSession.device.ipAddress==peer else{return false}
                 // LOAD atomically transfers ownership from preparation to the
                 // new stream generation. No older session may bind or activate.
+                if self.fallbackText != nil {return self.ownsFallbackText}
                 if let state=self.startupText {return self.startupContext==state.context}
                 return self.remoteGeneration==generation && self.streamRequests.accepts(stream) && self.remotePreparing
             }
@@ -823,7 +839,7 @@ enum CastActionNotice: Equatable {
                 if self.preparingTextID==id,!current(),self.startupFailure==nil {self.cancelStartupText()}
             }
             await opening.value
-            guard current() else{return}
+            guard current(),self.fallbackText==nil else{return}
             let lease=CastBackgroundLease(name:"Prepare indexed captions") { [weak self] in
                 guard let self,self.preparingTextID==id,self.startupTextTask != nil else{return}
                 self.startupTextTask?.cancel();self.startupTextTask=nil;self.startupFailure = .timeout
@@ -845,6 +861,10 @@ enum CastActionNotice: Equatable {
                     text=try await CaptionExtractor.indexedStartupDocument(input:media.directURL,ordinal:ordinal,track:track)
                     guard current() else{return}
                     self.completeCaptionCache.put(text,key:cacheKey)
+                }
+                if self.ownsFallbackText {
+                    self.fallbackText?.text=text;self.startupTextTask=nil
+                    return
                 }
                 let key=RemoteCaptionKey(identity:"embedded:"+track.key,delay:self.subtitleDelay,scale:self.subtitleTimeScale)
                 let slot=await self.remoteSlots.bind(key,text:text)
@@ -1288,6 +1308,7 @@ enum CastActionNotice: Equatable {
         connected = false; updateStatusTimer()
     }
     private func castConnectionLost() {
+        pendingHLSError=nil
         if startupText != nil {failStartupText(index:false)}
         connected = false; clearBufferingConnectionNotice()
         if wantsPlayback && !backgroundServiceStopped {
@@ -1311,6 +1332,69 @@ enum CastActionNotice: Equatable {
         let sameSample=mediaStatus != nil && mediaStatus?.mediaSessionID==client.mediaStatus?.mediaSessionID &&
             mediaStatus?.playerState==client.mediaStatus?.playerState && mediaStatus?.streamPosition==client.mediaStatus?.streamPosition
         updateStatus(fresh:mediaStatus != nil,freshClock:sameSample)
+        observeHLSError(client,mediaStatus)
+    }
+    private func checkingHLSError(_ check:PendingHLSError,client:GCKRemoteMediaClient)->Bool {
+        guard let session=castSession,check.session==ObjectIdentifier(session),
+              check.client==ObjectIdentifier(client),client===self.client,client===observedClient,
+              session.device.ipAddress==check.peer,connected,!rejoinStatus.pending,!backgroundServiceStopped,
+              loadPending,loadAccepted,!hasLoaded,loadedMediaSessionID==nil,!checkingStream,localProcessing,
+              recovery.remoteRejected,recovery.attempts==1,!recovery.pending,
+              nativeEngine?.progressiveCaptions != nil,nativeEngine?.failed==false,
+              let address=nativeEngine?.streamURL,expectedContentID==address.absoluteString,
+              sourceRequests.accepts(check.source),streamRequests.accepts(check.stream),
+              loadedStreamGeneration==check.stream,nativeEngineGeneration==check.stream,
+              subtitleChoices.accepts(check.choice),loadedSourceInput==prepared?.directURL,
+              loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle,!trackChangePending,
+              !userSeeking,timeline.target != nil,timeline.queuedTarget==nil,seekDispatchTask==nil,
+              playWhenReady,wantsPlayback,commandRequest==nil,intentCorrectionRequest==nil,subtitleRequest==nil
+        else{return false}
+        return true
+    }
+    private func observeHLSError(_ client:GCKRemoteMediaClient,_ status:GCKMediaStatus?) {
+        guard var check=pendingHLSError,loadAccepted else{return}
+        guard checkingHLSError(check,client:client),let status,status===client.mediaStatus else {
+            pendingHLSError=nil;return
+        }
+        if check.buffering==nil,status.playerState != .buffering,ownsCurrentMedia {return}
+        let info=status.mediaInformation
+        let identifiers=[info?.contentURL?.absoluteString,info?.contentID].compactMap{$0}.filter{!$0.isEmpty}
+        let owned = !identifiers.isEmpty && identifiers.allSatisfy{$0==expectedContentID}
+        let result=check.receive(status,id:status.mediaSessionID,
+            ownedBuffering:status.playerState == .buffering && owned,
+            detachedError:status.playerState == .idle && status.idleReason == .error && status.mediaInformation==nil)
+        pendingHLSError=check
+        switch result {
+        case .wait:return
+        case .discard:pendingHLSError=nil;return
+        case .query:break
+        }
+        // Leave the normal LOAD watchdog untouched. A missing, stale or
+        // conflicting reply is inconclusive, never an instruction to reload.
+        let token=check.token,deadline=ContinuousClock.now.advanced(by:.seconds(2))
+        Task { [weak self,weak client] in
+            guard let self,let client else{return}
+            defer {if self.pendingHLSError?.token==token {self.pendingHLSError=nil}}
+            @MainActor func current()->Bool {
+                guard let pending=self.pendingHLSError,pending.token==token,ContinuousClock.now<deadline,
+                      self.checkingHLSError(pending,client:client),
+                      GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession(),
+                      let s=client.mediaStatus,s.mediaSessionID==pending.buffering,
+                      s.playerState == .idle,s.idleReason == .error,s.mediaInformation==nil else{return false}
+                return true
+            }
+            do {try await Task.sleep(nanoseconds:500_000_000)} catch{return}
+            guard current(),client.mediaStatus===check.first else{return}
+            let query:GCKRequest?=client.requestStatus()
+            guard let query else{return}
+            self.pendingHLSError?.sent(query);query.delegate=self
+            PlaybackDiagnostics.record(.cast,["phase":"hls_error_probe"])
+            do {try await Task.sleep(nanoseconds:750_000_000)} catch{return}
+            guard current(),self.pendingHLSError?.confirmed(client.mediaStatus)==true else{return}
+            PlaybackDiagnostics.record(.recovery,["phase":"hls_error_confirmed"])
+            self.clearLoadRequest(preservingText:true)
+            _ = self.recoverPlayback(allowVideoConversion:false)
+        }
     }
     private func updateStatusTimer() {
         let interval = CastStatusCadence.interval(foreground:UIApplication.shared.applicationState == .active,
@@ -1442,6 +1526,16 @@ enum CastActionNotice: Equatable {
                 return
             }
             if loadPending && !loadAccepted { return }
+            // A local LOAD may start after its timeout. Accept only real
+            // progress on that same live producer. A queued seek, stale
+            // PAUSED, failed producer's tail or timer cannot own the intent.
+            let lateLocal = localProcessing && !hasLoaded && !loadPending && timeline.target != nil
+            if lateLocal {
+                guard freshClock,status.playerState == .playing,wantsPlayback,playWhenReady,
+                      nativeEngine?.failed == false,nativeEngineGeneration==streamRequests.generation,
+                      loadedStreamGeneration==streamRequests.generation,timeline.queuedTarget==nil,
+                      loadedSourceInput==prepared?.directURL,loadedAudioKey==selectedAudio else{return}
+            }
             if status.playerState != .buffering {bufferingSince=nil}
             if loadPending && status.playerState == .idle && status.idleReason != .error { return }
             if (status.playerState == .playing || status.playerState == .paused) && !playbackIntent.accepts(status.playerState == .playing) {
@@ -1469,13 +1563,16 @@ enum CastActionNotice: Equatable {
             // that video has started. Keep the timeout armed until real media
             // time advances; a paused load can be acknowledged without motion.
             let reportedTime = status.streamPosition+streamOffset
-            let progressed = !loadPending || PlaybackReadiness.progressed(actual:reportedTime,start:loadStartPosition,paused:!playWhenReady)
-            let freshLoad = fresh && loadPending && loadAccepted && playWhenReady && reportsPlaying
+            let progressed = (!loadPending && !lateLocal) || PlaybackReadiness.progressed(actual:reportedTime,start:loadStartPosition,paused:!playWhenReady)
+            let freshLoad = (lateLocal || (fresh && loadPending && loadAccepted)) && playWhenReady && reportsPlaying
+            let localAnchor:Double? = localProcessing && (loadPending || lateLocal) ? loadStartPosition:nil
             let confirmed = timeline.observe(observed,ready:ready && progressed && (!loadPending || loadAccepted),
+                localAnchor:localAnchor,requireMotion:lateLocal,
                 freshPlayingLoad:freshLoad ? (reportedTime,Date.timeIntervalSinceReferenceDate) : nil)
-            // Keep a pending remote start out of the playing UI until the
-            // receiver actually moves. A frozen PLAYING can outlive a timeout.
-            playing = reportsPlaying && (!loadPending || !remoteConverted || confirmed)
+            if lateLocal && !confirmed {return}
+            // A frozen PLAYING can outlive a timeout. Do not mark the new
+            // local or remote delivery as playing before its clock moves.
+            playing = reportsPlaying && (!loadPending || (!remoteConverted && !localProcessing) || confirmed)
             if loadPending,loadAccepted,ready,!confirmed,!fresh,
                timeline.shouldProbeLoad(now:Date.timeIntervalSinceReferenceDate) {
                 client.requestStatus()
@@ -1517,12 +1614,15 @@ enum CastActionNotice: Equatable {
                 episodeAutoplay=nil;requireEpisodeLanguage=false
                 loadedMediaSessionID=status.mediaSessionID
                 syncStremioProgress(force:wasPlaying && !playing)
-                if loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle {
+                // A moving video is not proof the requested sidecar was accepted.
+                let acceptedText = !localProcessing || (activeTextID.map { status.activeTrackIDs?.contains(NSNumber(value:$0))==true } ?? true)
+                if loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle,acceptedText {
                     confirmedChoice=(selectedAudio,selectedSubtitle,selectedOnlineSubtitle,subtitleDelay,subtitleSourceFrameRate,subtitleMeasuredScale)
                 }
                 playWhenReady = playing
                 if loadPending {
                     loadPending = false; loading = false; loadTimeout?.cancel(); hasLoaded = true
+                    if fallbackText != nil,nativeEngine?.progressiveCaptions != nil {cancelStartupText()}
                     verifyRemoteText()
                 }
                 if !checkingStream { message = playing ? "In riproduzione sulla TV." : "In pausa sulla TV." }
@@ -1987,7 +2087,7 @@ enum CastActionNotice: Equatable {
         transportRetries = 0; recovery.reset()
         startPlayback(requestedPosition:nil,autoplay:playWhenReady)
     }
-    private func startPlayback(requestedPosition: Double?, autoplay: Bool, explicitSeek:Bool = false) {
+    private func startPlayback(requestedPosition: Double?, autoplay: Bool, explicitSeek:Bool = false, recoveryAnchor:PacketCopyResume? = nil) {
         clearUpcomingEpisode()
         guard let prepared, client != nil else { message = "Collega prima il Chromecast e scegli un file."; actionNotice = .connect; return }
         guard !loading, !loadPending, !remotePreparing, subtitleRequest == nil else { return }
@@ -2098,6 +2198,8 @@ enum CastActionNotice: Equatable {
         streamRequests.invalidate()
         let streamToken = streamRequests.generation
         timeline.begin(at:start); progress.reset(); position = start; lastGoodPosition = start
+        let retryAnchor = !explicitSeek && !overlayText && hlsTrack==nil && burnedSubtitle=="none" &&
+            embeddedCaptionTask==nil && startupTextTask==nil && subtitlePickTask==nil && start==requestedPosition ? recoveryAnchor:nil
         // Freeze the old stream while replacing its audio/subtitle pipeline.
         // Its late statuses must not move the new original-media timeline.
         if ownsCurrentMedia {
@@ -2116,7 +2218,9 @@ enum CastActionNotice: Equatable {
             }
             defer {background.end()}
             var missingDocument=false
-            var progressiveResume:PacketCopyResume?
+            // The synchronous selection above can itself initiate a text
+            // preparation. In that case retain the existing copy path.
+            var progressiveResume:PacketCopyResume?=retryAnchor
             do {
                 guard let self else { return }
                 if let forwardFrom {
@@ -2151,11 +2255,9 @@ enum CastActionNotice: Equatable {
                         self.subtitleIssue=nil;self.subtitlePlaybackWarning=nil
                         engine.onFailure={ [weak self,weak engine] _ in
                             guard let self,let engine,self.nativeEngine===engine,!self.checkingStream else{return}
-                            self.clearLoadRequest()
+                            self.clearLoadRequest(preservingText:true)
                             if !self.recoverPlayback(allowVideoConversion:false) {self.playbackIssue="Il flusso HLS si è interrotto. La posizione è conservata."}
                         }
-                        if engine.offset != start {self.timeline.begin(at:engine.offset)}
-                        self.lastGoodPosition=engine.offset;self.position=engine.offset
                         self.checkingStream=false;self.loading=false
                         self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady)
                         return
@@ -2224,6 +2326,7 @@ enum CastActionNotice: Equatable {
                             resolvedCaption=try catalog.selected(ordinal:subtitleIndex,vlcID:subtitleID,language:sourceSubtitle.language,codec:sourceSubtitle.codec)
                             try self.validateStream(source:sourceToken,stream:streamToken)
                         }
+                        if mode == .copy,retryAnchor != nil {PlaybackDiagnostics.record(.seek,["phase":"reuse_hls_keyframe"])}
                         let resolvedStart=mode == .copy ? max(start,progressiveResume?.offset ?? 0):start
                         let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:resolvedStart,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:sourceSubtitle,expectsHEVC:expectsHEVC,normalizeOverlayInput:normalizeOverlay,resolvedCaption:resolvedCaption,reusingResume:progressiveResume)
                         try self.validateStream(source:sourceToken,stream:streamToken)
@@ -2245,6 +2348,10 @@ enum CastActionNotice: Equatable {
                             self.flushQueuedSeek();return
                         }
                         var publishedSelection=selection
+                        if !separateCaption,!overlayText,self.ownsFallbackText,let text=self.fallbackText?.text {
+                            self.extractedCaptionKey=subtitle;self.extractedCaptionText=text
+                            self.extractedCaptionLanguage=self.startupSource?.track.language ?? "und"
+                        }
                         // Extraction can finish while engine.start is suspended.
                         // Attach it before this candidate's first LOAD instead of
                         // starting a second encoder after the video begins.
@@ -2299,11 +2406,7 @@ enum CastActionNotice: Equatable {
                             if sameProducer{PlaybackDiagnostics.record(.recovery,["phase":"retry_same_producer","mode":String(describing:engine.diagnosticMode),"attempt":String(self.recovery.attempts)])}
                             if !self.recoverPlayback(allowVideoConversion:allowVideoConversion && !sameProducer) { self.playbackIssue = "Il motore integrato ha interrotto la conversione. La posizione è conservata." }
                         }
-                        if engine.offset != start {
-                            self.timeline.begin(at:engine.offset)
-                            if mode == .copy {self.processingDetail += PacketCopyResume.adjustment(target:start,actual:engine.offset)}
-                        }
-                        self.lastGoodPosition = engine.offset; self.position = engine.offset
+                        if mode == .copy {self.processingDetail += PacketCopyResume.adjustment(target:start,actual:engine.offset)}
                         self.checkingStream = false; self.loading = false
                         self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady)
                         return
@@ -2410,6 +2513,8 @@ enum CastActionNotice: Equatable {
         do {
             let url = remoteManifest ?? urlOverride ?? prepared.directURL
             let hls = urlOverride != nil && nativeEngine?.progressiveCaptions != nil
+            // The decoder may start on a nearby keyframe. Use that origin
+            // for the receiver clock, never as a new seek or retry request.
             let loadOffset=urlOverride == nil ? 0:(nativeEngine?.offset ?? 0)
             let reservedID=remoteManifest == nil ? nil:reservedTextID
             let directURLs = reservedID==nil && (directCaptionReady || (selectedSubtitle == "none" && remoteManifest==nil)) ? standardCaptions.urls : [:]
@@ -2513,9 +2618,25 @@ enum CastActionNotice: Equatable {
             load.mediaInformation = info.build()
             if urlOverride != nil { load.startTime = 0 }
             else if preservePosition || lastGoodPosition > 0 { load.startTime = max(0, lastGoodPosition) }
-            if !deferredText {cancelStartupText()}
-            bufferingSince=nil
+            let bufferedText = urlOverride != nil && !hls && !captionIsIndependent && nativeSelection?.subtitle=="none"
+                && (selectedEmbeddedText || selectedSubtitle=="embedded")
+            let textMissing = bufferedText && registeredActiveID==nil
             subtitleSwitchFailed = false
+            if textMissing && (progressiveCaptionFailed || ownsFallbackText || (fallbackText != nil && selectedSubtitle=="embedded")) {
+                // A transport ACK is not a subtitle ACK. Do not retry a video
+                // LOAD just to install text that missed this registration.
+                let reason:CaptionStartupIssue = selectedSubtitle=="embedded" || extractedCaptionKey==selectedSubtitle
+                    ? .receiver : (retainedStartupIssue ?? .interrupted)
+                if selectedSubtitle=="embedded",!extractedCaptionKey.isEmpty {selectedSubtitle=extractedCaptionKey}
+                subtitleSwitchFailed=true
+                reportStartupIssue(reason)
+                PlaybackDiagnostics.record(.tracks,["phase":"copy_text_unavailable","kind":reason.rawValue])
+            } else if bufferedText,registeredActiveID != nil {
+                subtitleIssue=nil;subtitlePlaybackWarning=nil
+                PlaybackDiagnostics.record(.tracks,["phase":"copy_text_attached","tracks":"1"])
+            }
+            if !deferredText && !(hls && ownsFallbackText) {cancelStartupText()}
+            bufferingSince=nil
             loadPending = true
             loadStartPosition = urlOverride == nil ? max(0,lastGoodPosition) : loadOffset
             lastAppliedSubtitleDelay = subtitleDelay
@@ -2532,7 +2653,7 @@ enum CastActionNotice: Equatable {
             remoteConverted = remoteManifest != nil
             loadedSignature = signature
             loadedStreamGeneration = streamRequests.generation
-            loadedSubtitle = deferredText || retainingVideoOnly || (captionKind != nil && registeredActiveID == nil) ? "none" : selectedSubtitle
+            loadedSubtitle = deferredText || retainingVideoOnly || textMissing || (captionKind != nil && registeredActiveID == nil) ? "none" : selectedSubtitle
             loadedDirectCaptionURLs = urlOverride == nil ? registeredCaptions : [:]
             loadedDirectCaptionIdentity = urlOverride == nil ? standardCaptions.identity : ""
             loadedAudioKey=selectedAudio;loadedSourceInput=prepared.directURL
@@ -2542,6 +2663,16 @@ enum CastActionNotice: Equatable {
             samplePlaybackEnergy()
             playbackEnergy.addLoad()
             timeline.dispatchedLoad(now:Date.timeIntervalSinceReferenceDate)
+            pendingHLSError=nil
+            if hls,recovery.remoteRejected,recovery.attempts==1,loadedMediaSessionID==nil,
+               let session=castSession,let peer=castSession?.device.ipAddress,
+               let previous=client.mediaStatus?.mediaSessionID,previous>0 {
+                recovery.rememberHLS(stream:streamRequests.generation,choice:subtitleChoices.generation,
+                                     target:timeline.target,previous:previous)
+                pendingHLSError=PendingHLSError(source:sourceRequests.generation,stream:streamRequests.generation,
+                    choice:subtitleChoices.generation,session:ObjectIdentifier(session),
+                    client:ObjectIdentifier(client),peer:peer,previous:previous)
+            }
             let request = client.loadMedia(with:load.build())
             loadRequest = request; request.delegate = self
             if deferredText {reserveStartupText()}
@@ -2554,8 +2685,9 @@ enum CastActionNotice: Equatable {
             actionNotice = .tracks
         }
     }
-    private func clearLoadRequest() {
-        cancelStartupText()
+    private func clearLoadRequest(preservingText:Bool=false) {
+        if preservingText {retireTextForLocalRecovery()}
+        if !preservingText || !ownsFallbackText {cancelStartupText()}
         bufferingSince=nil
         loadTimeout?.cancel(); loadTimeout = nil; loadPending = false
         loading = false; loadAccepted = false; loadRequest = nil
@@ -2576,7 +2708,7 @@ enum CastActionNotice: Equatable {
             guard GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
                 self.castConnectionLost(); return
             }
-            self.clearLoadRequest()
+            self.clearLoadRequest(preservingText:true)
             if self.nativeEngine?.progressiveCaptions != nil,self.recoverPlayback(allowVideoConversion:false){return}
             if self.advanceAutoplaySource() || self.recoverPlayback(allowVideoConversion:false) { return }
             self.message = "La TV non ha avviato il video dopo l’adattamento automatico. La posizione è conservata."
@@ -3899,6 +4031,7 @@ enum CastActionNotice: Equatable {
         }
         if !alreadyPending,allowVideoConversion,localProcessing,localFallbackLevel < 2 { localFallbackLevel += 1 }
         if !localProcessing && forceLocalOnDirectFailure {
+            retireTextForLocalRecovery()
             forceLocalPlayback=true
             if remoteConverted {
                 if !transportOnly {recovery.rejectedRemote()}
@@ -3913,9 +4046,36 @@ enum CastActionNotice: Equatable {
         _ = resumePendingRecovery()
         return true
     }
+    // A refused HLS LOAD already resolved exactly this source packet.
+    // Carry it only through the immediate fallback, never across a seek,
+    // a confirmed session, or a track change. Do not shorten the existing
+    // preparation window for an outstanding subtitle read.
+    private func refusedHLSAnchor() -> PacketCopyResume? {
+        guard !hasLoaded,!playing,playWhenReady,!userSeeking,!seekIntent.pending,
+              !trackChangePending,!backgroundServiceStopped,localProcessing,
+              forceLocalPlayback,progressiveCaptionFailed,!conversionApproved,localFallbackLevel==0,
+              lastConfirmedPosition==nil,loadedMediaSessionID==nil,
+              let target=timeline.target,timeline.queuedTarget==nil,
+              startupTextTask==nil,embeddedCaptionTask==nil,subtitlePickTask==nil,selectedEmbeddedText,
+              let media=prepared,loadedSourceInput==media.directURL,nativeSelection?.input==media.directURL,
+              loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle,
+              loadedStreamGeneration==streamRequests.generation,nativeEngineGeneration==streamRequests.generation,
+              let engine=nativeEngine,engine.running,!engine.failed,engine.progressiveCaptions != nil,
+              let address=engine.streamURL,expectedContentID==address.absoluteString,
+              let anchor=engine.progressiveResume,anchor.offset==engine.offset,anchor.isNear(target),
+              let client,client===observedClient,let status=client.mediaStatus,
+              status.playerState == .idle,status.idleReason == .error,status.streamPosition==0,
+              status.mediaInformation==nil,
+              recovery.sameHLSRetry(source:sourceRequests.generation,id:media.downloadID,audio:selectedAudio,
+                  session:castSession,peer:castSession?.device.ipAddress,stream:streamRequests.generation,
+                  choice:subtitleChoices.generation,target:target,mediaSession:status.mediaSessionID)
+        else{return nil}
+        return anchor
+    }
     @discardableResult private func resumePendingRecovery() -> Bool {
         guard !awaitingQualityChoice,wantsPlayback,prepared != nil,client != nil,!rejoinStatus.pending,
               recovery.begin(connected:connected,blocked:checkingStream || loading || loadPending || subtitleRequest != nil) else { return false }
+        let retryAnchor=refusedHLSAnchor()
         playbackEnergy.addRecovery()
         transportRetries=recovery.attempts
         PlaybackDiagnostics.record(.recovery,["phase":"restart","attempt":String(recovery.attempts),"kind":timeline.target == nil && timeline.queuedTarget == nil ? "confirmed":"requested"])
@@ -3923,7 +4083,7 @@ enum CastActionNotice: Equatable {
         lastGoodPosition = timeline.consumeQueued() ?? timeline.target ?? lastConfirmedPosition ?? lastGoodPosition
         progress.reset()
         message = "Ripristino il flusso sulla TV…"
-        startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
+        startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady,recoveryAnchor:retryAnchor)
         return true
     }
     func setVolume(_ value: Double) { castSession?.setDeviceVolume(Float(min(1,max(0,value)))) }
@@ -3934,6 +4094,7 @@ enum CastActionNotice: Equatable {
         return ["phase":phase,"kind":kind,"request":String(request.requestID),"action":request == commandRequest ? commandAction:kind,"generation":String(streamRequests.generation.uuidString.prefix(8))]
     }
     func requestDidComplete(_ request: GCKRequest) {
+        if pendingHLSError?.acknowledge(request)==true {return}
         PlaybackDiagnostics.record(.load,requestFields(request,phase:"ack"))
         if request == intentCorrectionRequest { intentCorrectionRequest=nil;intentCorrection=nil;return }
         if request == subtitleRequest {
@@ -3968,7 +4129,7 @@ enum CastActionNotice: Equatable {
             if !GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() {
                 loadRequest = nil; castConnectionLost(); return
             }
-            clearLoadRequest()
+            clearLoadRequest(preservingText:true)
             if nativeEngine?.progressiveCaptions != nil,recoverPlayback(allowVideoConversion:false){return}
             if advanceAutoplaySource() || recoverPlayback(allowVideoConversion:false) { return }
             message = "Errore Cast \(error.code): il formato non è stato riprodotto dopo l’adattamento automatico."

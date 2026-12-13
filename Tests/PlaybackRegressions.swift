@@ -1,6 +1,96 @@
 import Foundation
 
 @main struct PlaybackRegressions {
+    static func checkDecoderOrigin() {
+        do {
+            let source=UUID(),stream=UUID(),choice=UUID(),session=NSObject()
+            var r=PlaybackRecoveryState()
+            func matches(_ requested:Double=2711.050,from origin:UUID=source,file:String="exact",
+                         on peer:NSObject=session,at host:String="192.0.2.1",with audio:String="vlc_1",
+                         generation:UUID=stream,choiceID:UUID=choice,mediaSession:Int=2)->Bool {
+                r.sameHLSRetry(source:origin,id:file,audio:audio,session:peer,peer:host,stream:generation,choice:choiceID,target:requested,mediaSession:mediaSession)
+            }
+            r.startedRemote(source:source,id:"exact",audio:"vlc_1",session:session,peer:"192.0.2.1")
+            r.rejectedRemote()
+            precondition(r.request() && r.begin(connected:true,blocked:false))
+            r.rememberHLS(stream:stream,choice:choice,target:2711.050,previous:1)
+            precondition(!matches())
+            precondition(r.request() && r.begin(connected:true,blocked:false))
+            precondition(matches() && !matches(2707.622) && !matches(2711.051))
+            precondition(!matches(mediaSession:1) && !matches(mediaSession:0))
+            precondition(!matches(from:UUID()) && !matches(file:"new"))
+            precondition(!matches(on:NSObject()) && !matches(at:"192.0.2.2"))
+            precondition(!matches(with:"vlc_2") && !matches(generation:UUID()) && !matches(choiceID:UUID()))
+            precondition(!r.request())
+            r.reset()
+            precondition(!matches())
+        }
+        for (requested,anchor) in [(9.112,8.008),(2711.050,2707.622),(80.981,76.001),(14.399,0.005)] {
+            var t=PlaybackTimeline()
+            t.begin(at:requested);t.dispatchedLoad(now:0)
+            precondition(!t.observe(anchor,ready:false,localAnchor:anchor))
+            precondition(t.target==requested)
+            for raw in [anchor,anchor+0.01,anchor+124,Double.nan] {
+                precondition(!t.observe(anchor+0.6,ready:true,localAnchor:anchor,requireMotion:true,
+                    freshPlayingLoad:(raw,21)))
+                precondition(t.target==requested)
+            }
+            precondition(!t.observe(anchor,ready:true,localAnchor:anchor,requireMotion:true))
+            precondition(!t.observe(anchor,ready:true,localAnchor:.nan))
+            precondition(!t.observe(anchor,ready:true,localAnchor:-1))
+            precondition(!t.observe(requested,ready:true,requireMotion:true))
+            precondition(t.target==requested)
+            precondition(t.observe(anchor+0.6,ready:true,localAnchor:anchor,requireMotion:true,
+                freshPlayingLoad:(anchor+0.6,21)))
+            precondition(t.target==nil)
+            t.begin(at:requested);t.dispatchedLoad(now:22)
+            precondition(t.observe(anchor,ready:true,localAnchor:anchor)) // A deliberate paused LOAD.
+            t.begin(at:requested);t.dispatchedLoad(now:23);t.queue(at:requested+10)
+            precondition(!t.observe(anchor,ready:false,localAnchor:anchor))
+            precondition(t.target==requested && t.consumeQueued()==requested+10)
+            t.reset()
+            precondition(t.target==nil && t.queuedTarget==nil)
+        }
+    }
+    static func checkDetachedHLSError() {
+        let session=NSObject(),client=NSObject()
+        let buffer=NSObject(),idle=NSObject(),fresh=NSObject(),request=NSObject()
+        func start()->PendingHLSError {
+            PendingHLSError(source:UUID(),stream:UUID(),choice:UUID(),session:ObjectIdentifier(session),
+                client:ObjectIdentifier(client),peer:"192.0.2.4",previous:1)
+        }
+        func ready()->PendingHLSError {
+            var s=start()
+            precondition(s.receive(buffer,id:2,ownedBuffering:true,detachedError:false) == .wait)
+            precondition(s.receive(idle,id:2,ownedBuffering:false,detachedError:true) == .query)
+            return s
+        }
+        var invalid=start()
+        precondition(invalid.receive(idle,id:2,ownedBuffering:false,detachedError:true) == .discard)
+        for id in [-1,0,1] {
+            var reused=start()
+            precondition(reused.receive(buffer,id:id,ownedBuffering:true,detachedError:false) == .discard)
+        }
+        for id in [0,1,3] {
+            var wrong=start()
+            precondition(wrong.receive(buffer,id:2,ownedBuffering:true,detachedError:false) == .wait)
+            precondition(wrong.receive(idle,id:id,ownedBuffering:false,detachedError:true) == .discard)
+        }
+        var early=ready()
+        precondition(early.receive(fresh,id:2,ownedBuffering:false,detachedError:true) == .discard)
+        for ackFirst in [false,true] {
+            var s=ready()
+            s.sent(request)
+            precondition(!s.acknowledge(NSObject()) && !s.confirmed(nil))
+            if ackFirst {precondition(s.acknowledge(request))}
+            precondition(s.receive(idle,id:2,ownedBuffering:false,detachedError:true) == .wait)
+            precondition(!s.confirmed(idle),"A replayed callback must not move the watchdog")
+            precondition(s.receive(fresh,id:2,ownedBuffering:false,detachedError:true) == .wait)
+            if !ackFirst {precondition(!s.confirmed(fresh));precondition(s.acknowledge(request))}
+            precondition(s.confirmed(fresh) && !s.confirmed(idle) && !s.confirmed(nil))
+            precondition(s.receive(buffer,id:2,ownedBuffering:true,detachedError:false) == .discard)
+        }
+    }
     static func checkOriginalVideo() {
         let a=RDTrack(key:"vlc_2",language:"it",label:"IT",codec:"aac",channels:2)
         let b=RDTrack(key:"vlc_3",language:"en",label:"EN",codec:"opus",channels:2)
@@ -122,6 +212,8 @@ import Foundation
         }}}
     }
     static func main() {
+        checkDetachedHLSError()
+        checkDecoderOrigin()
         precondition(SystemCastControl.toggle(for:"PLAYING")=="PAUSE")
         precondition(SystemCastControl.toggle(for:"BUFFERING")=="PAUSE")
         precondition(SystemCastControl.toggle(for:"PAUSED")=="PLAY")

@@ -210,6 +210,22 @@ struct PlaybackRecoveryState {
         // in the failing trace. Bound renewed validation as well as total time.
         initialRemote=(source,id,audio,ObjectIdentifier(session),peer,now)
     }
+    // Record a single prepared HLS load. An initial refusal does not change
+    // the source frame, but an observed clock, new intent or track does.
+    private var initialHLS:(stream:UUID,choice:UUID,target:Double,previous:Int)?
+    mutating func rememberHLS(stream:UUID,choice:UUID,target:Double?,previous:Int) {
+        guard remoteRejected,!pending,attempts==1,previous>0,let target,target.isFinite,target>0 else {
+            initialHLS=nil;return
+        }
+        initialHLS=(stream,choice,target,previous)
+    }
+    func sameHLSRetry(source:UUID,id:String?,audio:String,session:AnyObject?,peer:String?,
+                      stream:UUID,choice:UUID,target:Double,mediaSession:Int)->Bool {
+        guard remoteRejected,!pending,attempts==2,let first=initialHLS,
+              mediaSession>0,mediaSession != first.previous,
+              first.stream==stream,first.choice==choice,first.target==target else{return false}
+        return matches(source,id,audio,session,peer)
+    }
     mutating func rejectedRemote() {
         remoteRejected=initialRemote != nil && attempts==0
     }
@@ -306,6 +322,42 @@ struct CastRejoinStatus {
     }
 
     mutating func reset() { self = Self() }
+}
+
+/// A receiver can drop mediaInformation on a terminal error. Never identify
+/// a movie by mediaSessionID alone: arm on a *new*, owned BUFFERING after LOAD
+/// ACK. Require both a distinct status callback after GET_STATUS and the
+/// completion of that exact query. Repeated SDK objects are not evidence.
+struct PendingHLSError {
+    let token=UUID()
+    let source:UUID, stream:UUID, choice:UUID
+    let session:ObjectIdentifier, client:ObjectIdentifier, peer:String
+    let previous:Int
+    private(set) var buffering:Int?
+    private(set) var first:AnyObject?
+    private(set) var request:AnyObject?
+    private(set) var reply:AnyObject?
+    private(set) var acknowledged=false
+    enum Action { case wait, query, discard }
+    mutating func receive(_ status:AnyObject, id:Int, ownedBuffering:Bool, detachedError:Bool) -> Action {
+        guard id>0,id != previous else{return .discard}
+        if ownedBuffering,first==nil,buffering==nil || buffering==id {
+            buffering=id;return .wait
+        }
+        guard detachedError,buffering==id else{return .discard}
+        guard let first else{first=status;return .query}
+        if status === first {return reply==nil ? .wait:.discard}
+        guard request != nil else{return .discard}
+        reply=status;return .wait
+    }
+    mutating func sent(_ query:AnyObject) {request=query}
+    mutating func acknowledge(_ query:AnyObject)->Bool {
+        guard request===query else{return false}
+        acknowledged=true;return true
+    }
+    func confirmed(_ status:AnyObject?)->Bool {
+        acknowledged && status != nil && reply===status
+    }
 }
 
 enum PlaybackCompletion {
@@ -408,18 +460,23 @@ struct PlaybackTimeline {
         return true
     }
 
-    mutating func observe(_ value: Double, ready: Bool,
+    mutating func observe(_ value: Double, ready: Bool, localAnchor: Double? = nil,
+                          requireMotion: Bool = false,
                           freshPlayingLoad: (reported:Double,now:TimeInterval)? = nil) -> Bool {
         guard ready, value.isFinite, value >= 0 else { return false }
-        if let target,abs(value-target) > 3 {
+        // Confirm a local LOAD relative to its actual decoder origin. Keep
+        // target untouched until success, including across failed retries.
+        if let anchor = localAnchor, !anchor.isFinite || anchor < 0 { return false }
+        if requireMotion && localAnchor == nil { return false }
+        if let expected = localAnchor ?? target, requireMotion || abs(value-expected) > 3 {
             // A TV can keep playing while iOS suspends the sender. Only a
             // fresh, owned, accepted PLAYING load may exceed the normal seek
             // tolerance. Approximate time alone is never confirmation.
             guard let sample=freshPlayingLoad,let loadSentAt,
                   sample.now.isFinite,sample.now>=loadSentAt,sample.reported.isFinite,
-                  sample.reported >= target+0.25, value > target,
+                  sample.reported >= expected+0.25, value > expected,
                   abs(value-sample.reported) <= 3,
-                  sample.reported-target <= sample.now-loadSentAt+3 else { return false }
+                  sample.reported-expected <= sample.now-loadSentAt+3 else { return false }
         }
         cancelActive()
         return true
