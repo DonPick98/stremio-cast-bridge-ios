@@ -732,6 +732,74 @@ enum CastActionNotice: Equatable {
         return .init(source:sourceRequests.generation,stream:streamRequests.generation,choice:subtitleChoices.generation,
                      session:ObjectIdentifier(session),manifest:url,audio:selectedAudio,subtitle:selectedSubtitle)
     }
+    // Keep a speculative text EDIT isolated from movie and ordinary text
+    // requests. A late/lost result must never hold up play, seek or recovery.
+    private struct StartupPrimer {
+        let load:GCKRequest
+        let client:ObjectIdentifier
+        let previous:Int?
+        var acknowledged=false
+        var command:GCKRequest?
+        var receiver:Int?
+        var outcome:Bool?
+        var expired=false
+    }
+    private var startupPrimer:StartupPrimer?
+    private var primerWatch:Task<Void,Never>?
+    private func retirePrimer() {
+        primerWatch?.cancel();primerWatch=nil
+        startupPrimer=nil
+    }
+    private func registeredForStartup(_ status:GCKMediaStatus)->Bool {
+        guard let doc=startupDocument,doc.key.delay==subtitleDelay,doc.key.scale==subtitleTimeScale,
+              doc.key.registered(doc.id,urls:remoteSlots.urls,loaded:loadedDirectCaptionURLs)==doc.id,
+              remoteSlots.id(doc.key,peer:castSession?.device.ipAddress)==doc.id,
+              let url=loadedDirectCaptionURLs[doc.id],let info=status.mediaInformation,let expected=expectedContentID else{return false}
+        let ids:[String?]=[info.contentURL?.absoluteString,info.contentID]
+        let origin=ids.compactMap{$0}.filter{!$0.isEmpty}
+        guard !origin.isEmpty,origin.allSatisfy({$0==expected}) else{return false}
+        let tracks:[GCKMediaTrack]?=info.mediaTracks
+        let matching=(tracks ?? []).filter{$0.identifier==doc.id}
+        guard matching.count==1,let track=matching.first,track.type == .text else{return false}
+        return track.contentIdentifier==url.absoluteString
+    }
+    // A real, post-ACK buffer status is sufficient to activate an already
+    // bound sidecar. It is not evidence that the video (or text) is playing.
+    private func primeStartupText(_ transport:GCKRemoteMediaClient,_ status:GCKMediaStatus?) {
+        guard let primer=startupPrimer,primer.acknowledged,primer.command==nil,
+              client===transport,observedClient===transport,primer.client==ObjectIdentifier(transport),
+              let status,status===transport.mediaStatus,status.playerState == .buffering,
+              status.mediaSessionID>0,status.mediaSessionID != primer.previous,status.activeTrackIDs?.isEmpty==true,
+              let state=startupText,startupContext==state.context,let doc=startupDocument,
+              connected,loadPending,loadAccepted,!hasLoaded,playWhenReady,!rejoinStatus.pending,
+              wantsPlayback,!backgroundServiceStopped,
+              !remotePreparing,!checkingStream,!trackChangePending,!userSeeking,!localProcessing,
+              commandRequest==nil,intentCorrectionRequest==nil,seekDispatchTask==nil,timeline.queuedTarget==nil,
+              subtitleRequest==nil,subtitlePickTask==nil,startupTextTask==nil,
+              loadedSubtitle=="none",activeTextID==nil,ownsCurrentMedia,registeredForStartup(status) else{return}
+        let request=transport.setActiveTrackIDs([NSNumber(value:doc.id)])
+        startupPrimer?.receiver=status.mediaSessionID
+        startupPrimer?.command=request
+        request.delegate=self
+        PlaybackDiagnostics.record(.tracks,["phase":"remote_text_preroll"])
+    }
+    private func finishPrimedText(_ request:GCKRequest,accepted:Bool)->Bool {
+        guard let primer=startupPrimer,primer.command===request else{return false}
+        guard primer.outcome==nil else{return true}
+        startupPrimer?.outcome=accepted
+        PlaybackDiagnostics.record(.tracks,["phase":"remote_text_preroll_ack","result":accepted ? "yes":"no"])
+        if hasLoaded && !loadPending {applyStartupTextIfReady()}
+        return true
+    }
+    private func waitForPrimedID(_ request:GCKRequest) {
+        guard primerWatch==nil else{return}
+        primerWatch=Task { [weak self] in
+            do {try await Task.sleep(nanoseconds:1_500_000_000)} catch {return}
+            guard let self,!Task.isCancelled,self.startupPrimer?.command===request else{return}
+            self.startupPrimer?.expired=true
+            self.applyStartupTextIfReady()
+        }
+    }
     private func reserveStartupText() {
         guard let context=startupContext else{failStartupText(index:false);return}
         startupText=RemoteTextStartup(context:context)
@@ -741,6 +809,7 @@ enum CastActionNotice: Equatable {
     }
     private func retireTextForLocalRecovery() {
         guard let state=startupText,startupContext==state.context else{return}
+        retirePrimer()
         fallbackText=(state.context,startupDocument?.text)
         startupText=nil;subtitleDownloadBusy=false
     }
@@ -750,6 +819,12 @@ enum CastActionNotice: Equatable {
             && ObjectIdentifier(session)==context.session && selectedAudio==context.audio && selectedSubtitle==context.subtitle
     }
     private func cancelStartupText() {
+        if startupPrimer?.command != nil,loadedSubtitle=="none" {
+            // A user switching to Off must issue a real disable even if the
+            // receiver has not acknowledged the in-flight EDIT yet.
+            loadedSubtitle=nil
+        }
+        retirePrimer()
         fallbackText=nil
         guard startupText != nil || preparingTextID != nil else{return}
         startupOpening?.cancel();startupOpening=nil
@@ -774,7 +849,10 @@ enum CastActionNotice: Equatable {
             || seekDispatchTask != nil || timeline.target != nil || timeline.queuedTarget != nil
             || subtitleRequest != nil || bufferingSince != nil || startupTextTask != nil
         let currentIDs:[NSNumber]?=status?.activeTrackIDs
-        let active=loadedSubtitle != "none" || activeTextID != nil || (ready && currentIDs?.isEmpty==false)
+        let chosenID=startupDocument.map{[NSNumber(value:$0.id)]}
+        let primed=startupPrimer?.command != nil
+        let reported=primed && chosenID != nil && currentIDs==chosenID
+        let active=loadedSubtitle != "none" || activeTextID != nil || (ready && currentIDs?.isEmpty==false && !reported)
         let decision=state.decision(current:startupContext,sessionID:status?.mediaSessionID,
                                     ownsMedia:ownsCurrentMedia,ready:ready,busy:busy,trackAlreadyActive:active)
         startupText=state
@@ -792,9 +870,33 @@ enum CastActionNotice: Equatable {
               remoteSlots.id(document.key,peer:castSession?.device.ipAddress)==document.id else {
             failStartupText(index:false);return
         }
+        if let primer=startupPrimer,let command=primer.command {
+            guard let status,let client,primer.client==ObjectIdentifier(client),
+                  status.mediaSessionID==primer.receiver,registeredForStartup(status) else {
+                failStartupText(index:false);return
+            }
+            if !reported {
+                // Retry the ordinary EDIT once only after an explicit rejection.
+                // No speculative second request on a missing ACK or stale clock.
+                if primer.outcome != false {
+                    if primer.expired {failStartupText(index:false)}
+                    else {waitForPrimedID(command)}
+                    return
+                }
+                guard currentIDs?.isEmpty==true else{failStartupText(index:false);return}
+            }
+        }
         cancelStartupText()
         extractedCaptionText=document.text;extractedCaptionKey=state.context.subtitle;extractedCaptionLanguage=document.language
         selectedSubtitle="embedded"
+        if reported {
+            loadedSubtitle="embedded";activeTextID=document.id
+            lastAppliedSubtitleDelay=subtitleDelay;lastAppliedSubtitleScale=subtitleTimeScale
+            subtitleIssue=nil;subtitlePlaybackWarning=nil
+            verifyRemoteText()
+            PlaybackDiagnostics.record(.tracks,["phase":"remote_text_no_reload","kind":"preroll"])
+            return
+        }
         guard fastTextID(delay:subtitleDelay)==document.id,applyLoadedSubtitleTrack() else {
             remoteTextFailure();return
         }
@@ -822,7 +924,9 @@ enum CastActionNotice: Equatable {
             await self.remoteSlots.open(peer:peer,localIP:address)
         }
         startupOpening=opening
-        startupTextTask=Task(priority:.utility) { [weak self] in
+        // This bounded, selected track has a first-frame deadline. Keep
+        // utility priority for background extraction, not visible captions.
+        startupTextTask=Task(priority:.userInitiated) { [weak self] in
             guard let self,!Task.isCancelled,self.preparingTextID==id else{return}
             @MainActor func current()->Bool {
                 guard !Task.isCancelled,self.preparingTextID==id,self.startupSourceMatches,self.selectedSubtitle==track.key,
@@ -1333,6 +1437,7 @@ enum CastActionNotice: Equatable {
             mediaStatus?.playerState==client.mediaStatus?.playerState && mediaStatus?.streamPosition==client.mediaStatus?.streamPosition
         updateStatus(fresh:mediaStatus != nil,freshClock:sameSample)
         observeHLSError(client,mediaStatus)
+        primeStartupText(client,mediaStatus)
     }
     private func checkingHLSError(_ check:PendingHLSError,client:GCKRemoteMediaClient)->Bool {
         guard let session=castSession,check.session==ObjectIdentifier(session),
@@ -2673,9 +2778,15 @@ enum CastActionNotice: Equatable {
                     choice:subtitleChoices.generation,session:ObjectIdentifier(session),
                     client:ObjectIdentifier(client),peer:peer,previous:previous)
             }
+            let previousSession=client.mediaStatus?.mediaSessionID
             let request = client.loadMedia(with:load.build())
             loadRequest = request; request.delegate = self
-            if deferredText {reserveStartupText()}
+            if deferredText {
+                reserveStartupText()
+                if startupText != nil {
+                    startupPrimer=StartupPrimer(load:request,client:ObjectIdentifier(client),previous:previousSession)
+                }
+            }
             message = "Invio il video al Chromecast…"
             updateActivity(status: "Caricamento")
             armLoadTimeout()
@@ -4095,6 +4206,8 @@ enum CastActionNotice: Equatable {
     }
     func requestDidComplete(_ request: GCKRequest) {
         if pendingHLSError?.acknowledge(request)==true {return}
+        if finishPrimedText(request,accepted:true) {return}
+        if loadRequest===request,startupPrimer?.load===request {startupPrimer?.acknowledged=true}
         PlaybackDiagnostics.record(.load,requestFields(request,phase:"ack"))
         if request == intentCorrectionRequest { intentCorrectionRequest=nil;intentCorrection=nil;return }
         if request == subtitleRequest {
@@ -4117,6 +4230,7 @@ enum CastActionNotice: Equatable {
         if request == loadRequest { standardCaptions.acknowledge();loadAccepted = true; message = "Attendo l’avvio sulla TV…"; loadRequest = nil }
     }
     func request(_ request: GCKRequest, didFailWithError error: GCKError) {
+        if finishPrimedText(request,accepted:false) {return}
         var fields=requestFields(request,phase:"cast_request");fields["code"]=String(error.code)
         PlaybackDiagnostics.record(.error,fields)
         if request == intentCorrectionRequest { intentCorrectionRequest=nil;intentCorrection=nil;playbackIntent.reset();return }
@@ -4137,6 +4251,7 @@ enum CastActionNotice: Equatable {
         }
     }
     func request(_ request: GCKRequest, didAbortWith abortReason: GCKRequestAbortReason) {
+        if finishPrimedText(request,accepted:false) {return}
         var fields=requestFields(request,phase:"cast_abort");fields["code"]=String(abortReason.rawValue)
         PlaybackDiagnostics.record(.command,fields)
         if request == intentCorrectionRequest { intentCorrectionRequest=nil;intentCorrection=nil;playbackIntent.reset();return }
