@@ -1,0 +1,35 @@
+PODS:
+  - CastFFmpegKit (0.11.2)
+  - google-cast-sdk (4.8.6):
+    - GTMSessionFetcher
+  - GTMSessionFetcher (5.3.1):
+    - GTMSessionFetcher/Full (= 5.3.1)
+  - GTMSessionFetcher/Core (5.3.1)
+  - GTMSessionFetcher/Full (5.3.1):
+    - GTMSessionFetcher/Core
+  - MobileVLCKit (3.7.5)
+
+DEPENDENCIES:
+  - CastFFmpegKit (from `ThirdParty/CastFFmpegKit.podspec`)
+  - google-cast-sdk (= 4.8.6)
+  - MobileVLCKit (= 3.7.5)
+
+SPEC REPOS:
+  trunk:
+    - google-cast-sdk
+    - GTMSessionFetcher
+    - MobileVLCKit
+
+EXTERNAL SOURCES:
+  CastFFmpegKit:
+    :podspec: ThirdParty/CastFFmpegKit.podspec
+
+SPEC CHECKSUMS:
+  CastFFmpegKit: c63ad8c07cc9527ddef449d522c1c489472d8b34
+  google-cast-sdk: e90a401e59b477644157fa782359b31b24448c9f
+  GTMSessionFetcher: a6d2b2aa203485893d4511ff64642dc811f7c09f
+  MobileVLCKit: 9fb4475cd820b2d271ac394d5d7ba18c525332ab
+
+PODFILE CHECKSUM: 3e161ab57530767bd00260be7cf8220f96386b00
+
+COCOAPODS: 1.17.0

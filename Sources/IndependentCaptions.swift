@@ -9,12 +9,30 @@ enum ReceiverConfiguration {
         return value.range(of:"^[A-F0-9]{8}$",options:.regularExpression) != nil ? value:kGCKDefaultMediaReceiverApplicationID
     }
 #if CAST_AUTONOMOUS_PREVIEW
+    // BEGIN PREVIEW SIGNER METADATA (also tested standalone in macOS CI)
+    static func previewSigningIdentity(name:String?, original:Any?, urlTypes:Any?) -> Bool {
+        let base = "app.example.castbridge.preview"
+        guard let name else { return false }
+        if name == base, urlTypes == nil, original == nil { return true }
+        let prefix = base + "."
+        guard (original as? String) == base, name.hasPrefix(prefix) else { return false }
+        let team = name.dropFirst(prefix.count)
+        guard team.range(of:"^[A-Z0-9]{10}$",options:.regularExpression) != nil else { return false }
+        if urlTypes == nil { return true }
+        guard let entries = urlTypes as? [[String:Any]], entries.count == 1, let route = entries.first,
+              Set(route.keys) == Set(["CFBundleTypeRole","CFBundleURLName","CFBundleURLSchemes"])
+        else { return false }
+        return (route["CFBundleTypeRole"] as? String) == "Editor" &&
+               (route["CFBundleURLName"] as? String) == base &&
+               (route["CFBundleURLSchemes"] as? [String]) == ["altstore-" + base]
+    }
+    // END PREVIEW SIGNER METADATA
     static var independent:Bool {
         let bundle = Bundle.main
         guard bundle.object(forInfoDictionaryKey:"CastBridgeCanonicalBundleID") == nil,
-              bundle.object(forInfoDictionaryKey:"CFBundleURLTypes") == nil,
-              let name = bundle.bundleIdentifier,
-              name == "app.example.castbridge.preview" || name.hasPrefix("app.example.castbridge.preview.")
+              previewSigningIdentity(name:bundle.bundleIdentifier,
+                                     original:bundle.object(forInfoDictionaryKey:"ALTBundleIdentifier"),
+                                     urlTypes:bundle.object(forInfoDictionaryKey:"CFBundleURLTypes"))
         else { return false }
         return applicationID != "00000000" && applicationID != kGCKDefaultMediaReceiverApplicationID
     }

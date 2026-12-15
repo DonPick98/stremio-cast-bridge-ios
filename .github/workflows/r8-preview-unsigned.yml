@@ -1,15 +1,15 @@
-name: R8 preview unsigned iPhoneOS
+name: R8 active preview iPhoneOS (sealed artifact)
 on:
   push:
-    branches: [test/r8-preview-unsigned]
+    branches: [test/r8-preview-active]
 permissions:
   contents: read
 concurrency:
-  group: r8-preview-unsigned
+  group: r8-preview-active
   cancel-in-progress: false
 jobs:
   package:
-    if: github.event_name == 'push' && github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/r8-preview-unsigned'
+    if: github.event_name == 'push' && github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/r8-preview-active'
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -23,9 +23,32 @@ jobs:
           test "$(uname -m)" = arm64
           xcodebuild -version
           test "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 18
-          pod install --repo-update --silent
+          python3 -B - "$RUNNER_TEMP/preview-signing-check.swift" <<'PY'
+          import pathlib,re,sys
+          text=pathlib.Path("Sources/IndependentCaptions.swift").read_text()
+          match=re.search(r"// BEGIN PREVIEW SIGNER METADATA[^\n]*\n(.*?)// END PREVIEW SIGNER METADATA",text,re.S)
+          assert match is not None
+          tests="""
+          let base = "app.example.castbridge.preview"
+          let signed = base + ".ABC123DEF4"
+          let types: [[String:Any]] = [["CFBundleTypeRole":"Editor","CFBundleURLName":base,"CFBundleURLSchemes":["altstore-"+base]]]
+          precondition(Guard.previewSigningIdentity(name:base, original:nil, urlTypes:nil))
+          precondition(Guard.previewSigningIdentity(name:signed, original:base, urlTypes:types))
+          precondition(Guard.previewSigningIdentity(name:signed, original:base, urlTypes:nil))
+          precondition(!Guard.previewSigningIdentity(name:signed, original:nil, urlTypes:types))
+          precondition(!Guard.previewSigningIdentity(name:"app.example.castbridge.ABC123DEF4", original:base, urlTypes:types))
+          precondition(!Guard.previewSigningIdentity(name:base+".ANYTHING", original:base, urlTypes:types))
+          precondition(!Guard.previewSigningIdentity(name:signed, original:base, urlTypes:types+types))
+          precondition(!Guard.previewSigningIdentity(name:signed, original:base, urlTypes:[["CFBundleTypeRole":"Editor","CFBundleURLName":base,"CFBundleURLSchemes":["StremioCast"]]]))
+          precondition(!Guard.previewSigningIdentity(name:base, original:base, urlTypes:types))
+          """
+          pathlib.Path(sys.argv[1]).write_text("import Foundation\nenum Guard {\n"+match[1]+"\n}\n"+tests)
+          PY
+          swift "$RUNNER_TEMP/preview-signing-check.swift"
+          printf '%s  %s\n' 77feda2a81b0e7a517a0f21426212f6475b3add5cda13462ef399e03f3da4dba Podfile.lock | shasum -a 256 -c
+          CAST_ENGINE_ASS_TEST=0 pod install --deployment --silent
           cmp Podfile.lock Pods/Manifest.lock
-          if ! xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -jobs 2 -derivedDataPath "$RUNNER_TEMP/r8" CAST_BUILD_VARIANT=PREVIEW CAST_PREVIEW_FLAG= CAST_ENGINE_VALIDATION= CAST_PREVIEW_RECEIVER_APP_ID=00000000 SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$RUNNER_TEMP/r8-build.log" 2>&1; then
+          if ! xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -jobs 2 -derivedDataPath "$RUNNER_TEMP/r8" CAST_BUILD_VARIANT=PREVIEW CAST_PREVIEW_FLAG= CAST_ENGINE_VALIDATION= CAST_PREVIEW_RECEIVER_APP_ID=89E610E0 SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$RUNNER_TEMP/r8-build.log" 2>&1; then
             grep -E 'error:|failed:|BUILD FAILED' "$RUNNER_TEMP/r8-build.log" | head -60 || :
             exit 1
           fi
@@ -47,27 +70,56 @@ jobs:
               assert not any((target/p).exists() for p in ("embedded.mobileprovision","_CodeSignature"))
               executable = target/plist["CFBundleExecutable"]
               assert "arm64" in subprocess.check_output(["xcrun","lipo","-archs",executable],text=True).split()
-              assert "platform IOS" in subprocess.check_output(["xcrun","vtool","-show-build",executable],text=True)
+              assert any(line.split()==["platform","IOS"] for line in subprocess.check_output(["xcrun","vtool","-show-build",executable],text=True).splitlines())
               binary = executable.read_bytes()
               assert b"CAST_ENGINE_SELFTEST" not in binary and b"CAST_QA_CASE" not in binary
           plist = plistlib.loads((app/"Info.plist").read_bytes())
-          assert plist["CastBridgeReceiverAppID"] == "00000000"
+          assert plist["CastBridgeReceiverAppID"] == "89E610E0"
+          assert plist["NSBonjourServices"] == ["_googlecast._tcp","_89E610E0._googlecast._tcp"]
           for resource in ("Frameworks/ffmpegkit.framework/ffmpegkit","Assets.car","LGPL-2.1.txt","LGPL-3.0.txt","GPL-3.0.txt"):
               assert (app/resource).is_file()
           PY
           mkdir -p "$RUNNER_TEMP/package/Payload"
           ditto "$APP" "$RUNNER_TEMP/package/Payload/CastRemote.app"
           cd "$RUNNER_TEMP/package"
-          zip -qry "$GITHUB_WORKSPACE/CastBridge-R8-preview-unsigned.ipa" Payload
-          cd "$GITHUB_WORKSPACE"
-          unzip -tq CastBridge-R8-preview-unsigned.ipa
-          shasum -a 256 CastBridge-R8-preview-unsigned.ipa | tee CastBridge-R8-preview-unsigned.sha256
+          zip -qry "$RUNNER_TEMP/CastBridge-R8-active-unsigned.ipa" Payload
+          cd "$RUNNER_TEMP"
+          unzip -tq CastBridge-R8-active-unsigned.ipa
+          mkdir -m 700 "$RUNNER_TEMP/r8-sealed"
+          node --input-type=commonjs - "$RUNNER_TEMP" <<'NODE'
+          const fs=require('node:fs'), path=require('node:path'), c=require('node:crypto');
+          const root=process.argv[2], out=path.join(root,'r8-sealed');
+          const recipient=[
+            "-----BEGIN PUBLIC KEY-----",
+            "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuE97ErswqylVO6TVBHrG",
+            "eKdIJmyJw4YLbuZZee9ytpog86QF+Hh8BIAe3jFlYYZiUD+KOClEoamKejafCuea",
+            "/3GxKS6V8Lb/uhTKWRb8JkIWeGgXV7hGecWw1DbxcLc6MtqIjjGo/3/mhLbAZzKU",
+            "eaVCvJ8ClIlcpiiX0a05zyH21m6SZ8/8RNWPqpwr/r9DJRKNKCm4OIVmcCGwiSH7",
+            "iELoLKouJtDg9MNs6ZAqJiotZTcLPczqwPRoxGNbR69h6gW1z+J2Zkif46w9/qcr",
+            "klbGF6R2sqyiURS9U8ksJV4h2vsHDIO1JeyGHBIL6en8LHbXPVv+zihVCTVZZ1sW",
+            "LbN459HFFALhf1Y9TPF5w+0F/v7496sojsFZoDKmhEIaLsaO8FVbTwDFPOjftmlr",
+            "jjbJvZ0kts0n7ry0hR73L/oLUAtyzamxg7qp5wSJlcmHj2VGrQIM9wqgLkH4o/R+",
+            "TtxgvWrrH+m9AZEDUzoP/mz1Z/bdeokpG5aq5hKYjRbjAgMBAAE=",
+            "-----END PUBLIC KEY-----",
+          ].join('\n');
+          const pub=c.createPublicKey(recipient);
+          if(pub.asymmetricKeyType!=='rsa'||pub.asymmetricKeyDetails.modulusLength!==3072)throw Error('recipient');
+          const ipa=fs.readFileSync(path.join(root,'CastBridge-R8-active-unsigned.ipa'));
+          const dek=c.randomBytes(32), iv=c.randomBytes(12);
+          const wrapped=c.publicEncrypt({key:pub,oaepHash:'sha256',padding:c.constants.RSA_PKCS1_OAEP_PADDING},dek);
+          if(wrapped.length!==384)throw Error('envelope');
+          const prefix=Buffer.concat([Buffer.from('R8E1'),wrapped,iv]);
+          const enc=c.createCipheriv('aes-256-gcm',dek,iv); enc.setAAD(prefix);
+          const cipher=Buffer.concat([enc.update(ipa),enc.final()]);
+          fs.writeFileSync(path.join(out,'CastBridge-R8-active-unsigned.r8e'),Buffer.concat([prefix,enc.getAuthTag(),cipher]),{flag:'wx',mode:0o600});
+          fs.writeFileSync(path.join(out,'plaintext-sha256.txt'),c.createHash('sha256').update(ipa).digest('hex')+'\n',{flag:'wx'});
+          fs.unlinkSync(path.join(root,'CastBridge-R8-active-unsigned.ipa'));
+          NODE
       - uses: actions/upload-artifact@v7
         with:
-          name: CastBridge-R8-preview-unsigned
+          name: CastBridge-R8-active-sealed
           path: |
-            CastBridge-R8-preview-unsigned.ipa
-            CastBridge-R8-preview-unsigned.sha256
-            Podfile.lock
+            ${{ runner.temp }}/r8-sealed/CastBridge-R8-active-unsigned.r8e
+            ${{ runner.temp }}/r8-sealed/plaintext-sha256.txt
           if-no-files-found: error
           retention-days: 1
