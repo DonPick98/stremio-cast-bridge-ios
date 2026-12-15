@@ -8,7 +8,19 @@ enum ReceiverConfiguration {
         let value=(Bundle.main.object(forInfoDictionaryKey:"CastBridgeReceiverAppID") as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
         return value.range(of:"^[A-F0-9]{8}$",options:.regularExpression) != nil ? value:kGCKDefaultMediaReceiverApplicationID
     }
+#if CAST_AUTONOMOUS_PREVIEW
+    static var independent:Bool {
+        let bundle = Bundle.main
+        guard bundle.object(forInfoDictionaryKey:"CastBridgeCanonicalBundleID") == nil,
+              bundle.object(forInfoDictionaryKey:"CFBundleURLTypes") == nil,
+              let name = bundle.bundleIdentifier,
+              name == "app.example.castbridge.preview" || name.hasPrefix("app.example.castbridge.preview.")
+        else { return false }
+        return applicationID != "00000000" && applicationID != kGCKDefaultMediaReceiverApplicationID
+    }
+#else
     static var independent:Bool{applicationID != kGCKDefaultMediaReceiverApplicationID}
+#endif
     static var preserveASS:Bool{UserDefaults.standard.bool(forKey:"cast.subtitle.originalASS")}
 }
 

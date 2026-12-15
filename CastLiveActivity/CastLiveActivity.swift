@@ -7,10 +7,12 @@ import AppIntents
 struct CastBridgeWidgets: WidgetBundle {
     var body: some Widget {
         CastLiveActivity()
+#if !CAST_AUTONOMOUS_PREVIEW
         if #available(iOS 18.0, *) {
             CastPlayControl()
             CastStopControl()
         }
+#endif
     }
 }
 
@@ -48,6 +50,17 @@ struct CastLiveActivity: Widget {
                 Text(isStale(context) ? "Ultimo stato noto" : context.state.status).font(.subheadline)
                 timeline(context)
                 if #available(iOS 17.0, *) {
+#if CAST_AUTONOMOUS_PREVIEW
+                    HStack {
+                        Button(intent: CB2ControlIntent("back",on:context.state.previewDelivery)) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"gobackward") }
+                        Spacer()
+                        Button(intent: CB2ControlIntent("toggle",on:context.state.previewDelivery)) { Image(systemName: context.state.playing ? "pause.fill" : "play.fill") }
+                        Spacer()
+                        Button(intent: CB2ControlIntent("forward",on:context.state.previewDelivery)) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"goforward") }
+                        Spacer()
+                        Button(intent:CB2ControlIntent("stop",on:context.state.previewDelivery)) { Image(systemName:"stop.fill") }.accessibilityLabel("Interrompi trasmissione")
+                    }.buttonStyle(.plain)
+#else
                     HStack {
                         Button(intent: CastBackIntent()) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"gobackward") }
                         Spacer()
@@ -57,10 +70,13 @@ struct CastLiveActivity: Widget {
                         Spacer()
                         Button(intent:CastStopIntent()) { Image(systemName:"stop.fill") }.accessibilityLabel("Interrompi trasmissione")
                     }.buttonStyle(.plain)
+#endif
                 }
 
             }.padding()
+#if !CAST_AUTONOMOUS_PREVIEW
              .widgetURL(URL(string: "stremiocast://controls"))
+#endif
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { Image(systemName: "tv") }
@@ -70,6 +86,17 @@ struct CastLiveActivity: Widget {
                         Text(isStale(context) ? "Ultima posizione nota" : context.state.status).font(.caption)
                         timeline(context)
                         if #available(iOS 17.0, *) {
+#if CAST_AUTONOMOUS_PREVIEW
+                            HStack {
+                                Button(intent:CB2ControlIntent("back",on:context.state.previewDelivery)) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"gobackward") }
+                                Spacer()
+                                Button(intent:CB2ControlIntent("toggle",on:context.state.previewDelivery)) { Image(systemName:context.state.playing ? "pause.fill" : "play.fill") }
+                                Spacer()
+                                Button(intent:CB2ControlIntent("forward",on:context.state.previewDelivery)) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"goforward") }
+                                Spacer()
+                                Button(intent:CB2ControlIntent("stop",on:context.state.previewDelivery)) {Image(systemName:"stop.fill")}.accessibilityLabel("Interrompi trasmissione")
+                            }.buttonStyle(.plain)
+#else
                             HStack {
                                 Button(intent:CastBackIntent()) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"gobackward") }
                                 Spacer()
@@ -79,6 +106,7 @@ struct CastLiveActivity: Widget {
                                 Spacer()
                                 Button(intent:CastStopIntent()) {Image(systemName:"stop.fill")}.accessibilityLabel("Interrompi trasmissione")
                             }.buttonStyle(.plain)
+#endif
                         }
                     }
                 }

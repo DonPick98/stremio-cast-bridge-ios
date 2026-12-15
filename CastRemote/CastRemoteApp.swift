@@ -3,6 +3,9 @@ import GoogleCast
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+#if CAST_AUTONOMOUS_PREVIEW
+        guard ReceiverConfiguration.independent else { return true }
+#endif
         let criteria = GCKDiscoveryCriteria(applicationID: ReceiverConfiguration.applicationID)
         let options = GCKCastOptions(discoveryCriteria: criteria)
         options.suspendSessionsWhenBackgrounded = false
@@ -15,6 +18,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main struct CastRemoteApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+#if CAST_AUTONOMOUS_PREVIEW
+    var body: some Scene {
+        WindowGroup {
+            if ReceiverConfiguration.independent { CB2PreviewView() }
+            else { Text("Configura il ricevitore della prova privata prima di continuare.") }
+        }
+    }
+#else
     @StateObject private var controller = CastController()
     var body: some Scene {
         WindowGroup {
@@ -32,6 +43,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 }
         }
     }
+#endif
 }
 
 struct CastButton: UIViewRepresentable {

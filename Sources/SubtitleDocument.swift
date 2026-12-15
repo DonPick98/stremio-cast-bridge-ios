@@ -133,6 +133,11 @@ enum SubtitleDocument {
     /// Complete downloads/extractions must contain a usable cue. Windowed
     /// streaming documents may be empty and use CaptionDocument instead.
     private static func validated(_ text:String) throws -> String {
+        // Canonical WebVTT without cue identifiers: strict header, complete positive
+        // timestamps for every block, non-blank text, no nested timing arrows.
+        // Rich cues, Unicode-only payloads and any ambiguity take the unchanged
+        // general path below. The returned bytes are never rewritten here.
+        if WebVTTTimeline.PlainWindow(text,scale:1)?.verifiedPayload==true {return text}
         let blocks = text.components(separatedBy:"\n\n")
         guard let header = blocks.first?.components(separatedBy:"\n").first,
               header == "WEBVTT" || header.hasPrefix("WEBVTT ") || header.hasPrefix("WEBVTT\t"),

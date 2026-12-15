@@ -77,6 +77,52 @@ enum PlaybackReadiness {
     }
 }
 
+/// A network LOAD may surface PLAYING after its timer cleared loadPending.
+/// Retain only the outstanding request's identity and last *raw* receiver clock.
+/// A proposed fallback, an estimate or a delayed ACK is not progress.
+struct NetworkLoadWitness {
+    let source:UUID, stream:UUID, choice:UUID
+    let client:ObjectIdentifier, session:ObjectIdentifier?, peer:String?
+    let previous:Int?, start:Double, remote:URL?, downloadID:String?
+    private let sent:ContinuousClock.Instant
+    private(set) var receiver:Int?, floor:Double
+    private var ready:(raw:Double,playing:Bool)?
+    private(set) var expired=false
+    var acknowledged=false
+
+    init(source:UUID,stream:UUID,choice:UUID,client:AnyObject,session:AnyObject?,peer:String?,
+         previous:Int?,start:Double,remote:URL?,downloadID:String?,now:ContinuousClock.Instant = .now) {
+        self.source=source;self.stream=stream;self.choice=choice
+        self.client=ObjectIdentifier(client);self.session=session.map(ObjectIdentifier.init)
+        self.peer=peer;self.previous=previous;self.start=start;self.remote=remote
+        floor=start;sent=now;self.downloadID=downloadID
+    }
+    mutating func expire() {expired=true}
+    // Some receivers legitimately reuse an ID. Only reject reversion once
+    // this LOAD has actually announced a different session.
+    func ownsPending(id:Int,raw:Double,playing:Bool)->Bool {
+        guard let receiver else{return true}
+        return id==receiver && ready?.raw==raw && ready?.playing==playing
+    }
+    mutating func sample(id:Int,raw:Double,estimate:Double,playing:Bool,requestedPause:Bool,paused:Bool=false,
+                         now:ContinuousClock.Instant = .now)->Bool {
+        guard id>0,id != previous,receiver==nil || receiver==id,
+              start.isFinite,start>=0,raw.isFinite,raw>=0,now>=sent,
+              raw-start<=Double(sent.duration(to:now).components.seconds)+3 else{return false}
+        let known=receiver != nil
+        receiver=id
+        guard expired,known else {
+            ready=(playing || paused) ? (raw,playing):nil
+            floor=max(floor,raw)
+            return false
+        }
+        guard acknowledged,estimate.isFinite,estimate>=0,abs(estimate-raw)<=3 else{return false}
+        // A requested pause is a valid paused result, never proof of play.
+        if requestedPause {return !playing && abs(raw-start)<=3}
+        return playing && estimate>start && PlaybackReadiness.progressed(actual:raw,start:floor,paused:false)
+    }
+}
+
 /// The resume point belongs to the film/episode, independently of the file,
 /// quality, torrent, add-on or expiring download link selected for it.
 struct PlaybackContent: Equatable {

@@ -555,6 +555,42 @@ struct RDNativeResolver {
         let link = try await resolveTorrentLink(torrentHash:torrentHash,filename:filename,videoSize:videoSize,onProgress:onProgress)
         return try await prepare(directLink:link)
     }
+    // A successful explicit file selection can make the link usable
+    // immediately. Lend it ONE of the late status checks, not an extra
+    // retry loop. Leave large listings, custom waits and unrelated
+    // downloading/queued sources on their existing schedule.
+    struct SelectionPoll {
+        let selection:Int
+        let last:Int
+        let accepted:ContinuousClock.Instant
+
+        init?(status:String,files:Int,check:Int,limit:Int,delay:UInt64,now:ContinuousClock.Instant) {
+            guard status=="waiting_files_selection",(1...64).contains(files),
+                  delay==5_000_000_000,check>=0,limit-check>=4 else{return nil}
+            selection=check;last=limit-1;accepted=now
+        }
+        // A provisional read may hit a gateway while RD is committing the
+        // new selection. Never retry a rate limit, application error, or
+        // explicit Retry-After; the original check is the only second chance.
+        enum Deferred:Error {case gateway}
+        static func deferGateway(status:Int,code:Int?,retryAfter:String?,until:ContinuousClock.Instant?,now:ContinuousClock.Instant)->Bool {
+            guard let until,now<until,code==nil,retryAfter==nil else{return false}
+            return status==502 || status==503 || status==504
+        }
+        func due(check:Int,now:ContinuousClock.Instant,deadline:ContinuousClock.Instant)->ContinuousClock.Instant {
+            let when:ContinuousClock.Instant
+            switch check {
+            case selection+1: when=accepted.advanced(by:.milliseconds(500))
+            case selection+2: when=accepted.advanced(by:.seconds(5))
+            // The penultimate regular poll moved to the front. Preserve
+            // both the total request ceiling and the final readiness window.
+            case last: when=now.advanced(by:.seconds(10))
+            default: when=now.advanced(by:.seconds(5))
+            }
+            return min(deadline,max(now,when))
+        }
+    }
+
     func resolveTorrentLink(torrentHash: String, filename: String, videoSize: Int64? = nil,
                  onProgress: @escaping @Sendable (String,Int?) async -> Void = {_,_ in}) async throws -> URL {
         guard torrentHash.range(of: #"^[a-fA-F0-9]{40}$"#, options: .regularExpression) != nil,
@@ -571,15 +607,25 @@ struct RDNativeResolver {
         let infoPath = "torrents/info/\(id)"
         let wanted = basename(filename)
         guard !wanted.isEmpty else { throw RDResolverError.invalidFile }
-        var info: [String:Any] = [:], selectedOnce = false
-        let deadline = Date().addingTimeInterval(180)
+        var info: [String:Any] = [:]
+        var chosen:(id:Int,bytes:Int64?)?
+        let deadline = ContinuousClock.now.advanced(by:.seconds(180))
+        var selectedPoll:SelectionPoll?
         for check in 0..<maxPreparationChecks {
             try Task.checkCancellation()
             if check > 0 {
-                guard Date() < deadline else { break }
-                try await Task.sleep(nanoseconds:pollDelay)
+                let now=ContinuousClock.now
+                guard now < deadline else { break }
+                if let selectedPoll {
+                    let due=selectedPoll.due(check:check,now:now,deadline:deadline)
+                    try await Task.sleep(until:due,clock:.continuous)
+                } else {
+                    try await Task.sleep(nanoseconds:pollDelay)
+                }
             }
-            do { info = try await api(infoPath) }
+            let provisional=selectedPoll.flatMap { check==$0.selection+1 ? $0.accepted.advanced(by:.seconds(5)):nil }
+            do { info = try await api(infoPath,provisional:provisional) }
+            catch SelectionPoll.Deferred.gateway {continue}
             catch { await RDRequestGate.shared.forget(cacheKey); throw error }
             let status = info["status"] as? String ?? ""
             let rawProgress = (info["progress"] as? NSNumber)?.intValue
@@ -593,10 +639,19 @@ struct RDNativeResolver {
             var matches = files.filter { basename($0["path"] as? String ?? "") == wanted }
             if matches.count > 1, let videoSize { matches = matches.filter { ($0["bytes"] as? NSNumber)?.int64Value == videoSize } }
             guard matches.count == 1, let targetID = (matches[0]["id"] as? NSNumber)?.intValue, targetID > 0 else { throw RDResolverError.fileNotIdentified }
+            let bytes=(matches[0]["bytes"] as? NSNumber)?.int64Value
+            // A post-selection listing can briefly omit our exact file and
+            // expose only a selected namesake. Never follow that other link.
+            if let chosen,chosen.id != targetID || (chosen.bytes != nil && chosen.bytes != bytes) {
+                if let provisional,ContinuousClock.now<provisional {continue}
+                throw RDResolverError.fileNotIdentified
+            }
             if (matches[0]["selected"] as? NSNumber)?.intValue != 1 {
-                if !selectedOnce {
+                if chosen==nil {
                     _ = try await api("torrents/selectFiles/\(id)",form:["files":String(targetID)])
-                    selectedOnce = true
+                    chosen=(targetID,bytes)
+                    selectedPoll=SelectionPoll(status:status,files:files.count,check:check,
+                        limit:maxPreparationChecks,delay:pollDelay,now:.now)
                 }
                 continue
             }
@@ -825,7 +880,7 @@ struct RDNativeResolver {
         return RDPreparedMedia(audio: audio, subtitles: tracks(details["subtitles"]), defaultAudioKey: defaultAudioKey, directURL: download, directContentType: type, directCompatible: compatible, videoDescription: description, duration: duration, requiresVideoConversion:videoNeedsConversion, variants: apple)
     }
 
-    private func api(_ path: String, form: [String: String]? = nil) async throws -> [String: Any] {
+    private func api(_ path: String, form: [String: String]? = nil, provisional:ContinuousClock.Instant?=nil) async throws -> [String: Any] {
         guard apiKey.range(of: #"^[A-Za-z0-9_-]{20,150}$"#, options: .regularExpression) != nil,
               path.range(of: #"^[A-Za-z0-9/_-]+$"#, options: .regularExpression) != nil,
               let url = URL(string: "https://api.real-debrid.com/rest/1.0/" + path) else {
@@ -852,6 +907,10 @@ struct RDNativeResolver {
                 let wait = min(3600,max(60,Int(http.value(forHTTPHeaderField:"Retry-After") ?? "") ?? 60))
                 await RDRequestGate.shared.block(account,seconds:wait)
                 throw RDResolverError.rateLimited(wait)
+            }
+            if path.hasPrefix("torrents/info/"),SelectionPoll.deferGateway(status:http.statusCode,code:code,
+                retryAfter:http.value(forHTTPHeaderField:"Retry-After"),until:provisional,now:.now) {
+                throw SelectionPoll.Deferred.gateway
             }
             let stage = path.hasPrefix("torrents/add") ? "aggiunta torrent" : path.hasPrefix("torrents/select") ? "selezione file" : path.hasPrefix("torrents/info") ? "stato torrent" : path.hasPrefix("unrestrict/") ? "collegamento video" : path.hasPrefix("streaming/mediaInfos") ? "lettura tracce" : "conversione"
             throw RDResolverError.apiFailure(status:http.statusCode,code:code,stage:stage)

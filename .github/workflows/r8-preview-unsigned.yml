@@ -1,0 +1,73 @@
+name: R8 preview unsigned iPhoneOS
+on:
+  push:
+    branches: [test/r8-preview-unsigned]
+permissions:
+  contents: read
+concurrency:
+  group: r8-preview-unsigned
+  cancel-in-progress: false
+jobs:
+  package:
+    if: github.event_name == 'push' && github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/r8-preview-unsigned'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build unsigned device preview
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          test "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 18
+          pod install --repo-update --silent
+          cmp Podfile.lock Pods/Manifest.lock
+          if ! xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -jobs 2 -derivedDataPath "$RUNNER_TEMP/r8" CAST_BUILD_VARIANT=PREVIEW CAST_PREVIEW_FLAG= CAST_ENGINE_VALIDATION= CAST_PREVIEW_RECEIVER_APP_ID=00000000 SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$RUNNER_TEMP/r8-build.log" 2>&1; then
+            grep -E 'error:|failed:|BUILD FAILED' "$RUNNER_TEMP/r8-build.log" | head -60 || :
+            exit 1
+          fi
+          git diff --exit-code HEAD -- CastRemote Sources Shared Resources CastLiveActivity ThirdParty Podfile
+      - name: Verify iPhoneOS products and package
+        run: |
+          set -euo pipefail
+          export APP="$RUNNER_TEMP/r8/Build/Products/Release-iphoneos/CastRemote.app"
+          python3 -B - <<'PY'
+          import os, pathlib, plistlib, subprocess
+          app = pathlib.Path(os.environ["APP"])
+          widget = app / "PlugIns/CastLiveActivity.appex"
+          for target, ident in ((app, "app.example.castbridge.preview"), (widget, "app.example.castbridge.preview.liveactivity")):
+              plist = plistlib.loads((target/"Info.plist").read_bytes())
+              assert plist["CFBundleIdentifier"] == ident, (ident, plist["CFBundleIdentifier"])
+              assert (plist["CFBundleShortVersionString"],str(plist["CFBundleVersion"])) == ("0.8.27","90")
+              assert plist["CFBundleSupportedPlatforms"] == ["iPhoneOS"]
+              assert not {"CFBundleURLTypes","LSApplicationQueriesSchemes","CastBridgeCanonicalBundleID"} & plist.keys()
+              assert not any((target/p).exists() for p in ("embedded.mobileprovision","_CodeSignature"))
+              executable = target/plist["CFBundleExecutable"]
+              assert "arm64" in subprocess.check_output(["xcrun","lipo","-archs",executable],text=True).split()
+              assert "platform IOS" in subprocess.check_output(["xcrun","vtool","-show-build",executable],text=True)
+              binary = executable.read_bytes()
+              assert b"CAST_ENGINE_SELFTEST" not in binary and b"CAST_QA_CASE" not in binary
+          plist = plistlib.loads((app/"Info.plist").read_bytes())
+          assert plist["CastBridgeReceiverAppID"] == "00000000"
+          for resource in ("Frameworks/ffmpegkit.framework/ffmpegkit","Assets.car","LGPL-2.1.txt","LGPL-3.0.txt","GPL-3.0.txt"):
+              assert (app/resource).is_file()
+          PY
+          mkdir -p "$RUNNER_TEMP/package/Payload"
+          ditto "$APP" "$RUNNER_TEMP/package/Payload/CastRemote.app"
+          cd "$RUNNER_TEMP/package"
+          zip -qry "$GITHUB_WORKSPACE/CastBridge-R8-preview-unsigned.ipa" Payload
+          cd "$GITHUB_WORKSPACE"
+          unzip -tq CastBridge-R8-preview-unsigned.ipa
+          shasum -a 256 CastBridge-R8-preview-unsigned.ipa | tee CastBridge-R8-preview-unsigned.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CastBridge-R8-preview-unsigned
+          path: |
+            CastBridge-R8-preview-unsigned.ipa
+            CastBridge-R8-preview-unsigned.sha256
+            Podfile.lock
+          if-no-files-found: error
+          retention-days: 1

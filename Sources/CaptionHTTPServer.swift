@@ -166,10 +166,29 @@ final class CaptionHTTPServer: @unchecked Sendable {
         guard peer==self.peer else{return nil}
         return bound[key]
     }
-    func bind(_ key:RemoteCaptionKey,text:String) async -> Int? {
-        if let existing=bound[key] {return existing}
+    // An audio replacement already requires a LOAD. If the receiver fetched
+    // *all* six empty placeholders on the first LOAD, give that new LOAD
+    // fresh addresses, never rewrite a previously fetched URL. Only inspect
+    // this server's receipt map; do not make a probe or start a listener.
+    func renewExhausted(peer:String,current:@MainActor ()->Bool) async {
+        guard let server,peer==self.peer,bound.isEmpty,urls.count==RemoteCaptionKey.reserved.count else{return}
+        let before=urls
+        for url in before.values {
+            guard await server.receivedGET(for:url.path) else{return}
+        }
+        var fresh=[Int:URL]()
+        for id in RemoteCaptionKey.reserved {
+            guard !Task.isCancelled,self.server===server,urls==before,bound.isEmpty,current(),
+                  let url=try? await server.publish(Data("WEBVTT\n\n".utf8),format:.vtt) else{return}
+            fresh[id]=url
+        }
+        guard !Task.isCancelled,self.server===server,urls==before,bound.isEmpty,current() else{return}
+        urls=fresh
+    }
+    func bind(_ key:RemoteCaptionKey,text:String,eligible:Set<Int>?=nil) async -> Int? {
+        if let existing=bound[key] {return eligible?.contains(existing) == false ? nil:existing}
         guard let server else{return nil}
-        let options=urls.filter{!bound.values.contains($0.key)}.map{$0.value}
+        let options=urls.filter{eligible?.contains($0.key) != false && !bound.values.contains($0.key)}.map{$0.value}
         guard !options.isEmpty else{return nil}
         let data=await Task.detached(priority:.userInitiated) {
             try? WebVTTTimeline.rebased(text,offset:0,delay:key.delay,timeScale:key.scale)
@@ -194,9 +213,31 @@ final class CaptionHTTPServer: @unchecked Sendable {
     private(set) var identity=""
     private(set) var peer=""
     private(set) var window=SubtitleWindow(center:0)
+    struct ExternalKey:Equatable {
+        let source:UUID,movie:URL,download:String?,url:URL,language:String,digest:String
+    }
+    var externalKey:ExternalKey?
+    func agrees(with language:String?)->Bool {
+        guard let key=externalKey,let language else{return true}
+        let code=SubtitleLanguage.code(language)
+        return ["","und","unk","xxx"].contains(code) || code==key.language
+    }
+    func reuseExternal(_ key:ExternalKey,as chosen:String)->Bool {
+        guard let original=externalKey,server != nil else{return false}
+        guard original==key else {
+            // Some providers reuse a row id for a refreshed document.
+            // Retire that id without stopping already published URLs.
+            if identity==chosen {identity="";externalKey=nil}
+            return false
+        }
+        identity=chosen
+        return true
+    }
     func identifier(kind:Int,delay:Double,timeScale:Double=1)->Int?{
         guard scale==timeScale,let id=window.identifier(kind:kind,delay:delay),urls[id] != nil else{return nil};return id
     }
+    typealias PlainWindow=WebVTTTimeline.PlainWindow
+
     func prepare(text:String,kind:Int,identity:String,delay:Double,peer:String,localIP:String,timeScale:Double=1) async throws {
         let token=UUID();revision=token
         let candidate=CaptionHTTPServer(localIP:localIP,peer:peer)
@@ -204,14 +245,17 @@ final class CaptionHTTPServer: @unchecked Sendable {
         _ = try await candidate.start()
         let nextWindow=SubtitleWindow(center:delay)
         var next:[Int:URL]=[:]
+        let plain=PlainWindow(text,scale:timeScale)
         for variant in nextWindow.variants(kind:kind){
             try Task.checkCancellation();guard revision==token else{throw CancellationError()}
-            next[variant.id]=try await candidate.publish(WebVTTTimeline.rebased(text,offset:0,delay:variant.delay,timeScale:timeScale),format:.vtt)
+            let data=try plain?.rendered(delay:variant.delay) ??
+                WebVTTTimeline.rebased(text,offset:0,delay:variant.delay,timeScale:timeScale)
+            next[variant.id]=try await candidate.publish(data,format:.vtt)
         }
         try Task.checkCancellation();guard revision==token else{throw CancellationError()}
         // Keep the previous URLs alive until the replacement LOAD is acknowledged.
         previous?.stop();previous=server;server=candidate;installed=true
-        urls=next;window=nextWindow;scale=timeScale;self.identity=identity;self.peer=peer
+        urls=next;window=nextWindow;scale=timeScale;externalKey=nil;self.identity=identity;self.peer=peer
     }
     func receivedRequest(for url:URL) async -> Bool {
         guard let server,url.path.hasPrefix(server.prefix) else {return false}
@@ -219,7 +263,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
     }
     func acknowledge(){previous?.stop();previous=nil}
     func cancelPreparation(){revision=UUID()}
-    func stop(){revision=UUID();server?.stop();previous?.stop();server=nil;previous=nil;urls=[:];identity="";peer=""}
+    func stop(){revision=UUID();server?.stop();previous?.stop();server=nil;previous=nil;urls=[:];externalKey=nil;identity="";peer=""}
     static func supportsDirectMedia(_ url:URL) async -> Bool {
         guard url.scheme=="https",url.user==nil,url.password==nil else{return false}
         let config=URLSessionConfiguration.ephemeral

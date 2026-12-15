@@ -14,6 +14,9 @@ struct CastActivityAttributes: ActivityAttributes {
         var updatedAt: Date
         var title:String? = nil
         var skipSeconds:Int? = nil
+#if CAST_AUTONOMOUS_PREVIEW
+        var previewDelivery: String? = nil
+#endif
     }
     var title: String
 }
@@ -22,6 +25,11 @@ struct CastActivityAttributes: ActivityAttributes {
     static var handler: ((String) async -> Bool)?
     static var usesLocalStream = false
     static func send(_ command: String) async -> Bool {
+#if CAST_AUTONOMOUS_PREVIEW
+        // Previous unscoped shortcuts may exist even after replacing the app.
+        // Never send them through a raw DMR channel or resolve them to a new film.
+        return false
+#else
 #if !CAST_WIDGET
         if let handler { return await handler(command) }
         if usesLocalStream { return false }
@@ -38,8 +46,12 @@ struct CastActivityAttributes: ActivityAttributes {
 #else
         return false
 #endif
+#endif
     }
     static func perform(_ command: String) async {
+#if CAST_AUTONOMOUS_PREVIEW
+        return
+#else
         guard await send(command) else {
             for activity in Activity<CastActivityAttributes>.activities {
                 var state = activity.contentState
@@ -51,6 +63,7 @@ struct CastActivityAttributes: ActivityAttributes {
             }
             return
         }
+#endif
     }
 }
 
@@ -109,3 +122,28 @@ struct CastForwardIntent: LiveActivityIntent {
         return .result()
     }
 }
+
+#if CAST_AUTONOMOUS_PREVIEW
+@available(iOS 17.0, *)
+struct CB2ControlIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Controlla questa riproduzione"
+    static var openAppWhenRun: Bool = false
+    @Parameter(title: "Riproduzione") var owner: String
+    @Parameter(title: "Comando") var action: String
+    init() {}
+    init(_ action: String, on owner: String?) {
+        self.owner = owner ?? ""
+        self.action = action
+    }
+    func perform() async throws -> some IntentResult {
+#if CAST_WIDGET
+        let accepted = false
+#else
+        guard ["stop","toggle","forward","back"].contains(action) else { throw CastControlFailure() }
+        let accepted = await CB2PreviewModel.shared.control(action,on:owner)
+#endif
+        guard accepted else { throw CastControlFailure() }
+        return .result()
+    }
+}
+#endif

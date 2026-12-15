@@ -175,6 +175,80 @@ enum SubtitleAutoSync {
 }
 
 enum WebVTTTimeline {
+    // Most normalized movie captions are plain millisecond clocks. Parse
+    // that exact subset once for the 21 reserved delay URLs; never change
+    // cue text, the id-to-delay map or the treatment of richer documents.
+    struct PlainWindow {
+        private struct Cue {
+            let start:Int,end:Int,body:ArraySlice<UInt8>
+        }
+        private let cues:[Cue]
+        private let count:Int
+        // A complete document also needs a non-blank payload and must not
+        // contain a second timing arrow inside any payload. A printable ASCII
+        // byte proves non-emptiness; otherwise defer to Unicode validation.
+        let verifiedPayload:Bool
+        init?(_ text:String,scale:Double) {
+            guard scale==1,text.utf8.count<=393_216,text.hasPrefix("WEBVTT\n\n"),
+                  !text.utf8.contains(13),!text.contains("X-TIMESTAMP-MAP") else{return nil}
+            let raw=Array((text.trimmingCharacters(in:.whitespacesAndNewlines)+"\n\n").utf8)
+            func clock(_ index:Int)->Int? {
+                guard raw[index+2]==58,raw[index+5]==58,raw[index+8]==46 else{return nil}
+                func digit(_ i:Int)->Int {Int(raw[index+i])-48}
+                for i in [0,1,3,4,6,7,9,10,11] where !(0...9).contains(digit(i)){return nil}
+                let h=digit(0)*10+digit(1),m=digit(3)*10+digit(4),s=digit(6)*10+digit(7)
+                guard h<99,m<60,s<60 else{return nil}
+                let sub=digit(9)*100+digit(10)*10+digit(11)
+                return ((h*60+m)*60+s)*1_000+sub
+            }
+            guard raw.starts(with:"WEBVTT\n\n".utf8) else{return nil}
+            var records=[Cue](),p=8
+            var hasText=false,embeddedArrow=false
+            while p<raw.count {
+                guard records.count<4_096,p+29<raw.count,raw[p+29]==10,
+                      raw[p+12..<p+17].elementsEqual(" --> ".utf8),
+                      let a=clock(p),let b=clock(p+17),b>a else{return nil}
+                let first=p+29
+                p=first
+                while p+1<raw.count && !(raw[p]==10 && raw[p+1]==10) {
+                    // Inline timestamps need full rebasing. Leave ordinary
+                    // markup and all other bytes untouched.
+                    let byte=raw[p]
+                    if byte==60 && (48...57).contains(raw[p+1]) {return nil}
+                    if byte==45,p+2<raw.count,raw[p+1]==45,raw[p+2]==62 {embeddedArrow=true}
+                    if byte>=33 && byte<=126 {hasText=true}
+                    p+=1
+                }
+                guard p+1<raw.count,p>first else{return nil}
+                records.append(Cue(start:a,end:b,body:raw[first..<p+2]))
+                p+=2
+            }
+            guard !records.isEmpty else{return nil}
+            verifiedPayload=hasText && !embeddedArrow
+            count=raw.count;cues=records
+        }
+        func rendered(delay:Double)->Data? {
+            guard delay.isFinite,abs(delay)<=300 else{return nil}
+            let delta=Int((delay*1000).rounded())
+            guard Double(delta)/1000==delay else{return nil}
+            var result=Array("WEBVTT\n\n".utf8)
+            result.reserveCapacity(count)
+            func pair(_ n:Int) {
+                result.append(UInt8(n/10+48));result.append(UInt8(n%10+48))
+            }
+            func write(_ n:Int) {
+                pair(n/3_600_000);result.append(58);pair(n/60_000%60)
+                result.append(58);pair(n/1_000%60);result.append(46)
+                result.append(UInt8(n/100%10+48));pair(n%100)
+            }
+            for cue in cues where cue.end+delta>0 {
+                write(max(0,cue.start+delta));result.append(contentsOf:" --> ".utf8)
+                write(cue.end+delta);result.append(contentsOf:cue.body)
+            }
+            return Data(result)
+        }
+    }
+
     private static let timing = #"^(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})\s+-->\s+(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})(.*)$"#
 
     struct SegmentCue {
