@@ -4097,7 +4097,7 @@ enum CastActionNotice: Equatable {
               !forceLocalPlayback,recovery.attempts==0,expectedContentID==nil,
               timeline.target==nil,timeline.queuedTarget==nil,connected,wantsPlayback,
               let media=prepared,media.directContentType=="video/mp4",externalSubtitleURL != nil,
-              let job=directCaptionTask,let session=castSession,let peer=session.device.ipAddress,let client else{return false}
+              let job=directCaptionTask,let session=castSession,let peer=castSession?.device.ipAddress,let client else{return false}
         let source=sourceRequests.generation,stream=streamRequests.generation,choice=subtitleChoices.generation
         let previous=client.mediaStatus?.mediaSessionID
         let oldURL=client.mediaStatus?.mediaInformation?.contentURL,oldID=client.mediaStatus?.mediaInformation?.contentID
