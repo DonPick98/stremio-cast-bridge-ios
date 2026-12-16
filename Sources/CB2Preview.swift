@@ -18,6 +18,108 @@ import UIKit
 #if CAST_R8_INPLACE
     @Published private(set) var firstPlay=CB2R8FirstPlayReport()
     @Published private(set) var firstPlayCopied=false
+    @Published private(set) var receiverCheckText:String?
+    // Capability-only on explicit tap: a selected exact Cast session is not
+    // CAF readiness, a decoded frame, or permission to request media.
+    func checkReceiverWithoutMedia() {
+        guard ReceiverConfiguration.independent,!R8InPlaceBoot.restoreOnly,
+              UIApplication.shared.applicationState == .active,!processing,
+              delivery==nil,sender.delivery==nil,activeSourceVisit==nil else { return }
+        let attempt=UUID()
+        firstPlay=CB2R8FirstPlayReport();firstPlayCopied=false;firstPlayOwner=nil
+        firstPlayRequest=nil;firstPlayAttempt=attempt
+        if let scope=try? sender.selectedTarget(),scope() {
+            reportR8(attempt,.castProfileChecked)
+            receiverCheckText="Ricevitore R8 selezionato. Nessun video è stato avviato."
+        } else {
+            reportR8(attempt,.castProfileChecked,.notConfirmed)
+            receiverCheckText="Ricevitore R8 non confermato. Nessun video è stato avviato."
+        }
+    }
+    private struct DirectOffer {
+        let exact:String
+        let scene:UUID
+        let epoch:UUID
+        let until:TimeInterval
+    }
+    private var incomingDirect:DirectOffer?
+    private var incomingDirectPhase:ScenePhase?
+    private var incomingExpiry:Task<Void,Never>?
+    @Published private var incomingDirectEpoch:UUID?
+    private var activeSourceVisit:UUID?
+    private var directIdle:Bool {
+        R8InPlaceBoot.route.value == .trial &&
+        ReceiverConfiguration.independent && !R8InPlaceBoot.restoreOnly &&
+        !processing && delivery==nil && sender.delivery==nil && offered==nil &&
+        checkingReturn==nil && activeSourceVisit==nil
+    }
+    // Passive only, including UIKit's inactive-to-active transition: no
+    // account read, verification, networking, or impact on an active delivery.
+    func offerDirect(_ url:URL,scene:UUID,phase:ScenePhase) -> Bool {
+        if let old=incomingDirect,uptime>=old.until { discardDirect(old.epoch,scene:old.scene) }
+        let app=UIApplication.shared.applicationState
+        guard directIdle,incomingDirect==nil,
+              phase == .active || phase == .inactive,
+              app == .active || app == .inactive,
+              let exact=CB2R8DirectHandoff.candidate(url) else { return false }
+        let offer=DirectOffer(exact:exact,scene:scene,epoch:UUID(),until:uptime+30)
+        incomingDirect=offer
+        let epoch=offer.epoch
+        incomingExpiry=Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds:30_000_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.discardDirect(epoch,scene:scene)
+        }
+        updateDirect(scene:scene,phase:phase)
+        return true
+    }
+    func updateDirect(scene:UUID,phase:ScenePhase?=nil) {
+        guard let offer=incomingDirect,offer.scene==scene else { return }
+        // A notification can execute a closure from an older SwiftUI render.
+        // On app activation use the scene phase last delivered by onChange.
+        if let phase { incomingDirectPhase=phase }
+        guard let phase=incomingDirectPhase else { return }
+        let app=UIApplication.shared.applicationState
+        if phase == .background || app == .background || uptime>=offer.until || !directIdle {
+            discardDirect(offer.epoch,scene:scene)
+        } else {
+            incomingDirectEpoch=phase == .active && app == .active ? offer.epoch : nil
+        }
+    }
+    func visibleDirect(scene:UUID?,phase:ScenePhase) -> UUID? {
+        guard let offer=incomingDirect,offer.scene==scene,phase == .active,incomingDirectPhase == .active,
+              UIApplication.shared.applicationState == .active,directIdle,uptime<offer.until,
+              incomingDirectEpoch==offer.epoch else { return nil }
+        return offer.epoch
+    }
+    func leaveDirect(scene:UUID) {
+        guard let offer=incomingDirect,offer.scene==scene else { return }
+        discardDirect(offer.epoch,scene:scene)
+    }
+    func discardDirect(_ expected:UUID,scene:UUID) {
+        guard let offer=incomingDirect,offer.epoch==expected,offer.scene==scene else { return }
+        incomingExpiry?.cancel();incomingExpiry=nil;incomingDirect=nil
+        incomingDirectPhase=nil;incomingDirectEpoch=nil
+    }
+    func takeDirect(_ epoch:UUID,scene:UUID,phase:ScenePhase,for visit:UUID) -> String? {
+        guard visibleDirect(scene:scene,phase:phase)==epoch,
+              let offer=incomingDirect,claimSourceVisit(visit) else { return nil }
+        return offer.exact
+    }
+    func claimSourceVisit(_ attempt:UUID)->Bool {
+        guard activeSourceVisit==nil else { return false }
+        activeSourceVisit=attempt
+        if let offer=incomingDirect { discardDirect(offer.epoch,scene:offer.scene) }
+        return true
+    }
+    func claimCatalogVisit(_ attempt:UUID)->Bool {
+        guard directIdle,UIApplication.shared.applicationState == .active else { return false }
+        return claimSourceVisit(attempt)
+    }
+    func ownsSourceVisit(_ attempt:UUID)->Bool { activeSourceVisit==attempt }
+    func retireSourceVisit(_ attempt:UUID) {
+        if activeSourceVisit==attempt { activeSourceVisit=nil }
+    }
     private var firstPlayPoint=CB2R8FirstPlayReport.Point.pick
     private var firstPlayOwner:String?
     private var firstPlayAttempt:UUID?
@@ -42,6 +144,10 @@ import UIKit
         let previousCount=firstPlay.events.count
         firstPlay.record(point,result,at:uptime)
         if firstPlay.events.count != previousCount { firstPlayCopied=false }
+    }
+    func reportR8DeclaredText(_ attempt:UUID,_ declared:CB2R8MPD.TextInventory) {
+        guard firstPlayAttempt == attempt else { return }
+        if firstPlay.recordTextDeclarations(declared) { firstPlayCopied=false }
     }
     func firstPlayIssue(_ error:Error, attempt:UUID?) {
         let issue:CB2R8FirstPlayReport.Result
@@ -388,7 +494,12 @@ import UIKit
         await show(result)
     }
     func active(_ flag: Bool) {
-        if !flag { foregroundVisit = UUID() }
+        if !flag {
+            foregroundVisit = UUID()
+#if CAST_R8_INPLACE
+            receiverCheckText=nil
+#endif
+        }
         if !flag, let id = offered {
             offered = nil
             if reference?.requestID == id, offer?.id == id {
@@ -614,6 +725,10 @@ import UIKit
 @MainActor struct CB2PreviewView: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = CB2PreviewModel.shared
+#if CAST_R8_INPLACE
+    private let directScene:UUID?
+    init(directScene:UUID?=nil) { self.directScene=directScene }
+#endif
     var body: some View {
         VStack(spacing:24) {
             HStack { Text("Cast Bridge").font(.title2.bold()); Spacer()
@@ -630,6 +745,11 @@ import UIKit
             Text(model.message).font(.headline).multilineTextAlignment(.center)
             Text(model.time).monospacedDigit().font(.largeTitle)
 #if CAST_R8_INPLACE
+            if !R8InPlaceBoot.restoreOnly && model.delivery==nil {
+                Button("Verifica ricevitore senza video") { model.checkReceiverWithoutMedia() }
+                    .font(.subheadline)
+                if let result=model.receiverCheckText { Text(result).font(.caption) }
+            }
             if !model.firstPlay.events.isEmpty {
                 Button("Copia diagnostica di avvio") { model.copyFirstPlay() }.font(.subheadline)
                 if model.firstPlayCopied { Text("Rapporto anonimo copiato sul telefono.").font(.caption) }
@@ -658,7 +778,7 @@ import UIKit
                     Text("Attendo la sessione già aperta; non avvierò un altro video.").font(.caption)
                 }
             } else if model.delivery == nil, model.offered == nil, model.checkingReturn == nil {
-                CB2R8IntakeView(model:model)
+                CB2R8IntakeView(model:model,directScene:directScene)
             }
 #else
             if model.delivery == nil, model.offered == nil, model.checkingReturn == nil {
@@ -701,9 +821,18 @@ import UIKit
 @MainActor private struct CB2R8IntakeView: View {
     @Environment(\.scenePhase) private var phase
     let model:CB2PreviewModel
+#if CAST_R8_INPLACE
+    private let directScene:UUID?
+    init(model:CB2PreviewModel,directScene:UUID?=nil) {
+        self.model=model;self.directScene=directScene
+    }
+#endif
     @State private var key=""
 #if CAST_R8_INPLACE
     @State private var savedAccess=false
+    @State private var catalogRows:[CB2R8Intake.CatalogPick]?
+    @State private var catalogPickUntil:TimeInterval?
+    @State private var catalogExpiry:Task<Void,Never>?
 #endif
     @State private var master:String?
     @State private var candidate:CB2R8Intake.Choice?
@@ -716,18 +845,68 @@ import UIKit
 
     var body: some View {
         VStack(spacing:8) {
+#if CAST_R8_INPLACE
+            Text("Sorgente · Prova audio e video").font(.subheadline.bold())
+#else
             Text("Da Stremio · Prova audio e video").font(.subheadline.bold())
+#endif
             Text(notice).font(.footnote).multilineTextAlignment(.center)
+#if CAST_R8_INPLACE
+            if phase == .active && UIApplication.shared.applicationState == .active &&
+               !busy && !consumed && prepared==nil && candidate==nil && master==nil {
+                if let rows=catalogRows {
+                    if !rows.isEmpty {
+                        ScrollView {
+                            VStack(alignment:.leading,spacing:4) {
+                                ForEach(rows) { row in
+                                    Button { pickCatalog(row.id) } label: {
+                                        VStack(alignment:.leading) {
+                                            Text(row.name).fixedSize(horizontal:false,vertical:true)
+                                            if let bytes=row.bytes { Text("\(bytes) byte").font(.caption) }
+                                        }.frame(maxWidth:.infinity,alignment:.leading)
+                                    }.buttonStyle(.bordered)
+                                }
+                            }
+                        }.frame(maxHeight:200)
+                    }
+                    Button("Chiudi i download") { reset() }.font(.caption)
+                } else {
+                    Button("Scegli dai Download Real-Debrid") { openCatalog() }.buttonStyle(.bordered)
+                }
+            }
+#endif
+#if CAST_R8_INPLACE
+            if master==nil && !busy && !consumed && prepared==nil && candidate==nil && catalogRows==nil {
+#else
             if master==nil && !busy && !consumed && prepared==nil {
+#endif
+#if CAST_R8_INPLACE
+                if catalogRows == nil,let scene=directScene,let offer=model.visibleDirect(scene:scene,phase:phase) {
+                    Button("Usa il link ricevuto") {
+                        let visit=UUID()
+                        guard let exact=model.takeDirect(offer,scene:scene,phase:phase,for:visit) else {
+                            notice="Il riferimento è scaduto. Non ho avviato il video."
+                            return
+                        }
+                        nonce=visit
+                        model.beginFirstPlayReport(visit)
+                        master=exact
+                        notice="Link acquisito. Verifico solo questa sorgente nel tuo account."
+                    }.buttonStyle(.bordered)
+                    Button("Ignora il link") { model.discardDirect(offer,scene:scene) }.font(.caption)
+                }
+#endif
                 PasteButton(payloadType:String.self) { values in
 #if CAST_R8_INPLACE
                     let attempt=UUID()
-                    if phase == .active { model.beginFirstPlayReport(attempt) }
+                    guard phase == .active,catalogRows==nil,model.claimSourceVisit(attempt) else { return }
+                    model.beginFirstPlayReport(attempt)
 #endif
                     guard phase == .active, values.count==1,let value=values.first,
                           CB2R8Policy.locator(value,stream:false) != nil else {
 #if CAST_R8_INPLACE
-                        if phase == .active { model.reportR8(attempt,.pick,.notMatched) }
+                        model.retireSourceVisit(attempt)
+                        model.reportR8(attempt,.pick,.notMatched)
 #endif
                         notice="Serve il link diretto della sorgente, non il nome o il ticket."
                         return
@@ -774,26 +953,130 @@ import UIKit
                 }.buttonStyle(.borderedProminent)
             }
             if busy { ProgressView() }
+#if CAST_R8_INPLACE
+            if master != nil || prepared != nil || busy || consumed || candidate != nil {
+#else
             if master != nil || prepared != nil || busy || consumed {
-                Button(consumed ? "Nuova prova" : "Annulla") { reset() }.font(.caption)
+#endif
+                Button(consumed ? "Nuova prova" : "Annulla") {
+                    reset()
+                }.font(.caption)
             }
         }
+#if CAST_R8_INPLACE
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)) { _ in
+            if catalogRows != nil { reset() }
+        }
+#endif
         .onChange(of:phase) { if $0 == .background { reset() } }
         .onDisappear { reset() }
     }
     private func reset() {
+#if CAST_R8_INPLACE
+        model.retireSourceVisit(nonce)
+#endif
         nonce=UUID();work?.cancel();work=nil
         prepared?.withdraw();prepared=nil
         master=nil;key="";candidate=nil;busy=false;consumed=false
 #if CAST_R8_INPLACE
-        savedAccess=false
+        savedAccess=false;catalogRows=nil;catalogPickUntil=nil
+        catalogExpiry?.cancel();catalogExpiry=nil
 #endif
         notice="Copia in Stremio il link diretto del video scelto."
     }
     private func active(_ expected:UUID)->Bool {
+#if CAST_R8_INPLACE
+        guard model.ownsSourceVisit(expected) else { return false }
+#endif
+#if CAST_R8_INPLACE
+        return nonce==expected && phase == .active && UIApplication.shared.applicationState == .active
+#else
         nonce==expected && phase == .active && UIApplication.shared.applicationState == .active
+#endif
     }
 #if CAST_R8_INPLACE
+    private func openCatalog() {
+        guard !busy,!consumed,catalogRows==nil,master==nil,candidate==nil,prepared==nil,phase == .active else { return }
+        let expected=UUID()
+        guard model.claimCatalogVisit(expected) else { return }
+        nonce=expected
+        model.beginFirstPlayReport(expected)
+        let credential:String
+        do { credential=try CB2R8SavedAccount.load() }
+        catch {
+            model.retireSourceVisit(expected)
+            model.firstPlayIssue(error,attempt:expected)
+            notice="Non c’è un accesso già salvato utilizzabile. Non ho aperto i download."
+            return
+        }
+        busy=true
+        notice="Leggo i download già presenti nel tuo account."
+        work=Task { @MainActor in
+            defer { if nonce==expected { busy=false;work=nil } }
+            do {
+                let intake=CB2R8Intake(step:{ stage in
+                    if active(expected) { model.reportR8(expected,stage) }
+                })
+                let rows=try await intake.listCatalog(key:credential) { active(expected) }
+                guard active(expected) else { return }
+                catalogRows=rows
+                if let until=rows.first?.expires {
+                    let seconds=max(0,until-ProcessInfo.processInfo.systemUptime)
+                    catalogExpiry=Task { @MainActor in
+                        do { try await Task.sleep(nanoseconds:UInt64(seconds*1_000_000_000)) } catch { return }
+                        guard !Task.isCancelled,nonce==expected,catalogRows != nil else { return }
+                        reset();notice="L’elenco dei download è scaduto. Nessuna conversione avviata."
+                    }
+                }
+                notice=rows.isEmpty ? "Non vedo versioni distinguibili tra i download recenti."
+                                    : "Scegli un file dai download. Non è la selezione automatica di Stremio."
+            } catch {
+                if nonce==expected {
+                    model.retireSourceVisit(expected)
+                    model.firstPlayIssue(error,attempt:expected)
+                    notice="Non ho aperto i download. Nessun video è stato avviato."
+                }
+            }
+        }
+    }
+    private func pickCatalog(_ id:UUID) {
+        let expected=nonce
+        guard !busy,!consumed,active(expected),let row=catalogRows?.first(where:{ $0.id==id }) else { return }
+        guard ProcessInfo.processInfo.systemUptime<row.expires else {
+            reset();notice="L’elenco dei download è scaduto. Nessuna conversione avviata."
+            return
+        }
+        catalogRows=nil;catalogExpiry?.cancel();catalogExpiry=nil
+        let credential:String
+        do { credential=try CB2R8SavedAccount.load() }
+        catch {
+            model.retireSourceVisit(expected)
+            model.firstPlayIssue(error,attempt:expected)
+            notice="L’accesso salvato non è più disponibile. Nessuna conversione avviata."
+            return
+        }
+        busy=true
+        notice="Verifico solo il download scelto."
+        work=Task { @MainActor in
+            defer { if nonce==expected { busy=false;work=nil } }
+            do {
+                let intake=CB2R8Intake(step:{ stage in
+                    if active(expected) { model.reportR8(expected,stage) }
+                })
+                let pick=try await intake.select(row:row,key:credential) { active(expected) }
+                guard active(expected) else { return }
+                model.reportR8(expected,.sourceMatched)
+                savedAccess=true;candidate=pick;catalogPickUntil=row.expires
+                notice="Ho verificato il download scelto. Nessuna conversione avviata."
+            } catch {
+                if nonce==expected {
+                    model.retireSourceVisit(expected)
+                    model.firstPlayIssue(error,attempt:expected)
+                    notice="Il file o l’accesso non corrisponde più, oppure il formato non è supportato. Nessuna conversione avviata."
+                }
+            }
+        }
+    }
     private func checkSavingChoice(_ saved:Bool) {
         guard !busy,!consumed,master != nil,active(nonce) else { return }
         savedAccess=saved
@@ -853,6 +1136,10 @@ import UIKit
     private func prepare() {
 #if CAST_R8_INPLACE
         guard !busy,!consumed,let candidate,active(nonce) else { return }
+        if let until=catalogPickUntil,ProcessInfo.processInfo.systemUptime>=until {
+            reset();notice="La scelta dai download è scaduta. Nessuna conversione avviata."
+            return
+        }
         let credential:String
         do {
             if savedAccess { credential=try CB2R8SavedAccount.load() }
@@ -867,7 +1154,7 @@ import UIKit
         }
         guard let approval=try? CB2CaptionEvidence.textGate(.previewWithoutText,expected:nil,proof:nil,
                     now:Int(Date().timeIntervalSince1970)) else { return }
-        let expected=nonce
+        let expected=nonce,selectionDeadline=catalogPickUntil
 #else
         guard !busy,!consumed,let candidate,CB2R8Policy.credential(key),
               let approval=try? CB2CaptionEvidence.textGate(.previewWithoutText,expected:nil,proof:nil,
@@ -880,10 +1167,17 @@ import UIKit
             defer { if nonce==expected { busy=false;work=nil } }
             do {
 #if CAST_R8_INPLACE
+                if let selectionDeadline,ProcessInfo.processInfo.systemUptime>=selectionDeadline {
+                    reset();notice="La scelta dai download è scaduta. Nessuna conversione avviata."
+                    return
+                }
                 let intake=CB2R8Intake(step:{ stage in
                     if active(expected) { model.reportR8(expected,stage) }
+                },observedText:{ declared in
+                    if active(expected) { model.reportR8DeclaredText(expected,declared) }
                 })
-                let ready=try await intake.prepare(candidate,key:credential,approval:approval) { active(expected) }
+                let ready=try await intake.prepareCatalogAware(candidate,key:credential,approval:approval,
+                                                               catalogDispatchUntil:selectionDeadline) { active(expected) }
 #else
                 let ready=try await CB2R8Intake().prepare(candidate,key:credential,approval:approval) { active(expected) }
 #endif

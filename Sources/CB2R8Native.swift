@@ -33,7 +33,7 @@ struct CB2R8FirstPlayReport: Encodable {
     static let version="r8-first-play.1"
     enum Point: String,Codable {
         case pick, downloads, metadata, sourceMatched, conversion, manifest,
-             initPair, requestReady, castRequested, channelReady, receiverStatus,
+             initPair, requestReady, castRequested, castProfileChecked, channelReady, receiverStatus,
              videoClockObserved
     }
     enum Result: String,Codable {
@@ -44,7 +44,13 @@ struct CB2R8FirstPlayReport: Encodable {
     let format=CB2R8FirstPlayReport.version
     private(set) var events=[Event]()
     private var start:Double?
-    private enum CodingKeys:String,CodingKey { case format,events }
+    private(set) var declaredText:CB2R8MPD.TextInventory?
+    private enum CodingKeys:String,CodingKey { case format,events,declaredText }
+    mutating func recordTextDeclarations(_ value:CB2R8MPD.TextInventory)->Bool {
+        guard declaredText==nil,events.last?.point == .manifest,events.last?.result == .progress else { return false }
+        declaredText=value
+        return true
+    }
     mutating func record(_ point:Point,_ result:Result,at now:Double) {
         guard now.isFinite,now>=0,events.count<32 else { return }
         if events.contains(where: { $0.point==point && $0.result==result }) { return }
@@ -66,6 +72,25 @@ struct CB2R8FirstPlayReport: Encodable {
 // Only called on a user-initiated Verify/Prepare, never on a view update or
 // network error. If both entries are configured for different accounts, no
 // invisible preference is chosen and neither token is tried automatically.
+// BEGIN R8 DIRECT HANDOFF
+// An iOS URL is only an untrusted candidate, never proof of its sender.
+// Require one exact value, not a title, an addon ticket or extra metadata.
+// The normal select() gate must still find this exact string and one RD ID.
+enum CB2R8DirectHandoff {
+    static func candidate(_ url:URL)->String? {
+        let wire=url.absoluteString
+        guard wire.utf8.count<=8192, wire.hasPrefix("stremiocast://stream?url="),
+              url.scheme=="stremiocast",url.host=="stream",url.user==nil,url.password==nil,
+              url.port==nil,url.path.isEmpty,url.fragment==nil,
+              let parts=URLComponents(url:url,resolvingAgainstBaseURL:false),
+              let entries=parts.queryItems,entries.count==1,entries[0].name=="url",
+              let exact=entries[0].value,CB2R8Policy.locator(exact,stream:false) != nil
+        else { return nil }
+        return exact
+    }
+}
+// END R8 DIRECT HANDOFF
+
 enum CB2R8SavedAccount {
     static func unique(_ a:String?,_ b:String?) -> String? {
         switch (a,b) {
@@ -197,10 +222,78 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
     private let session:URLSession
     private let ownsSession:Bool
 #if CAST_R8_INPLACE
+    // A view gets display metadata and an opaque UUID, never a playable URL.
+    // The full reference and account binding remain in the local visit only.
+    struct CatalogPick: Identifiable {
+        let id:UUID
+        let name:String
+        let bytes:Int64?
+        let expires:TimeInterval
+        fileprivate let catalogID:String
+        fileprivate let master:String
+        fileprivate let accountBinding:Data
+
+        static func parse(_ files:[[String:Any]],binding:Data,expires:TimeInterval)->[Self] {
+            let allowable=CharacterSet.alphanumerics.union(CharacterSet(charactersIn:" .-_()[]+"))
+            guard files.count<=100 else { return [] }
+            let candidates=files.compactMap { file -> Self? in
+                guard let id=file["id"] as? String,CB2R8Policy.id(id),
+                      let master=file["download"] as? String,CB2R8Policy.locator(master,stream:false) != nil,
+                      files.filter({ ($0["id"] as? String)==id }).count==1,
+                      files.filter({ ($0["download"] as? String).map { CB2R8Policy.identical($0,master) }==true }).count==1,
+                      let name=file["filename"] as? String,(1...200).contains(name.utf8.count),
+                      name.unicodeScalars.allSatisfy({ allowable.contains($0) })
+                else { return nil }
+                // Validate extension separately. No URLs, filenames with path
+                // components, or opaque IDs used as display labels.
+                let ext=(name as NSString).pathExtension.lowercased()
+                guard ["mkv","mp4","m4v","mov","webm","avi","ts"].contains(ext) else { return nil }
+                let size=CB2R8Policy.unsigned(file["filesize"],upper:9_007_199_254_740_991)
+                return Self(id:UUID(),name:name,bytes:size.flatMap { $0>0 ? $0 : nil },
+                            expires:expires,catalogID:id,master:master,accountBinding:binding)
+            }
+            // Do not display two choices that the person cannot tell apart.
+            return candidates.filter { row in
+                candidates.filter { $0.name.compare(row.name,options:[.caseInsensitive,.widthInsensitive]) == .orderedSame &&
+                                    $0.bytes==row.bytes }.count==1
+            }
+        }
+    }
+    private var pinnedCatalog:CatalogPick?
+    private var catalogDispatchUntil:TimeInterval?
+    func prepareCatalogAware(_ choice:Choice,key:String,approval:CB2CaptionEvidence.TextAdmission,
+                 catalogDispatchUntil:TimeInterval?,current:@escaping @MainActor ()->Bool) async throws->CB2R8Request {
+        var bound=self
+        bound.catalogDispatchUntil=catalogDispatchUntil
+        return try await bound.prepare(choice,key:key,approval:approval,current:current)
+    }
+    func listCatalog(key:String,current:@MainActor ()->Bool) async throws->[CatalogPick] {
+        defer { if ownsSession { session.invalidateAndCancel() } }
+        guard CB2R8Policy.credential(key),let catalogue=endpoint("downloads?limit=100&page=1") else { throw CB2R8IntakeFailure.account }
+        let until=ProcessInfo.processInfo.systemUptime+35
+        step(.downloads)
+        let list=try await get(catalogue,bearer:key,max:1_000_000,until:until,current:current)
+        guard let files=try JSONSerialization.jsonObject(with:list) as? [[String:Any]],files.count<=100 else { throw CB2R8IntakeFailure.shape }
+        try live(current)
+        return CatalogPick.parse(files,binding:Data(SHA256.hash(data:Data(key.utf8))),
+                                 expires:ProcessInfo.processInfo.systemUptime+90)
+    }
+    func select(row:CatalogPick,key:String,current:@MainActor ()->Bool) async throws->Choice {
+        guard row.accountBinding==Data(SHA256.hash(data:Data(key.utf8))),
+              ProcessInfo.processInfo.systemUptime<row.expires else { throw CB2R8IntakeFailure.association }
+        var bound=self
+        bound.pinnedCatalog=row
+        return try await bound.select(master:row.master,key:key) {
+            ProcessInfo.processInfo.systemUptime<row.expires && current()
+        }
+    }
     private var step:(CB2R8FirstPlayReport.Point)->Void={ _ in }
-    init(step:@escaping (CB2R8FirstPlayReport.Point)->Void) {
+    private var observedText:(CB2R8MPD.TextInventory)->Void={ _ in }
+    init(step:@escaping (CB2R8FirstPlayReport.Point)->Void,
+         observedText:@escaping (CB2R8MPD.TextInventory)->Void={ _ in }) {
         self.init()
         self.step=step
+        self.observedText=observedText
     }
 #endif
     private let api=URL(string:"https://api.real-debrid.com/rest/1.0/")!
@@ -231,6 +324,14 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
         request.httpMethod="GET"
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
         if let bearer { request.setValue("Bearer "+bearer,forHTTPHeaderField:"Authorization") }
+#if CAST_R8_INPLACE
+        // This is the app dispatch boundary. Later MPD/init reads belong
+        // to an already initiated attempt, not a second conversion.
+        if let catalogDispatchUntil,bearer != nil,url.path.hasPrefix("/rest/1.0/streaming/transcode/") {
+            try live(current)
+            guard ProcessInfo.processInfo.systemUptime<catalogDispatchUntil else { throw CB2R8IntakeFailure.timeout }
+        }
+#endif
         let (bytes,response)=try await session.bytes(for:request)
         try live(current)
         guard let http=response as? HTTPURLResponse,http.statusCode==200,
@@ -281,6 +382,13 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
               files.filter({ ($0["id"] as? String)==id }).count==1,
               let metadata=endpoint("streaming/mediaInfos/"+id) else { throw CB2R8IntakeFailure.association }
 #if CAST_R8_INPLACE
+        if let pinnedCatalog {
+            guard CB2R8Policy.identical(pinnedCatalog.catalogID,id) else { throw CB2R8IntakeFailure.association }
+            if let bytes=pinnedCatalog.bytes,
+               CB2R8Policy.unsigned(file["filesize"],upper:9_007_199_254_740_991) != bytes {
+                throw CB2R8IntakeFailure.association
+            }
+        }
         step(.metadata)
 #endif
         let raw=try await get(metadata,bearer:key,max:1_000_000,until:until,current:current)
@@ -329,6 +437,8 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
         // selected delivery. Codec/geometry/timing are validated from byte
         // structure at the receiver before a media fragment is accepted.
 #if CAST_R8_INPLACE
+        try live(current)
+        observedText(plan.textInventory)
         step(.initPair)
 #endif
         async let v=get(plan.video.initialization,bearer:nil,max:1_048_576,until:until,current:current)
@@ -351,11 +461,32 @@ enum CB2R8MPD {
     struct Plan {
         let durationMs:Int
         let video,audio:Track
+#if CAST_R8_INPLACE
+        let textInventory:TextInventory
+#endif
     }
+#if CAST_R8_INPLACE
+    // A snapshot of declarations in this A/V plan's existing MPD. Counts
+    // are not availability, transcript completeness or verified selection.
+    struct TextInventory: Encodable, Equatable {
+        var declarations=0, english=0, englishRegional=0, unresolved=0
+        var englishMain=0, englishForced=0, englishAccessOrSDH=0, englishRoleUnknown=0
+        var englishMainSingleVTT=0
+        var cut=false
+    }
+#endif
     private final class Node {
+#if CAST_R8_INPLACE
+        let name:String, attributes:[String:String], namespace:String
+        var children=[Node](), text=""
+        init(_ name:String,_ attributes:[String:String],namespace:String) {
+            self.name=name;self.attributes=attributes;self.namespace=namespace
+        }
+#else
         let name:String, attributes:[String:String]
         var children=[Node](), text=""
         init(_ name:String,_ attributes:[String:String]) { self.name=name;self.attributes=attributes }
+#endif
         func list(_ name:String)->[Node] { children.filter { $0.name==name } }
         func single(_ name:String)throws->Node? {
             let hits=list(name)
@@ -373,7 +504,11 @@ enum CB2R8MPD {
                   attributeDict.keys.allSatisfy({ !$0.contains(":") || ["xsi:schemaLocation","xmlns:xsi","xml:lang"].contains($0) }),
                   !["ContentProtection","SegmentBase","SegmentList","Location","PatchLocation"].contains(elementName)
             else { bad=true;parser.abortParsing();return }
+#if CAST_R8_INPLACE
+            let node=Node(elementName,attributeDict,namespace:namespaceURI ?? "")
+#else
             let node=Node(elementName,attributeDict)
+#endif
             if let parent=stack.last { parent.children.append(node) }
             else if root==nil { root=node }
             else { bad=true;parser.abortParsing();return }
@@ -441,6 +576,105 @@ enum CB2R8MPD {
         else { throw CB2R8IntakeFailure.resource }
         return Track(id:id,initialization:initialization)
     }
+#if CAST_R8_INPLACE
+    // BEGIN R8 MPD TEXT INVENTORY
+    private static func textWord(_ node:Node,_ key:String)->String {
+        guard let value=node.attributes[key],value.utf8.count<=96 else { return "" }
+        return value.lowercased()
+    }
+    private static func textKind(_ node:Node)->(declared:Bool,av:Bool,format:String) {
+        let type=textWord(node,"contentType"), mime=textWord(node,"mimeType"), codec=textWord(node,"codecs")
+        let format=mime=="text/vtt" ? "vtt" : mime=="application/ttml+xml" ? "ttml" :
+            (codec=="wvtt" || codec=="stpp" ? codec : "")
+        let declared=["text","subtitle","subtitles","caption","captions"].contains(type) ||
+                     mime.hasPrefix("text/") || !format.isEmpty || mime=="application/x-subrip"
+        let av=["audio","video"].contains(type) || mime.hasPrefix("audio/") || mime.hasPrefix("video/") ||
+               codec.hasPrefix("avc") || codec.hasPrefix("mp4a")
+        return (declared,av,format)
+    }
+    private static func textBase(_ node:Node,below base:URL?,origin:URL,
+                                 leaf:Bool=false)->URL? {
+        guard let base else { return nil }
+        guard !node.children.contains(where: { ["SegmentTemplate","SegmentList","SegmentBase"].contains($0.name) }) else { return nil }
+        let options=node.list("BaseURL")
+        if options.isEmpty { return leaf ? nil : base }
+        guard options.count==1,let item=options.first,item.namespace==node.namespace,
+              item.attributes.isEmpty,item.children.isEmpty,
+              let next=CB2R8Policy.initLocator(item.text.trimmingCharacters(in:.whitespacesAndNewlines),below:base,manifest:origin)
+        else { return nil }
+        return next
+    }
+    private static func inventory(_ root:Node,_ period:Node,origin:URL)->TextInventory {
+        var out=TextInventory(),left=512
+        let actual="urn:mpeg:dash:role:2011"
+        let sharedBase=textBase(period,below:textBase(root,below:origin,origin:origin),origin:origin)
+        for set in period.list("AdaptationSet") {
+            guard left>0 else { out.cut=true; return out }
+            left-=1
+            let a=textKind(set),representations=set.list("Representation")
+            // An empty text adaptation still makes a text declaration, but
+            // there is no selectable representation to infer anything from.
+            if representations.isEmpty {
+                if a.declared { out.declarations+=1;out.unresolved+=1 }
+                continue
+            }
+            let candidateBase=textBase(set,below:sharedBase,origin:origin)
+            for rep in representations {
+                guard left>0 else { out.cut=true;return out }
+                left-=1
+                let r=textKind(rep)
+                guard a.declared || r.declared else { continue }
+                out.declarations+=1
+                let levels=[set,rep]
+                guard levels.allSatisfy({ $0.namespace==root.namespace }),
+                      !a.av,!r.av,a.format.isEmpty || r.format.isEmpty || a.format==r.format,
+                      levels.allSatisfy({ !$0.children.contains(where: { ["SubRepresentation","ContentComponent"].contains($0.name) }) })
+                else { out.unresolved+=1; continue }
+                // lang is a track declaration. A document's xml:lang labels
+                // the XML, not the programme. Only cross-check xml:lang here.
+                func canonical(_ value:String)->String { value=="eng" ? "en" : value }
+                let tags=levels.filter { $0.attributes["lang"] != nil }.map { canonical(textWord($0,"lang")) }
+                let xml=levels.filter { $0.attributes["xml:lang"] != nil }.map { canonical(textWord($0,"xml:lang")) }
+                guard let lang=tags.first,lang.range(of:#"^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$"#,options:.regularExpression) != nil,
+                      !["und","zxx","mul","mis","unk","xxx"].contains(lang),
+                      (tags+xml).allSatisfy({ $0==lang }) else { out.unresolved+=1;continue }
+                if lang.hasPrefix("en-") || lang.hasPrefix("eng-") { out.englishRegional+=1;continue }
+                guard lang=="en" else { continue }
+                out.english+=1
+                let descriptors=levels.flatMap { $0.children }.filter {
+                    ["Role","Accessibility","EssentialProperty","SupplementalProperty"].contains($0.name)
+                }
+                let roles=descriptors.filter { $0.name=="Role" }
+                guard descriptors.count<=32,
+                      descriptors.allSatisfy({ $0.namespace==root.namespace && $0.children.isEmpty }),
+                      roles.allSatisfy({ $0.attributes["schemeIdUri"]==actual }) else {
+                    out.englishRoleUnknown+=1;continue
+                }
+                let wanted=roles.map { textWord($0,"value") }
+                let forced=wanted.contains("forced-subtitle")
+                let access=wanted.contains("caption") || descriptors.contains { $0.name=="Accessibility" }
+                if forced && access { out.englishRoleUnknown+=1 }
+                else if forced { out.englishForced+=1 }
+                else if access { out.englishAccessOrSDH+=1 }
+                else if wanted.contains("main"),wanted.allSatisfy({ ["main","subtitle"].contains($0) }),
+                        descriptors.allSatisfy({ $0.name=="Role" }) {
+                    out.englishMain+=1
+                    // This is a shape hint on this very row, never a request.
+                    let codec=rep.attributes["codecs"] ?? set.attributes["codecs"]
+                    let mime=rep.attributes["mimeType"] ?? set.attributes["mimeType"]
+                    if mime=="text/vtt",codec==nil,
+                       let address=textBase(rep,below:candidateBase,origin:origin,leaf:true),
+                       address != origin,!address.absoluteString.hasSuffix("/"),
+                       address.pathExtension.lowercased()=="vtt" {
+                        out.englishMainSingleVTT+=1
+                    }
+                } else { out.englishRoleUnknown+=1 }
+            }
+        }
+        return out
+    }
+    // END R8 MPD TEXT INVENTORY
+#endif
     static func parse(_ bytes:Data,origin:URL)throws->Plan {
         guard bytes.count<=2_000_000,let utf8=String(data:bytes,encoding:.utf8),
               !utf8.utf8.contains(0),utf8.range(of:#"<!\s*(?:DOCTYPE|ENTITY)"#,options:[.regularExpression,.caseInsensitive])==nil
@@ -455,7 +689,11 @@ enum CB2R8MPD {
         let v=try track(root:root,period:period,kind:"video",origin:origin)
         let a=try track(root:root,period:period,kind:"audio",origin:origin)
         guard v.id != a.id, v.initialization != a.initialization else { throw CB2R8IntakeFailure.shape }
+#if CAST_R8_INPLACE
+        return Plan(durationMs:duration,video:v,audio:a,textInventory:inventory(root,period,origin:origin))
+#else
         return Plan(durationMs:duration,video:v,audio:a)
+#endif
     }
 }
 

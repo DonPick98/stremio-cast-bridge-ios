@@ -281,10 +281,31 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 }
 
 @MainActor private struct R8InPlaceScreen:View {
+    @Environment(\.scenePhase) private var phase
+    @State private var scene=UUID()
+    @State private var latestPhase:ScenePhase?
     @State private var handoffAttempt=false
     var body:some View {
-        CB2PreviewView()
-            .onOpenURL { _ in handoffAttempt=true }
+        CB2PreviewView(directScene:scene)
+            .onAppear { if latestPhase==nil { latestPhase=phase } }
+            .onOpenURL { url in
+                let current=latestPhase ?? phase
+                if !CB2PreviewModel.shared.offerDirect(url,scene:scene,phase:current),
+                   CB2R8DirectHandoff.candidate(url)==nil,current == .active {
+                    handoffAttempt=true
+                }
+            }
+            .onChange(of:phase) { value in
+                latestPhase=value
+                CB2PreviewModel.shared.updateDirect(scene:scene,phase:value)
+            }
+            .onReceive(NotificationCenter.default.publisher(for:UIApplication.didBecomeActiveNotification)) { _ in
+                CB2PreviewModel.shared.updateDirect(scene:scene)
+            }
+            .onReceive(NotificationCenter.default.publisher(for:UIApplication.didEnterBackgroundNotification)) { _ in
+                CB2PreviewModel.shared.leaveDirect(scene:scene)
+            }
+            .onDisappear { CB2PreviewModel.shared.leaveDirect(scene:scene) }
             .alert("Sorgente per il percorso classico",isPresented:$handoffAttempt) {
                 Button("OK",role:.cancel){}
             } message: {
