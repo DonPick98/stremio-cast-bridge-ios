@@ -10,7 +10,7 @@ concurrency:
 jobs:
   package:
     if: github.event_name == 'push' && github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/r8-inplace-catalog'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -20,13 +20,14 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
           xcodebuild -version
+          test "$(xcodebuild -version | sed -n '1p')" = "Xcode 26.6"
           test "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 18
           printf '%s  %s\n' 77feda2a81b0e7a517a0f21426212f6475b3add5cda13462ef399e03f3da4dba Podfile.lock | shasum -a 256 -c
           CAST_ENGINE_ASS_TEST=0 pod install --deployment --silent
           cmp Podfile.lock Pods/Manifest.lock
-          if ! xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -jobs 2 -derivedDataPath "$RUNNER_TEMP/r8" CAST_BUILD_VARIANT=RETAIL CAST_PLIST_RETAIL=CastRemote/Info-R8-InPlace.plist CAST_R8_INPLACE_FLAG=CAST_R8_INPLACE CAST_R8_TRIAL_RECEIVER_APP_ID=89E610E0 CAST_BRIDGE_RECEIVER_APP_ID=CC1AD845 CAST_PREVIEW_FLAG= CAST_ENGINE_VALIDATION= CURRENT_PROJECT_VERSION=94 SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$RUNNER_TEMP/r8-build.log" 2>&1; then
+          if ! xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -jobs 2 -derivedDataPath "$RUNNER_TEMP/r8" CAST_BUILD_VARIANT=RETAIL CAST_PLIST_RETAIL=CastRemote/Info-R8-InPlace.plist CAST_R8_INPLACE_FLAG=CAST_R8_INPLACE CAST_R8_TRIAL_RECEIVER_APP_ID=89E610E0 CAST_BRIDGE_RECEIVER_APP_ID=CC1AD845 CAST_PREVIEW_FLAG= CAST_ENGINE_VALIDATION= CURRENT_PROJECT_VERSION=94 ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$RUNNER_TEMP/r8-build.log" 2>&1; then
           python3 -B - "$RUNNER_TEMP/r8-build.log" <<'PY'
           import pathlib,re,sys
           for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines():
