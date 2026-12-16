@@ -173,7 +173,13 @@ import GoogleCast
         if !fresh, current(), r.delivery == record.delivery, r.generation == record.generation,
            r.closed == true, r.lease == nil, r.status == nil {
             guard try CB2Vault.read(scope)?.delivery == record.delivery else { throw CB2Failure.changed }
+#if CAST_R8_INPLACE
+            try CB2Vault.clear(scope)
+            try? CB2Vault.clearR8Hint(expires:record.expires)
+            detach()
+#else
             try CB2Vault.clear(scope); detach()
+#endif
             throw CB2Failure.closed(record.delivery)
         }
         guard current(), r.delivery == record.delivery, r.generation == record.generation,
@@ -279,10 +285,18 @@ import GoogleCast
         }
     }
     func start(_ request:any CB2PlayableRequest) async throws -> CB2Status {
+#if CAST_R8_INPLACE
+        guard !R8InPlaceBoot.restoreOnly, try CB2Vault.r8ResumeHint()==nil else { throw CB2Failure.busy }
+#endif
         let job = try begin(); defer { finish(job) }
         try request.validate()
         guard owner == nil, try CB2Vault.read(scope) == nil else { throw CB2Failure.busy }
         try request.begin()
+#if CAST_R8_INPLACE
+        // The authorization to read DASH bytes is separately bounded by
+        // mediaUntil. A paused or ended delivery may still need STOP/status
+        // after that resource deadline; do not expire the control key then.
+#endif
         let o = CB2Owner(scope:scope, delivery:try CB2Wire.nonce(), audio:request.audio, source:request.source,
                          revision:request.revision, generation:1, expires:Int(Date().timeIntervalSince1970)+86_400,
                          choice:try CB2Wire.nonce(), loadIssued:false, secret:P256.Signing.PrivateKey().rawRepresentation)
@@ -323,12 +337,24 @@ import GoogleCast
         // signed read under that key; no speculative replay or fallback.
         let savedScope = scope
         var attempted = false
+#if CAST_R8_INPLACE
+        var hintReserved=false
+#endif
         do {
             try request.validate() // after Keychain, before encoding
             let m = try await send(job,"load",request.loadBody) { [weak self] in
                 guard let self, self.owner?.delivery == o.delivery,
                       self.scope == savedScope, self.owner?.choice == o.choice,
                       self.owner?.loadIssued == true, current() else { return false }
+#if CAST_R8_INPLACE
+                if request.sourceProof=="r8mpd1" {
+                    // This callback returns directly into sendTextMessage on
+                    // the main actor. No flash write during the async staging.
+                    do { try CB2Vault.reserveR8Hint(expires:o.expires);hintReserved=true }
+                    catch { return false }
+                    guard (try? self.check(job)) != nil,current() else { return false }
+                }
+#endif
                 attempted = true
                 return true
             }
@@ -337,6 +363,11 @@ import GoogleCast
             // Read only what that same owner actually has.
             return try await read(job)
         } catch {
+#if CAST_R8_INPLACE
+            // Clear only the hint this attempt reserved and only if the final
+            // synchronous dispatch fence did not grant permission to send.
+            if !attempted && hintReserved { try? CB2Vault.clearR8Hint(expires:o.expires) }
+#endif
             if !attempted, let stored = try? CB2Vault.read(savedScope), stored.delivery == o.delivery {
                 try? CB2Vault.clear(savedScope)
                 if operation == job, owner?.delivery == o.delivery {
@@ -421,7 +452,14 @@ import GoogleCast
             guard r.level == level else { throw CB2Failure.uncertain }
         } else { guard r.accepted == true else { throw CB2Failure.uncertain } }
         if case .stop = action {
+#if CAST_R8_INPLACE
+            let expiry=owner?.expires
+            try CB2Vault.clear(scope)
+            if let expiry { try? CB2Vault.clearR8Hint(expires:expiry) }
+            detach(); return nil
+#else
             try CB2Vault.clear(scope); detach(); return nil
+#endif
         }
         return try await read(job)
     }

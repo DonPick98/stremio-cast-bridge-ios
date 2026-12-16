@@ -1,15 +1,15 @@
 name: R8 in-place iPhoneOS compile verification (sealed)
 on:
   push:
-    branches: [test/r8-inplace-compile]
+    branches: [test/r8-inplace-reopen]
 permissions:
   contents: read
 concurrency:
-  group: r8-inplace-compile
+  group: r8-inplace-reopen
   cancel-in-progress: false
 jobs:
   package:
-    if: github.event_name == 'push' && github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/r8-inplace-compile'
+    if: github.event_name == 'push' && github.repository == 'DonPick98/stremio-cast-bridge-ios' && github.ref == 'refs/heads/test/r8-inplace-reopen'
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -26,7 +26,7 @@ jobs:
           printf '%s  %s\n' 77feda2a81b0e7a517a0f21426212f6475b3add5cda13462ef399e03f3da4dba Podfile.lock | shasum -a 256 -c
           CAST_ENGINE_ASS_TEST=0 pod install --deployment --silent
           cmp Podfile.lock Pods/Manifest.lock
-          if ! xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -jobs 2 -derivedDataPath "$RUNNER_TEMP/r8" CAST_BUILD_VARIANT=RETAIL CAST_PLIST_RETAIL=CastRemote/Info-R8-InPlace.plist CAST_R8_INPLACE_FLAG=CAST_R8_INPLACE CAST_R8_TRIAL_RECEIVER_APP_ID=89E610E0 CAST_BRIDGE_RECEIVER_APP_ID=CC1AD845 CAST_PREVIEW_FLAG= CAST_ENGINE_VALIDATION= CURRENT_PROJECT_VERSION=91 SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$RUNNER_TEMP/r8-build.log" 2>&1; then
+          if ! xcodebuild -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -jobs 2 -derivedDataPath "$RUNNER_TEMP/r8" CAST_BUILD_VARIANT=RETAIL CAST_PLIST_RETAIL=CastRemote/Info-R8-InPlace.plist CAST_R8_INPLACE_FLAG=CAST_R8_INPLACE CAST_R8_TRIAL_RECEIVER_APP_ID=89E610E0 CAST_BRIDGE_RECEIVER_APP_ID=CC1AD845 CAST_PREVIEW_FLAG= CAST_ENGINE_VALIDATION= CURRENT_PROJECT_VERSION=92 SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$RUNNER_TEMP/r8-build.log" 2>&1; then
           python3 -B - "$RUNNER_TEMP/r8-build.log" <<'PY'
           import pathlib,re,sys
           for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines():
@@ -50,7 +50,7 @@ jobs:
           for target, ident in ((app, "app.example.castbridge"), (widget, "app.example.castbridge.liveactivity")):
               plist = plistlib.loads((target/"Info.plist").read_bytes())
               assert plist["CFBundleIdentifier"] == ident, (ident, plist["CFBundleIdentifier"])
-              assert (plist["CFBundleShortVersionString"],str(plist["CFBundleVersion"])) == ("0.8.27","91")
+              assert (plist["CFBundleShortVersionString"],str(plist["CFBundleVersion"])) == ("0.8.27","92")
               assert plist["CFBundleSupportedPlatforms"] == ["iPhoneOS"]
               assert "ALTBundleIdentifier" not in plist
               if target == widget:
@@ -74,9 +74,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/package/Payload"
           ditto "$APP" "$RUNNER_TEMP/package/Payload/CastRemote.app"
           cd "$RUNNER_TEMP/package"
-          zip -qry "$RUNNER_TEMP/CastBridge-R8-inplace-unsigned.ipa" Payload
+          zip -qry "$RUNNER_TEMP/CastBridge-R8-inplace92-unsigned.ipa" Payload
           cd "$RUNNER_TEMP"
-          unzip -tq CastBridge-R8-inplace-unsigned.ipa
+          unzip -tq CastBridge-R8-inplace92-unsigned.ipa
           mkdir -m 700 "$RUNNER_TEMP/r8-sealed"
           node --input-type=commonjs - "$RUNNER_TEMP" <<'NODE'
           const fs=require('node:fs'), path=require('node:path'), c=require('node:crypto');
@@ -97,23 +97,23 @@ jobs:
           const pub=c.createPublicKey(recipient);
           if(pub.asymmetricKeyType!=='rsa'||pub.asymmetricKeyDetails.modulusLength!==3072||
              c.createHash('sha256').update(pub.export({type:'spki',format:'der'})).digest('hex')!=='61ba6826efce6fd0695d66558854732ea1c039407f81c954541b67e327816446')throw Error('recipient');
-          const ipa=fs.readFileSync(path.join(root,'CastBridge-R8-inplace-unsigned.ipa'));
+          const ipa=fs.readFileSync(path.join(root,'CastBridge-R8-inplace92-unsigned.ipa'));
           const dek=c.randomBytes(32), iv=c.randomBytes(12);
           const wrapped=c.publicEncrypt({key:pub,oaepHash:'sha256',padding:c.constants.RSA_PKCS1_OAEP_PADDING},dek);
           if(wrapped.length!==384)throw Error('envelope');
           const prefix=Buffer.concat([Buffer.from('R8E1'),wrapped,iv]);
           const enc=c.createCipheriv('aes-256-gcm',dek,iv); enc.setAAD(prefix);
           const cipher=Buffer.concat([enc.update(ipa),enc.final()]);
-          fs.writeFileSync(path.join(out,'CastBridge-R8-inplace-unsigned.r8e'),Buffer.concat([prefix,enc.getAuthTag(),cipher]),{flag:'wx',mode:0o600});
+          fs.writeFileSync(path.join(out,'CastBridge-R8-inplace92-unsigned.r8e'),Buffer.concat([prefix,enc.getAuthTag(),cipher]),{flag:'wx',mode:0o600});
           fs.writeFileSync(path.join(out,'plaintext-sha256.txt'),c.createHash('sha256').update(ipa).digest('hex')+'\n',{flag:'wx'});
-          fs.unlinkSync(path.join(root,'CastBridge-R8-inplace-unsigned.ipa'));
+          fs.unlinkSync(path.join(root,'CastBridge-R8-inplace92-unsigned.ipa'));
           NODE
           rm -rf "$RUNNER_TEMP/package" "$RUNNER_TEMP/r8"
       - uses: actions/upload-artifact@v7
         with:
-          name: CastBridge-R8-inplace-sealed
+          name: CastBridge-R8-inplace92-sealed
           path: |
-            ${{ runner.temp }}/r8-sealed/CastBridge-R8-inplace-unsigned.r8e
+            ${{ runner.temp }}/r8-sealed/CastBridge-R8-inplace92-unsigned.r8e
             ${{ runner.temp }}/r8-sealed/plaintext-sha256.txt
           if-no-files-found: error
           retention-days: 1

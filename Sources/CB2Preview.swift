@@ -15,6 +15,59 @@ import UIKit
     private var processing = false
     @Published private var foregroundVisit = UUID()
     @Published private(set) var exportNotice: String?
+#if CAST_R8_INPLACE
+    @Published private(set) var firstPlay=CB2R8FirstPlayReport()
+    @Published private(set) var firstPlayCopied=false
+    private var firstPlayPoint=CB2R8FirstPlayReport.Point.pick
+    private var firstPlayOwner:String?
+    private var firstPlayAttempt:UUID?
+    private weak var firstPlayRequest:CB2R8Request?
+    private func reportAttempt(for request:any CB2PlayableRequest)->UUID? {
+        guard let bound=firstPlayRequest,bound === request else { return nil }
+        return firstPlayAttempt
+    }
+    func preparedR8FirstPlay(_ request:CB2R8Request,attempt:UUID) {
+        guard firstPlayAttempt == attempt else { return }
+        firstPlayRequest=request
+        reportR8(attempt,.requestReady)
+    }
+    func beginFirstPlayReport(_ attempt:UUID) {
+        firstPlay=CB2R8FirstPlayReport();firstPlayCopied=false;firstPlayOwner=nil
+        firstPlayRequest=nil;firstPlayAttempt=attempt
+        reportR8(attempt,.pick)
+    }
+    func reportR8(_ attempt:UUID?,_ point:CB2R8FirstPlayReport.Point,_ result:CB2R8FirstPlayReport.Result = .progress) {
+        guard let attempt, firstPlayAttempt == attempt else { return }
+        firstPlayPoint=point
+        let previousCount=firstPlay.events.count
+        firstPlay.record(point,result,at:uptime)
+        if firstPlay.events.count != previousCount { firstPlayCopied=false }
+    }
+    func firstPlayIssue(_ error:Error, attempt:UUID?) {
+        let issue:CB2R8FirstPlayReport.Result
+        switch error {
+        case is CancellationError: issue = .cancelled
+        case let err as URLError:
+            issue = err.code == .timedOut ? .timeout : err.code == .cancelled ? .cancelled : .network
+        case let err as CB2R8IntakeFailure:
+            switch err {
+            case .timeout: issue = .timeout
+            case .association,.pick: issue = .notMatched
+            case .format,.variant: issue = .unsupported
+            case .gateway,.resource: issue = .responseRefused
+            case .account,.shape: issue = .invalid
+            }
+        default: issue = .notConfirmed
+        }
+        reportR8(attempt,firstPlayPoint,issue)
+    }
+    func copyFirstPlay() {
+        guard UIApplication.shared.applicationState == .active,let text=firstPlay.encoded() else { return }
+        UIPasteboard.general.setItems([["public.utf8-plain-text":text]],
+            options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(300)])
+        firstPlayCopied=true
+    }
+#endif
     // Explicit, foreground-only. The watch loop never creates a report, never
     // writes to the pasteboard and does not add a background heartbeat.
     func copyFieldReport(_ expected:String) {
@@ -234,9 +287,20 @@ import UIKit
     // User action separate from native media intake. Capture the selected
     // TV on the tap, not after a suspension or before selecting the file.
     func acceptR8AV(_ request:CB2R8Request)->Bool {
+#if CAST_R8_INPLACE
+        let reportAttempt=reportAttempt(for:request)
+        reportR8(reportAttempt,.castRequested)
+        guard !R8InPlaceBoot.restoreOnly, !processing, delivery==nil, sender.delivery==nil, offered==nil,checkingReturn==nil,
+              UIApplication.shared.applicationState == .active,
+              let target=try? sender.selectedTarget() else {
+            reportR8(reportAttempt,.castRequested,.notConfirmed)
+            return false
+        }
+#else
         guard !processing, delivery==nil, sender.delivery==nil, offered==nil,checkingReturn==nil,
               UIApplication.shared.applicationState == .active,
               let target=try? sender.selectedTarget() else { return false }
+#endif
         let visit=foregroundVisit
         do {
             try request.bindTarget { [weak self] in
@@ -249,6 +313,9 @@ import UIKit
             defer { processing=false }
             do { try await start(request) }
             catch {
+#if CAST_R8_INPLACE
+                firstPlayIssue(error,attempt:reportAttempt)
+#endif
                 if delivery==nil { message="Avvio non confermato. Nessun secondo invio automatico." }
             }
         }
@@ -266,6 +333,9 @@ import UIKit
     // Paste may confirm a previously observed master. Only a trusted
     // Swift caller with a still-current source and coverage proof can start it.
     private func start(_ request:any CB2PlayableRequest) async throws {
+#if CAST_R8_INPLACE
+        let attempt=request.sourceProof=="r8mpd1" ? reportAttempt(for:request) : nil
+#endif
         try request.validate()
         if let busy = poll {
             poll = nil
@@ -275,8 +345,16 @@ import UIKit
         guard UIApplication.shared.applicationState == .active else { throw CB2Failure.changed }
         try await attach()
         try request.validate()
+#if CAST_R8_INPLACE
+        reportR8(attempt,.channelReady)
+#endif
         let result = try await sender.start(request)
         try request.validate()
+#if CAST_R8_INPLACE
+        if let attempt,firstPlayAttempt == attempt {
+            firstPlayOwner=sender.delivery;reportR8(attempt,.receiverStatus)
+        }
+#endif
         await show(result)
     }
     // A future proof-producing R8 picker may call only this gate. Leave the
@@ -423,6 +501,12 @@ import UIKit
         if owner != delivery { exportNotice = nil }
         if checkingReturn != nil || offered != nil { withdrawOffer() }
         status = state; delivery = owner
+#if CAST_R8_INPLACE
+        if owner == firstPlayOwner, state.route=="dash", state.state=="playing", state.proven,
+           firstPlay.events.contains(where:{$0.point == .channelReady && $0.result == .progress}) {
+            reportR8(firstPlayAttempt,.videoClockObserved)
+        }
+#endif
         guard state.controlsProven, let ms = state.positionMs else {
             message = state.state == "ended" ? "Riproduzione terminata." : "Posizione TV da confermare."
             time = "–:––"
@@ -533,11 +617,24 @@ import UIKit
     var body: some View {
         VStack(spacing:24) {
             HStack { Text("Cast Bridge").font(.title2.bold()); Spacer()
-                if ReceiverConfiguration.independent { CastButton().frame(width:44,height:44) } }
+#if CAST_R8_INPLACE
+                if ReceiverConfiguration.independent && !R8InPlaceBoot.restoreOnly {
+                    CastButton().frame(width:44,height:44)
+                }
+#else
+                if ReceiverConfiguration.independent { CastButton().frame(width:44,height:44) }
+#endif
+            }
             Spacer()
             Image(systemName:"tv").font(.system(size:44))
             Text(model.message).font(.headline).multilineTextAlignment(.center)
             Text(model.time).monospacedDigit().font(.largeTitle)
+#if CAST_R8_INPLACE
+            if !model.firstPlay.events.isEmpty {
+                Button("Copia diagnostica di avvio") { model.copyFirstPlay() }.font(.subheadline)
+                if model.firstPlayCopied { Text("Rapporto anonimo copiato sul telefono.").font(.caption) }
+            }
+#endif
             if let id = model.checkingReturn, model.delivery == nil {
                 let visit = model.pasteVisit
                 VStack(spacing:10) {
@@ -555,9 +652,19 @@ import UIKit
                 Button("Riproduci sulla TV") { model.acceptOffer(id) }
                     .buttonStyle(.borderedProminent)
             }
+#if CAST_R8_INPLACE
+            if R8InPlaceBoot.restoreOnly {
+                if model.delivery==nil {
+                    Text("Attendo la sessione già aperta; non avvierò un altro video.").font(.caption)
+                }
+            } else if model.delivery == nil, model.offered == nil, model.checkingReturn == nil {
+                CB2R8IntakeView(model:model)
+            }
+#else
             if model.delivery == nil, model.offered == nil, model.checkingReturn == nil {
                 CB2R8IntakeView(model:model)
             }
+#endif
             if let delivery = model.delivery {
                 HStack(spacing:28) {
                     control("back","gobackward","Indietro",delivery)
@@ -595,6 +702,9 @@ import UIKit
     @Environment(\.scenePhase) private var phase
     let model:CB2PreviewModel
     @State private var key=""
+#if CAST_R8_INPLACE
+    @State private var savedAccess=false
+#endif
     @State private var master:String?
     @State private var candidate:CB2R8Intake.Choice?
     @State private var prepared:CB2R8Request?
@@ -610,22 +720,44 @@ import UIKit
             Text(notice).font(.footnote).multilineTextAlignment(.center)
             if master==nil && !busy && !consumed && prepared==nil {
                 PasteButton(payloadType:String.self) { values in
+#if CAST_R8_INPLACE
+                    let attempt=UUID()
+                    if phase == .active { model.beginFirstPlayReport(attempt) }
+#endif
                     guard phase == .active, values.count==1,let value=values.first,
                           CB2R8Policy.locator(value,stream:false) != nil else {
+#if CAST_R8_INPLACE
+                        if phase == .active { model.reportR8(attempt,.pick,.notMatched) }
+#endif
                         notice="Serve il link diretto della sorgente, non il nome o il ticket."
                         return
                     }
+#if CAST_R8_INPLACE
+                    nonce=attempt;master=value
+#else
                     nonce=UUID();master=value
+#endif
                     notice="Link acquisito. Verifico solo questa sorgente nel tuo account."
                 }
             }
             if master != nil && prepared == nil && !consumed {
+#if CAST_R8_INPLACE
+                if candidate==nil {
+                    Button("Verifica con l’accesso già salvato") { checkSavingChoice(true) }
+                        .buttonStyle(.bordered).disabled(busy)
+                }
+#endif
                 SecureField("Chiave Real-Debrid",text:$key)
                     .textContentType(.password).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .textFieldStyle(.roundedBorder).disabled(busy || candidate != nil)
                 if candidate==nil {
+                    #if CAST_R8_INPLACE
+                    Button("Verifica con la chiave inserita") { checkSavingChoice(false) }
+                        .buttonStyle(.bordered).disabled(busy || !CB2R8Policy.credential(key))
+#else
                     Button("Verifica la sorgente esatta") { check() }
                         .buttonStyle(.bordered).disabled(busy || !CB2R8Policy.credential(key))
+#endif
                 }
             }
             if candidate != nil && !consumed && !busy {
@@ -653,24 +785,65 @@ import UIKit
         nonce=UUID();work?.cancel();work=nil
         prepared?.withdraw();prepared=nil
         master=nil;key="";candidate=nil;busy=false;consumed=false
+#if CAST_R8_INPLACE
+        savedAccess=false
+#endif
         notice="Copia in Stremio il link diretto del video scelto."
     }
     private func active(_ expected:UUID)->Bool {
         nonce==expected && phase == .active && UIApplication.shared.applicationState == .active
     }
+#if CAST_R8_INPLACE
+    private func checkSavingChoice(_ saved:Bool) {
+        guard !busy,!consumed,master != nil,active(nonce) else { return }
+        savedAccess=saved
+        check()
+    }
+#endif
     private func check() {
+#if CAST_R8_INPLACE
+        guard !busy,!consumed,let master,active(nonce) else { return }
+        let expected=nonce
+        let credential:String
+        do {
+            if savedAccess { credential=try CB2R8SavedAccount.load() }
+            else {
+                guard CB2R8Policy.credential(key) else { return }
+                credential=key
+            }
+        } catch {
+            model.firstPlayIssue(error,attempt:expected)
+            notice="Non c’è un accesso già salvato utilizzabile. Se vuoi, usa la chiave sul telefono."
+            return
+        }
+        if savedAccess { key="" }
+#else
         guard !busy,!consumed,let master,CB2R8Policy.credential(key) else { return }
         let expected=nonce,credential=key
+#endif
         busy=true
         work=Task { @MainActor in
             defer { if nonce==expected { busy=false;work=nil } }
             do {
+#if CAST_R8_INPLACE
+                let intake=CB2R8Intake(step:{ stage in
+                    if active(expected) { model.reportR8(expected,stage) }
+                })
+                let pick=try await intake.select(master:master,key:credential) { active(expected) }
+#else
                 let pick=try await CB2R8Intake().select(master:master,key:credential) { active(expected) }
+#endif
                 guard active(expected) else { return }
+#if CAST_R8_INPLACE
+                model.reportR8(expected,.sourceMatched)
+#endif
                 candidate=pick
                 notice="Ho trovato lo stesso link nell’account. Nessun’altra versione verrà usata."
             } catch {
                 if nonce==expected {
+#if CAST_R8_INPLACE
+                    model.firstPlayIssue(error,attempt:expected)
+#endif
                     key=""
                     notice="Non ho confermato la sorgente o il formato. Non ho avviato conversioni."
                 }
@@ -678,21 +851,53 @@ import UIKit
         }
     }
     private func prepare() {
+#if CAST_R8_INPLACE
+        guard !busy,!consumed,let candidate,active(nonce) else { return }
+        let credential:String
+        do {
+            if savedAccess { credential=try CB2R8SavedAccount.load() }
+            else {
+                guard CB2R8Policy.credential(key) else { return }
+                credential=key
+            }
+        } catch {
+            model.firstPlayIssue(error,attempt:nonce)
+            notice="L’accesso salvato è cambiato o non è disponibile. Ricomincia con la stessa sorgente."
+            return
+        }
+        guard let approval=try? CB2CaptionEvidence.textGate(.previewWithoutText,expected:nil,proof:nil,
+                    now:Int(Date().timeIntervalSince1970)) else { return }
+        let expected=nonce
+#else
         guard !busy,!consumed,let candidate,CB2R8Policy.credential(key),
               let approval=try? CB2CaptionEvidence.textGate(.previewWithoutText,expected:nil,proof:nil,
                     now:Int(Date().timeIntervalSince1970)) else { return }
         let expected=nonce,credential=key
+#endif
         self.candidate=nil;master=nil;key="";busy=true
         notice="Preparo una sola variante della sorgente."
         work=Task { @MainActor in
             defer { if nonce==expected { busy=false;work=nil } }
             do {
+#if CAST_R8_INPLACE
+                let intake=CB2R8Intake(step:{ stage in
+                    if active(expected) { model.reportR8(expected,stage) }
+                })
+                let ready=try await intake.prepare(candidate,key:credential,approval:approval) { active(expected) }
+#else
                 let ready=try await CB2R8Intake().prepare(candidate,key:credential,approval:approval) { active(expected) }
+#endif
                 guard active(expected) else { return }
+#if CAST_R8_INPLACE
+                model.preparedR8FirstPlay(ready,attempt:expected)
+#endif
                 prepared=ready
                 notice="Sorgente preparata. L’avvio e le immagini saranno verificati sul ricevitore."
             } catch {
                 if nonce==expected {
+#if CAST_R8_INPLACE
+                    model.firstPlayIssue(error,attempt:expected)
+#endif
                     consumed=true
                     notice="Non ho confermato la preparazione. Nessun tentativo automatico."
                 }

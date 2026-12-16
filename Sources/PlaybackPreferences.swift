@@ -1,4 +1,7 @@
 import Foundation
+#if CAST_R8_INPLACE
+import CoreFoundation
+#endif
 
 enum PlaybackPreferences {
     static let appSettingKeys = ["cast.background.extended","cast.series.autoplay","cast.series.autoplayDelay","cast.series.matchSource","cast.series.specials","cast.series.webFallback","cast.series.autoReturn","cast.series.sourceAttempts","cast.preferred.audio","cast.preferred.subtitle","cast.preferred.subtitleSource"]
@@ -306,3 +309,65 @@ struct EpisodeAutoplayWait {
     }
 }
 
+
+#if CAST_R8_INPLACE
+// A portable preferences snapshot, not an app/container or credential backup.
+enum CastPreferencesArchive {
+    enum Invalid:Error { case format }
+    static let maxBytes=4096
+    private enum Rule {
+        case bool, values(Set<String>), seconds(Set<Int>)
+        func check(_ input:Any)->Any? {
+            switch self {
+            case .bool:
+                guard let n=input as? NSNumber,CFGetTypeID(n)==CFBooleanGetTypeID() else { return nil }
+                return n.boolValue
+            case .seconds(let allowed):
+                guard let n=input as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
+                      let value=allowed.first(where:{ Double($0)==n.doubleValue }) else { return nil }
+                return value
+            case .values(let allowed):
+                guard let value=input as? String,allowed.contains(value) else { return nil }
+                return value
+            }
+        }
+    }
+    private static let languages:Set<String> = ["auto","en","it","fr","de","es","ja","ko","pt","zh","ru"]
+    private static let rules:[String:Rule] = [
+        "cast.series.autoplay":.bool, "cast.series.autoplayDelay":.seconds([0,5,10,15]),
+        "cast.series.specials":.bool, "cast.series.webFallback":.bool,
+        "cast.series.autoReturn":.bool,
+        "cast.controls.seekStep":.seconds([10,15,30,60]),
+        "cast.preferred.audio":.values(languages),
+        "cast.preferred.subtitle":.values(languages.union(["none"])),
+        "cast.preferred.subtitleSource":.values(["internal","external","externalOnly"])
+    ]
+    static func pack(_ defaults:UserDefaults = .standard)throws -> Data {
+        var items=[String:Any]()
+        for (key,rule) in rules {
+            if let value=defaults.object(forKey:key),let safe=rule.check(value) { items[key]=safe }
+        }
+        let bytes=try JSONSerialization.data(withJSONObject:["format":"castbridge-settings.1","settings":items],options:[.sortedKeys])
+        guard bytes.count<=maxBytes else { throw Invalid.format }
+        return bytes
+    }
+    private static func unpack(_ data:Data)throws -> [String:Any] {
+        guard !data.isEmpty, data.count<=maxBytes,
+              let root=try JSONSerialization.jsonObject(with:data) as? [String:Any],
+              Set(root.keys)==["format","settings"],root["format"] as? String=="castbridge-settings.1",
+              let items=root["settings"] as? [String:Any],items.count<=rules.count
+        else { throw Invalid.format }
+        var values=[String:Any]()
+        for (key,value) in items {
+            guard let item=rules[key]?.check(value) else { throw Invalid.format }
+            values[key]=item
+        }
+        return values
+    }
+    static func count(_ data:Data)throws -> Int { try unpack(data).count }
+    static func restore(_ data:Data,defaults:UserDefaults = .standard)throws {
+        let values=try unpack(data)
+        for (key,value) in values { defaults.set(value,forKey:key) }
+    }
+}
+#endif

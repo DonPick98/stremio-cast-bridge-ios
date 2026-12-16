@@ -10,12 +10,27 @@ enum R8InPlaceBoot {
         @Published fileprivate(set) var value=Route.classic
     }
     enum Route { case waiting, classic, trial }
-    static let nextKey = "cast.r8inplace.oneLaunchUntil"
+    private static let nextKey = "cast.r8inplace.oneLaunchUntil"
+    private static let ticketFile = "CastBridge-R8-next-launch.1"
+    private static func ticketURL() throws -> URL {
+        try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,
+                                    appropriateFor:nil,create:true).appendingPathComponent(ticketFile)
+    }
+    private static func launchExpiry() -> Double? {
+        // Old Defaults state is deliberately not authoritative after update.
+        UserDefaults.standard.removeObject(forKey:nextKey)
+        guard let url=try? ticketURL(),let reader=try? FileHandle(forReadingFrom:url) else { return nil }
+        defer { try? reader.close() }
+        guard let bytes=try? reader.read(upToCount:65),!bytes.isEmpty,bytes.count<=64,
+              let value=String(data:bytes,encoding:.utf8),let end=Double(value) else { return nil }
+        return end
+    }
     private static var configured=false
     private static var expires:Double?
     static var allowsClassicControls:Bool { route.value == .classic }
     private(set) static var requestedReceiver:String?
     private(set) static var selectedReceiver:String?
+    private(set) static var restoreOnly=false
     static var isTrial:Bool { selectedReceiver != nil }
     static var canOffer:Bool { configuredID(Bundle.main.infoDictionary ?? [:]) != nil }
 
@@ -38,28 +53,41 @@ enum R8InPlaceBoot {
         else { return nil }
         return trial
     }
-    static func choose(_ info:[String:Any], expires:Double?, now:Double,
-                       interactive:Bool, openingURL:Bool) -> String? {
-        guard interactive,!openingURL,let expires,expires.isFinite,now.isFinite,
+    static func choiceAtBoot(_ info:[String:Any], expires:Double?, now:Double,
+                             openingURL:Bool) -> String? {
+        guard !openingURL,let expires,expires.isFinite,now.isFinite,
               now<expires,expires-now<=180 else { return nil }
         return configuredID(info)
     }
     // END R8 INPLACE PURE GUARD
 
-    static func configure(interactive:Bool, openingURL:Bool) {
+    @MainActor static func configure(openingURL:Bool) {
         guard !configured else { return }
         configured=true
-        let defaults=UserDefaults.standard
-        let date=defaults.object(forKey:nextKey) as? Double
-        defaults.removeObject(forKey:nextKey)
-        requestedReceiver=choose(Bundle.main.infoDictionary ?? [:],expires:date,
-                 now:Date().timeIntervalSince1970,interactive:interactive,openingURL:openingURL)
-        expires=date
+        let date=launchExpiry()
+        // didFinishLaunching may run before scene activation. An already
+        // armed visit may show a chooser, but only a foreground tap can select R8.
+        let info=Bundle.main.infoDictionary ?? [:]
+        if !openingURL, let end=try? CB2Vault.r8ResumeHint(),
+           let id=configuredID(info) {
+            // The hint only proposes entering the profile. It is not a
+            // session identifier or authority to pair, launch or LOAD.
+            restoreOnly=true
+            requestedReceiver=id
+            expires=Double(end)
+        } else {
+            requestedReceiver=choiceAtBoot(info,expires:date,
+                           now:Date().timeIntervalSince1970,openingURL:openingURL)
+            expires=date
+        }
+        if requestedReceiver == nil { cancel() }
         route.value=requestedReceiver == nil ? .classic : .waiting
     }
     @MainActor static func selectTrial(interactive:Bool) -> Bool {
         guard interactive, route.value == .waiting, selectedReceiver == nil,
               let id=requestedReceiver,let expires,Date().timeIntervalSince1970<expires else { return false }
+        if restoreOnly, (try? CB2Vault.r8ResumeHint()) != Int(expires) { return false }
+        cancel()
         selectedReceiver=id
         requestedReceiver=nil
         AppDelegate.configureCast()
@@ -68,14 +96,22 @@ enum R8InPlaceBoot {
     }
     @MainActor static func selectClassic() {
         guard route.value == .waiting else { return }
+        cancel()
         requestedReceiver=nil
         AppDelegate.configureCast()
         route.value = .classic
     }
-    static func arm() {
-        UserDefaults.standard.set(Date().timeIntervalSince1970+180,forKey:nextKey)
+    static func arm() -> Bool {
+        do {
+            let end=Date().timeIntervalSince1970+180
+            try Data(String(end).utf8).write(to:ticketURL(),options:.atomic)
+            return true
+        } catch { return false }
     }
-    static func cancel() { UserDefaults.standard.removeObject(forKey:nextKey) }
+    static func cancel() {
+        UserDefaults.standard.removeObject(forKey:nextKey)
+        if let file=try? ticketURL() { try? FileManager.default.removeItem(at:file) }
+    }
 }
 #endif
 
@@ -83,8 +119,7 @@ enum R8InPlaceBoot {
 @MainActor final class AppDelegate: NSObject, UIApplicationDelegate {
     private static var castConfigured=false
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        R8InPlaceBoot.configure(interactive:application.applicationState != .background,
-                                openingURL:launchOptions?[.url] != nil)
+        R8InPlaceBoot.configure(openingURL:launchOptions?[.url] != nil)
         if R8InPlaceBoot.requestedReceiver == nil { Self.configureCast() }
         return true
     }
@@ -158,6 +193,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     @StateObject private var controller = CastController()
 #if CAST_R8_INPLACE
     @State private var armed = false
+    @State private var armFailed = false
     @State var initialURL:URL? = nil
     init(initialURL:URL?=nil) { _initialURL=State(initialValue:initialURL) }
 #endif
@@ -194,8 +230,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                         } else {
                             Button("Prova R8 al prossimo avvio") {
                                 guard controller.canArmR8Trial else { return }
-                                R8InPlaceBoot.arm();armed=true
+                                armed=R8InPlaceBoot.arm()
+                                armFailed = !armed
                             }.font(.caption).padding(8).disabled(!controller.canArmR8Trial)
+                            if armFailed {
+                                Text("Non ho salvato l’avvio della prova. Il Cast classico resta attivo.")
+                                    .font(.caption).padding(8)
+                            }
                         }
                     }
                 }
@@ -215,7 +256,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             case .waiting:
                 VStack(spacing:18) {
                     Text("Cast Bridge").font(.title2)
-                    Button("Entra nella prova R8") {
+                    Button(R8InPlaceBoot.restoreOnly ? "Riprendi i controlli R8" : "Entra nella prova R8") {
                         guard route == .waiting else { return }
                         guard R8InPlaceBoot.selectTrial(interactive:UIApplication.shared.applicationState == .active) else {
                             classic(nil);return

@@ -25,6 +25,66 @@ enum CB2R8IntakeFailure: Error {
     case pick, account, gateway, shape, association, format, variant, resource, timeout
 }
 
+#if CAST_R8_INPLACE
+// BEGIN R8 FIRST-PLAY REPORT
+// Fixed local vocabulary: no API/provider text, resource names, URLs,
+// identifiers, signatures, media timestamps, credentials or receiver names.
+struct CB2R8FirstPlayReport: Encodable {
+    static let version="r8-first-play.1"
+    enum Point: String,Codable {
+        case pick, downloads, metadata, sourceMatched, conversion, manifest,
+             initPair, requestReady, castRequested, channelReady, receiverStatus,
+             videoClockObserved
+    }
+    enum Result: String,Codable {
+        case progress, network, timeout, responseRefused, notMatched,
+             unsupported, invalid, notConfirmed, cancelled
+    }
+    struct Event:Codable { let point:Point; let result:Result; let elapsedMs:Int }
+    let format=CB2R8FirstPlayReport.version
+    private(set) var events=[Event]()
+    private var start:Double?
+    private enum CodingKeys:String,CodingKey { case format,events }
+    mutating func record(_ point:Point,_ result:Result,at now:Double) {
+        guard now.isFinite,now>=0,events.count<32 else { return }
+        if events.contains(where: { $0.point==point && $0.result==result }) { return }
+        if start==nil { start=now }
+        guard let start,now>=start else { return }
+        let elapsed=Int(min(3_600_000,((now-start)*10).rounded(.down)*100))
+        let ms=max(events.last?.elapsedMs ?? 0,elapsed)
+        events.append(Event(point:point,result:result,elapsedMs:ms))
+    }
+    func encoded()->String? {
+        guard !events.isEmpty else { return nil }
+        let encoder=JSONEncoder()
+        encoder.outputFormatting=[.sortedKeys]
+        return (try? encoder.encode(self)).flatMap{ String(data:$0,encoding:.utf8) }
+    }
+}
+// END R8 FIRST-PLAY REPORT
+
+// Only called on a user-initiated Verify/Prepare, never on a view update or
+// network error. If both entries are configured for different accounts, no
+// invisible preference is chosen and neither token is tried automatically.
+enum CB2R8SavedAccount {
+    static func unique(_ a:String?,_ b:String?) -> String? {
+        switch (a,b) {
+        case (let value?,nil),(nil,let value?):
+            return CB2R8Policy.credential(value) ? value : nil
+        case (let left?,let right?):
+            return CB2R8Policy.identical(left,right) && CB2R8Policy.credential(left) ? left : nil
+        default:return nil
+        }
+    }
+    static func load() throws -> String {
+        let a=try AddonConfigStore.load(provider:"torrentio")?.realDebridKey
+        let b=try AddonConfigStore.load(provider:"comet")?.realDebridKey
+        guard let v=unique(a,b) else { throw CB2R8IntakeFailure.account }
+        return v
+    }
+}
+#endif
+
 enum CB2R8Policy {
     enum Route: String, Equatable { case direct, remux, original, high, unsupported }
 
@@ -136,6 +196,13 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
     }
     private let session:URLSession
     private let ownsSession:Bool
+#if CAST_R8_INPLACE
+    private var step:(CB2R8FirstPlayReport.Point)->Void={ _ in }
+    init(step:@escaping (CB2R8FirstPlayReport.Point)->Void) {
+        self.init()
+        self.step=step
+    }
+#endif
     private let api=URL(string:"https://api.real-debrid.com/rest/1.0/")!
     init(session:URLSession?=nil) {
         if let session { self.session=session; ownsSession=false;return }
@@ -204,12 +271,18 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
         guard CB2R8Policy.locator(master,stream:false) != nil else { throw CB2R8IntakeFailure.pick }
         guard CB2R8Policy.credential(key),let catalogue=endpoint("downloads?limit=100&page=1") else { throw CB2R8IntakeFailure.account }
         let until=ProcessInfo.processInfo.systemUptime+35
+#if CAST_R8_INPLACE
+        step(.downloads)
+#endif
         let list=try await get(catalogue,bearer:key,max:1_000_000,until:until,current:current)
         guard let files=try JSONSerialization.jsonObject(with:list) as? [[String:Any]],files.count<=100 else { throw CB2R8IntakeFailure.shape }
         let matches=files.filter { if let download=$0["download"] as? String { return CB2R8Policy.identical(download,master) };return false }
         guard matches.count==1,let file=matches.first,let id=file["id"] as? String,CB2R8Policy.id(id),
               files.filter({ ($0["id"] as? String)==id }).count==1,
               let metadata=endpoint("streaming/mediaInfos/"+id) else { throw CB2R8IntakeFailure.association }
+#if CAST_R8_INPLACE
+        step(.metadata)
+#endif
         let raw=try await get(metadata,bearer:key,max:1_000_000,until:until,current:current)
         guard let info=try JSONSerialization.jsonObject(with:raw) as? [String:Any],
               let geometry=CB2R8Policy.metadataVideo(info) else { throw CB2R8IntakeFailure.format }
@@ -241,14 +314,23 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
               CB2R8Policy.credential(key), choice.accountBinding==Data(SHA256.hash(data:Data(key.utf8))),
               let conversion=endpoint("streaming/transcode/"+choice.catalogID) else { throw CB2R8IntakeFailure.account }
         let until=ProcessInfo.processInfo.systemUptime+75
+#if CAST_R8_INPLACE
+        step(.conversion)
+#endif
         let raw=try await get(conversion,bearer:key,max:1_000_000,until:until,current:current)
         guard let response=try JSONSerialization.jsonObject(with:raw) as? [String:Any],
               let mpd=CB2R8Policy.rendition(response,route:choice.route) else { throw CB2R8IntakeFailure.variant }
+#if CAST_R8_INPLACE
+        step(.manifest)
+#endif
         let manifest=try await get(mpd,bearer:nil,max:2_000_000,until:until,current:current)
         let plan=try CB2R8MPD.parse(manifest,origin:mpd)
         // These bounded reads attach the exact future media inputs to the
         // selected delivery. Codec/geometry/timing are validated from byte
         // structure at the receiver before a media fragment is accepted.
+#if CAST_R8_INPLACE
+        step(.initPair)
+#endif
         async let v=get(plan.video.initialization,bearer:nil,max:1_048_576,until:until,current:current)
         async let a=get(plan.audio.initialization,bearer:nil,max:1_048_576,until:until,current:current)
         let (video,audio)=try await (v,a)

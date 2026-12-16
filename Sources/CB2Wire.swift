@@ -279,6 +279,51 @@ struct CB2Owner: Codable {
             throw CB2Failure.unavailable
         }
     }
+#if CAST_R8_INPLACE
+    // Separate durable advisory entry, no URL, account, device, owner,
+    // session, signing material or copy of the playback record.
+    private static var r8HintQuery:[String:Any] {
+        [kSecClass as String:kSecClassGenericPassword,
+         kSecAttrService as String:"app.castbridge.playback.private.v2.r8-resume-hint",
+         kSecAttrAccount as String:"expiry",kSecAttrSynchronizable as String:false]
+    }
+    private static func storedR8Hint() throws -> Int? {
+        var query=r8HintQuery;query[kSecReturnData as String]=true
+        var item:CFTypeRef?
+        let rc=SecItemCopyMatching(query as CFDictionary,&item)
+        if rc==errSecItemNotFound { return nil }
+        guard rc==errSecSuccess, let d=item as? Data, d.count<=20,
+              let s=String(data:d,encoding:.utf8), let expires=Int(s), expires>0
+        else { throw CB2Failure.unavailable }
+        return expires
+    }
+    private static func validR8Hint(_ expires:Int,_ now:Int) -> Bool {
+        let (remaining,overflow)=expires.subtractingReportingOverflow(now)
+        return !overflow && remaining>0 && remaining<=86_400
+    }
+    static func r8ResumeHint() throws -> Int? {
+        guard let expires=try storedR8Hint(),
+              validR8Hint(expires,Int(Date().timeIntervalSince1970)) else { return nil }
+        return expires
+    }
+    static func reserveR8Hint(expires:Int) throws {
+        let now=Int(Date().timeIntervalSince1970)
+        guard validR8Hint(expires,now) else { throw CB2Failure.expired }
+        if let old=try storedR8Hint() {
+            guard old<=now else { throw CB2Failure.busy }
+            try clearR8Hint(expires:old)
+        }
+        let fields:[String:Any]=[kSecValueData as String:Data(String(expires).utf8),
+            kSecAttrAccessible as String:kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        guard SecItemAdd(r8HintQuery.merging(fields){_,r in r} as CFDictionary,nil)==errSecSuccess
+        else { throw CB2Failure.unavailable }
+    }
+    static func clearR8Hint(expires:Int) throws {
+        guard try storedR8Hint()==expires else { return }
+        let rc=SecItemDelete(r8HintQuery as CFDictionary)
+        guard rc==errSecSuccess || rc==errSecItemNotFound else { throw CB2Failure.unavailable }
+    }
+#endif
     static func clear(_ scope: String) throws {
         let rc = SecItemDelete(query(scope) as CFDictionary)
         guard rc == errSecSuccess || rc == errSecItemNotFound else { throw CB2Failure.unavailable }

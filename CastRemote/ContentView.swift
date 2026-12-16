@@ -1,5 +1,8 @@
 import SwiftUI
 import UIKit
+#if CAST_R8_INPLACE
+import UniformTypeIdentifiers
+#endif
 
 enum CastPalette {
     static let background = Color(red: 0.045, green: 0.042, blue: 0.083)
@@ -2047,6 +2050,11 @@ private struct AppPreferencesView:View {
                         Link("Scarica IPA da GitHub",destination:update.ipa)
                     }
                 } header:{Text("Aggiornamenti")} footer:{Text("In modalità automatica, AltStore Classic 2.2 o successivo ha la precedenza su SideStore. AltStore PAL non è supportato. A riproduzione ferma hai 10 secondi per rimandare. Completa la firma e l’installazione nello store scelto.")}
+#if CAST_R8_INPLACE
+                Section("Copia delle preferenze") {
+                    NavigationLink("Esporta o ripristina preferenze") { CastPreferencesArchiveView() }
+                }
+#endif
                 Section("Memoria locale") {
                     LabeledContent("Cache sottotitoli",value:ByteCountFormatter.string(fromByteCount:Int64(cast.captionCacheBytes),countStyle:.file))
                     Button("Svuota cache sottotitoli",role:.destructive){confirmCacheClear=true}
@@ -2082,6 +2090,76 @@ private struct AppPreferencesView:View {
         if !["en","it","fr","de","es","ja","ko","pt","zh","ru","none","auto"].contains(current) {Text(current).tag(current)}
     }
 }
+
+#if CAST_R8_INPLACE
+private struct CastPreferencesArchiveFile:FileDocument {
+    static var readableContentTypes:[UTType] { [.json] }
+    let bytes:Data
+    init(_ bytes:Data) { self.bytes=bytes }
+    init(configuration:ReadConfiguration)throws {
+        guard let data=configuration.file.regularFileContents,
+              data.count <= CastPreferencesArchive.maxBytes else { throw CastPreferencesArchive.Invalid.format }
+        bytes=data
+    }
+    func fileWrapper(configuration:WriteConfiguration)throws -> FileWrapper {
+        FileWrapper(regularFileWithContents:bytes)
+    }
+}
+
+private struct CastPreferencesArchiveView:View {
+    @State private var document:CastPreferencesArchiveFile?
+    @State private var pending:Data?
+    @State private var importing=false
+    @State private var exporting=false
+    @State private var confirm=false
+    @State private var notice=""
+    var body:some View {
+        Form {
+            Section {
+                Button("Salva preferenze in File") {
+                    do {
+                        document=CastPreferencesArchiveFile(try CastPreferencesArchive.pack())
+                        exporting=true
+                    } catch { notice="Non ho creato il file delle preferenze." }
+                }
+                Button("Importa preferenze da File") { importing=true }
+                if !notice.isEmpty { Text(notice).font(.footnote) }
+            } footer: {
+                Text("Salva alcune preferenze, tra cui lingue supportate, riproduzione automatica e salto. Non è un backup dell’app: non include account, accessi, cronologia o link.")
+            }
+        }
+        .navigationTitle("Copia delle preferenze")
+        .fileExporter(isPresented:$exporting,document:document,contentType:.json,
+                      defaultFilename:"CastBridge-Preferenze") { result in
+            if case .success = result { notice="Preferenze esportate." }
+            else { notice="Esportazione non completata." }
+            document=nil
+        }
+        .fileImporter(isPresented:$importing,allowedContentTypes:[.json]) { result in
+            pending=nil
+            do {
+                let url=try result.get()
+                let scoped=url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let reader=try FileHandle(forReadingFrom:url)
+                defer { try? reader.close() }
+                guard let data=try reader.read(upToCount:CastPreferencesArchive.maxBytes+1),
+                      try CastPreferencesArchive.count(data)>0 else { throw CastPreferencesArchive.Invalid.format }
+                pending=data;confirm=true
+            } catch { notice="Nessuna preferenza importata. Il file è vuoto o non compatibile." }
+        }
+        .confirmationDialog("Applicare le preferenze dal file?",isPresented:$confirm,titleVisibility:.visible) {
+            Button("Applica preferenze") {
+                defer { pending=nil }
+                guard let pending else { return }
+                do { try CastPreferencesArchive.restore(pending);notice="Preferenze applicate." }
+                catch { notice="Nessuna preferenza applicata." }
+            }
+            Button("Annulla",role:.cancel) { pending=nil }
+        }
+    }
+}
+#endif
 
 private struct StremioSettingsView:View {
     @ObservedObject private var sync=StremioSync.shared
