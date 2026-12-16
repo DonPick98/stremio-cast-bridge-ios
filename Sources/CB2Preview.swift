@@ -868,6 +868,9 @@ import UIKit
                                 }
                             }
                         }.frame(maxHeight:200)
+                            .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)) { _ in
+                                if catalogRows != nil { reset() }
+                            }
                     }
                     Button("Chiudi i download") { reset() }.font(.caption)
                 } else {
@@ -875,49 +878,20 @@ import UIKit
                 }
             }
 #endif
-#if CAST_R8_INPLACE
-            if master==nil && !busy && !consumed && prepared==nil && candidate==nil && catalogRows==nil {
-#else
             if master==nil && !busy && !consumed && prepared==nil {
-#endif
 #if CAST_R8_INPLACE
-                if catalogRows == nil,let scene=directScene,let offer=model.visibleDirect(scene:scene,phase:phase) {
-                    Button("Usa il link ricevuto") {
-                        let visit=UUID()
-                        guard let exact=model.takeDirect(offer,scene:scene,phase:phase,for:visit) else {
-                            notice="Il riferimento è scaduto. Non ho avviato il video."
-                            return
-                        }
-                        nonce=visit
-                        model.beginFirstPlayReport(visit)
-                        master=exact
-                        notice="Link acquisito. Verifico solo questa sorgente nel tuo account."
-                    }.buttonStyle(.bordered)
-                    Button("Ignora il link") { model.discardDirect(offer,scene:scene) }.font(.caption)
-                }
-#endif
+                if candidate==nil && catalogRows==nil { r8LinkIntake }
+#else
                 PasteButton(payloadType:String.self) { values in
-#if CAST_R8_INPLACE
-                    let attempt=UUID()
-                    guard phase == .active,catalogRows==nil,model.claimSourceVisit(attempt) else { return }
-                    model.beginFirstPlayReport(attempt)
-#endif
                     guard phase == .active, values.count==1,let value=values.first,
                           CB2R8Policy.locator(value,stream:false) != nil else {
-#if CAST_R8_INPLACE
-                        model.retireSourceVisit(attempt)
-                        model.reportR8(attempt,.pick,.notMatched)
-#endif
                         notice="Serve il link diretto della sorgente, non il nome o il ticket."
                         return
                     }
-#if CAST_R8_INPLACE
-                    nonce=attempt;master=value
-#else
                     nonce=UUID();master=value
-#endif
                     notice="Link acquisito. Verifico solo questa sorgente nel tuo account."
                 }
+#endif
             }
             if master != nil && prepared == nil && !consumed {
 #if CAST_R8_INPLACE
@@ -954,20 +928,16 @@ import UIKit
             }
             if busy { ProgressView() }
 #if CAST_R8_INPLACE
-            if master != nil || prepared != nil || busy || consumed || candidate != nil {
-#else
-            if master != nil || prepared != nil || busy || consumed {
+            if master==nil && prepared==nil && !busy && !consumed && candidate != nil {
+                Button("Annulla") { reset() }.font(.caption)
+            }
 #endif
+            if master != nil || prepared != nil || busy || consumed {
                 Button(consumed ? "Nuova prova" : "Annulla") {
                     reset()
                 }.font(.caption)
             }
         }
-#if CAST_R8_INPLACE
-        .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)) { _ in
-            if catalogRows != nil { reset() }
-        }
-#endif
         .onChange(of:phase) { if $0 == .background { reset() } }
         .onDisappear { reset() }
     }
@@ -995,6 +965,36 @@ import UIKit
 #endif
     }
 #if CAST_R8_INPLACE
+    @ViewBuilder private var r8LinkIntake:some View {
+        if catalogRows == nil,let scene=directScene,let offer=model.visibleDirect(scene:scene,phase:phase) {
+            Button("Usa il link ricevuto") {
+                let visit=UUID()
+                guard let exact=model.takeDirect(offer,scene:scene,phase:phase,for:visit) else {
+                    notice="Il riferimento è scaduto. Non ho avviato il video."
+                    return
+                }
+                nonce=visit
+                model.beginFirstPlayReport(visit)
+                master=exact
+                notice="Link acquisito. Verifico solo questa sorgente nel tuo account."
+            }.buttonStyle(.bordered)
+            Button("Ignora il link") { model.discardDirect(offer,scene:scene) }.font(.caption)
+        }
+        PasteButton(payloadType:String.self) { values in
+            let attempt=UUID()
+            guard phase == .active,catalogRows==nil,model.claimSourceVisit(attempt) else { return }
+            model.beginFirstPlayReport(attempt)
+            guard phase == .active, values.count==1,let value=values.first,
+                  CB2R8Policy.locator(value,stream:false) != nil else {
+                model.retireSourceVisit(attempt)
+                model.reportR8(attempt,.pick,.notMatched)
+                notice="Serve il link diretto della sorgente, non il nome o il ticket."
+                return
+            }
+            nonce=attempt;master=value
+            notice="Link acquisito. Verifico solo questa sorgente nel tuo account."
+        }
+    }
     private func openCatalog() {
         guard !busy,!consumed,catalogRows==nil,master==nil,candidate==nil,prepared==nil,phase == .active else { return }
         let expected=UUID()
