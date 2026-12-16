@@ -1,6 +1,6 @@
 // Isolated preview entry, never selected by a URL or by the production build.
 // No competing legacy player, automatic conversion or unscoped remote command.
-#if CAST_AUTONOMOUS_PREVIEW
+#if CAST_AUTONOMOUS_PREVIEW || CAST_R8_INPLACE
 import Foundation
 import CryptoKit
 import SwiftUI
@@ -433,6 +433,7 @@ import UIKit
         time = String(format:"%d:%02d:%02d",ms/3_600_000,(ms/60_000)%60,(ms/1000)%60)
         message = state.commandError=="notMoved" ? "Salto non disponibile. La posizione non è cambiata." :
             (playing ? "In riproduzione sulla TV." : "In pausa sulla TV.")
+#if !CAST_R8_INPLACE
         if #available(iOS 17.0,*) {
             if let old = published, old.0 == owner, old.2 == playing, uptime - old.3 < 12,
                abs(Double(ms - old.1) - (playing ? (uptime - old.3)*1000 : 0)) < 500 { return }
@@ -461,6 +462,7 @@ import UIKit
             } else { return }
             published = (owner,ms,playing,uptime)
         }
+#endif
     }
     private func endPanel(_ owner:String) async {
         if #available(iOS 17.0,*) {

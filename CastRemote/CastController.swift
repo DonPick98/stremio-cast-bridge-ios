@@ -1334,7 +1334,23 @@ enum CastActionNotice: Equatable {
         lockScreen.handler = { [weak self] command in await self?.systemCommand(command) ?? false }
     }
     deinit { bufferingPathMonitor.cancel() }
+#if CAST_R8_INPLACE
+    private weak var lastProvenClassicSession:GCKCastSession?
+    private func acceptsClassic(_ session:GCKSession, previouslyProven:Bool=false)->Bool {
+        guard let cast=session as? GCKCastSession else { return false }
+        if let app=cast.applicationMetadata?.applicationID {
+            return app==ReceiverConfiguration.classicApplicationID
+        }
+        return previouslyProven && cast === lastProvenClassicSession
+    }
+    private var castSession:GCKCastSession? {
+        guard let session=GCKCastContext.sharedInstance().sessionManager.currentCastSession,
+              acceptsClassic(session) else { return nil }
+        return session
+    }
+#else
     private var castSession: GCKCastSession? { GCKCastContext.sharedInstance().sessionManager.currentCastSession }
+#endif
     private var client: GCKRemoteMediaClient? { castSession?.remoteMediaClient }
     private func contentDigest(_ value: String) -> String {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -1359,6 +1375,13 @@ enum CastActionNotice: Equatable {
         UserDefaults.standard.set(now,forKey:positionKey+".updated")
         lastPersistedPosition = value; lastPositionSave = now
     }
+#if CAST_R8_INPLACE
+    var canArmR8Trial:Bool {
+        !connected && !busy && !loading && !loadPending && !checkingStream &&
+        !remotePreparing && !localProcessing && !CastDirectControl.hasSavedSession &&
+        GCKCastContext.sharedInstance().sessionManager.currentSession == nil
+    }
+#endif
     func savePlaybackPosition(phase:String = "background") {
         capturePosition();syncStremioProgress(force:true)
         refreshSystemControls()
@@ -1438,6 +1461,9 @@ enum CastActionNotice: Equatable {
         UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic:report]],options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(3600)])
     }
     func refreshConnection(retryImmediately: Bool = false) {
+#if CAST_R8_INPLACE
+        if let current=castSession { lastProvenClassicSession=current }
+#endif
         independentCaptions.attach(castSession)
         let manager = GCKCastContext.sharedInstance().sessionManager
         if !listenersAttached { manager.add(self); listenersAttached = true }
@@ -1462,15 +1488,31 @@ enum CastActionNotice: Equatable {
             } else {load()}
         }
     }
-    func sessionManager(_ manager: GCKSessionManager, didStart session: GCKSession) { refreshConnection() }
-    func sessionManager(_ manager: GCKSessionManager, didResumeSession session: GCKSession) { refreshConnection() }
+    func sessionManager(_ manager: GCKSessionManager, didStart session: GCKSession) {
+#if CAST_R8_INPLACE
+        guard acceptsClassic(session) else { return }
+#endif
+        refreshConnection()
+    }
+    func sessionManager(_ manager: GCKSessionManager, didResumeSession session: GCKSession) {
+#if CAST_R8_INPLACE
+        guard acceptsClassic(session) else { return }
+#endif
+        refreshConnection()
+    }
     @objc(sessionManager:didSuspendSession:withReason:)
     func sessionManager(_ manager:GCKSessionManager,didSuspend session:GCKSession,with reason:GCKConnectionSuspendReason) {
+#if CAST_R8_INPLACE
+        guard acceptsClassic(session,previouslyProven:true) else { return }
+#endif
         guard castSession == nil || castSession === session else { return }
         PlaybackDiagnostics.record(.cast,["phase":"suspend","code":String(reason.rawValue)])
         castConnectionLost()
     }
     func sessionManager(_ manager: GCKSessionManager, didEnd session: GCKSession, withError error: Error?) {
+#if CAST_R8_INPLACE
+        guard acceptsClassic(session,previouslyProven:true) else { return }
+#endif
         guard castSession == nil || castSession === session else { return }
         var fields=error.map{PlaybackDiagnostics.errorFields($0,phase:"end")} ?? ["phase":"end"]
         fields["result"]=error == nil ? "normal":"error"
@@ -1629,7 +1671,11 @@ enum CastActionNotice: Equatable {
     }
     private func updateStatus(fresh: Bool = false,freshClock:Bool=false) {
         defer { updateStatusTimer(); updateBufferingConnectionNotice() }
+#if CAST_R8_INPLACE
+        let isConnected = castSession != nil && GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession()
+#else
         let isConnected = GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession()
+#endif
         PlaybackDiagnostics.shared.changed("connection",event:.cast,["connected":String(isConnected)])
         guard let session = castSession, let client = session.remoteMediaClient, isConnected else {
             if connected { castConnectionLost() }
@@ -1895,6 +1941,10 @@ enum CastActionNotice: Equatable {
         }
     }
     private func reconnectControls(immediate: Bool = false) {
+#if CAST_R8_INPLACE
+        // The reused bundle may resume a trial receiver. Never commandeer it.
+        if GCKCastContext.sharedInstance().sessionManager.currentCastSession != nil,castSession == nil { return }
+#endif
         guard wantsPlayback, !backgroundServiceStopped, let device = lastDevice else { return }
         if immediate { reconnectTask?.cancel(); reconnectTask = nil }
         guard reconnectTask == nil else { return }

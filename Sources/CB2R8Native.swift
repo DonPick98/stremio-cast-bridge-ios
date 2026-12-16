@@ -1,7 +1,7 @@
 // The private preview deliberately has no retail URL registration. This
 // intake can use the exact media URL copied from the original Stremio pick,
 // not a title, an expiring handoff v1 ticket or a replacement catalogue row.
-#if CAST_AUTONOMOUS_PREVIEW
+#if CAST_AUTONOMOUS_PREVIEW || CAST_R8_INPLACE
 import Foundation
 import CoreFoundation
 import CryptoKit

@@ -4,10 +4,21 @@ import MobileVLCKit
 import AVFAudio
 
 enum ReceiverConfiguration {
+#if CAST_R8_INPLACE
+    static var classicApplicationID:String {
+        let value=(Bundle.main.object(forInfoDictionaryKey:"CastBridgeReceiverAppID") as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
+        return value.range(of:"^[A-F0-9]{8}$",options:.regularExpression) != nil ? value:kGCKDefaultMediaReceiverApplicationID
+    }
+    static var applicationID:String {
+        if let appID=R8InPlaceBoot.selectedReceiver { return appID }
+        return classicApplicationID
+    }
+#else
     static var applicationID:String {
         let value=(Bundle.main.object(forInfoDictionaryKey:"CastBridgeReceiverAppID") as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
         return value.range(of:"^[A-F0-9]{8}$",options:.regularExpression) != nil ? value:kGCKDefaultMediaReceiverApplicationID
     }
+#endif
 #if CAST_AUTONOMOUS_PREVIEW
     // BEGIN PREVIEW SIGNER METADATA (also tested standalone in macOS CI)
     static func previewSigningIdentity(name:String?, original:Any?, urlTypes:Any?) -> Bool {
@@ -36,6 +47,8 @@ enum ReceiverConfiguration {
         else { return false }
         return applicationID != "00000000" && applicationID != kGCKDefaultMediaReceiverApplicationID
     }
+#elseif CAST_R8_INPLACE
+    static var independent:Bool{R8InPlaceBoot.isTrial}
 #else
     static var independent:Bool{applicationID != kGCKDefaultMediaReceiverApplicationID}
 #endif

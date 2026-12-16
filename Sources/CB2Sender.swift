@@ -1,6 +1,6 @@
 // Private, explicitly compiled client. Never replaces or issues a standard LOAD.
 // Use a dedicated authenticated Cast session, not a localhost debug socket.
-#if CAST_AUTONOMOUS_PREVIEW
+#if CAST_AUTONOMOUS_PREVIEW || CAST_R8_INPLACE
 import Foundation
 import CryptoKit
 import GoogleCast

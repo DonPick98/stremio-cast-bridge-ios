@@ -14,7 +14,7 @@ struct CastActivityAttributes: ActivityAttributes {
         var updatedAt: Date
         var title:String? = nil
         var skipSeconds:Int? = nil
-#if CAST_AUTONOMOUS_PREVIEW
+#if CAST_AUTONOMOUS_PREVIEW || CAST_R8_INPLACE
         var previewDelivery: String? = nil
 #endif
     }
@@ -25,6 +25,9 @@ struct CastActivityAttributes: ActivityAttributes {
     static var handler: ((String) async -> Bool)?
     static var usesLocalStream = false
     static func send(_ command: String) async -> Bool {
+#if CAST_R8_INPLACE && !CAST_WIDGET
+        guard R8InPlaceBoot.allowsClassicControls else { return false }
+#endif
 #if CAST_AUTONOMOUS_PREVIEW
         // Previous unscoped shortcuts may exist even after replacing the app.
         // Never send them through a raw DMR channel or resolve them to a new film.
@@ -49,6 +52,9 @@ struct CastActivityAttributes: ActivityAttributes {
 #endif
     }
     static func perform(_ command: String) async {
+#if CAST_R8_INPLACE && !CAST_WIDGET
+        guard R8InPlaceBoot.allowsClassicControls else { return }
+#endif
 #if CAST_AUTONOMOUS_PREVIEW
         return
 #else

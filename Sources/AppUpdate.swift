@@ -150,6 +150,12 @@ enum AppUpdatePolicy {
         return "\(info["CFBundleShortVersionString"] as? String ?? "—") (\(info["CFBundleVersion"] as? String ?? "—"))"
     }
     func checkIfNeeded() async {
+#if CAST_R8_INPLACE
+        if Bundle.main.object(forInfoDictionaryKey:"CastBridgePrivateInPlaceR8") as? Bool == true {
+            available=nil;automaticOffer=nil;message="Versione privata di prova. Aggiornamento automatico sospeso."
+            return
+        }
+#endif
         detectStores()
         guard automaticEnabled else{automaticOffer=nil;return}
         guard !busy,UIApplication.shared.applicationState == .active else{return}
@@ -162,6 +168,12 @@ enum AppUpdatePolicy {
         automaticOffer=update.version
     }
     func check() async {
+#if CAST_R8_INPLACE
+        if Bundle.main.object(forInfoDictionaryKey:"CastBridgePrivateInPlaceR8") as? Bool == true {
+            available=nil;automaticOffer=nil;message="Versione privata di prova. Aggiornamento automatico sospeso."
+            return
+        }
+#endif
         guard !busy else{return}
         automaticOffer=nil;busy=true;message="Controllo le versioni disponibili…"
         defer{busy=false}

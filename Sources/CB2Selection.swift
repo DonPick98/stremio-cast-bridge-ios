@@ -1,7 +1,7 @@
 // R5 private intake. No network, profile lookup, conversion, auth token,
 // URL import path or general-purpose opt-out. Consume only observations that
 // the authorized native collector already holds, not partial Scriptable logs.
-#if CAST_AUTONOMOUS_PREVIEW
+#if CAST_AUTONOMOUS_PREVIEW || CAST_R8_INPLACE
 import Foundation
 import CryptoKit
 

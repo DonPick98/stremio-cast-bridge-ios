@@ -1,4 +1,4 @@
-#if CAST_AUTONOMOUS_PREVIEW
+#if CAST_AUTONOMOUS_PREVIEW || CAST_R8_INPLACE
 // Cast Bridge v2 lab. Foundation + CryptoKit only. Not part of a shipping target.
 // The caller supplies an independent coverage receipt and a current binding.
 // This state machine neither sends messages nor starts a player.

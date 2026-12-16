@@ -1,6 +1,6 @@
 // Private Cast v2 preview. The release build keeps the original receiver.
 // No API token, media query, legacy control channel or logging in this file.
-#if CAST_AUTONOMOUS_PREVIEW
+#if CAST_AUTONOMOUS_PREVIEW || CAST_R8_INPLACE
 import Foundation
 import CoreFoundation
 import CryptoKit

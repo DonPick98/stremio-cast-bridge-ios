@@ -1,6 +1,6 @@
 // Deliberately opt-in. No endpoint, implicit demux, local self-signing,
 // issuer key, secret, media title or source URL is included.
-#if CAST_AUTONOMOUS_PREVIEW
+#if CAST_AUTONOMOUS_PREVIEW || CAST_R8_INPLACE
 import Foundation
 import CryptoKit
 import JavaScriptCore
