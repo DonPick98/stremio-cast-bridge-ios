@@ -26,6 +26,52 @@ enum CB2R8IntakeFailure: Error {
 }
 
 #if CAST_R8_INPLACE
+// BEGIN R94 STARTUP SAMPLE
+enum CB2R8StartupPhase: String, Encodable, Sendable {
+    case listDownloads, verifyDownload, metadata, conversion, manifest, videoInit, audioInit
+    case castAttach, castBind, castLoadReply, castInitialStatus
+}
+
+// Raw monotonic values remain local. The report owner rounds and bounds
+// these values before encoding. The callback never receives request data.
+struct CB2R8StartupSample {
+    typealias Sink = @MainActor @Sendable (Self) -> Void
+    struct Transport: Sendable { let phase:CB2R8StartupPhase; let sink:Sink }
+    @TaskLocal static var transport:Transport?
+    @TaskLocal static var cast:Sink?
+    struct Stamp {
+        let phase:CB2R8StartupPhase
+        let sink:Sink
+        let start=ProcessInfo.processInfo.systemUptime
+        @MainActor func finish(_ completed:Bool) {
+            sink(CB2R8StartupSample(phase:phase,start:start,finish:ProcessInfo.processInfo.systemUptime,
+                                    headers:nil,completed:completed))
+        }
+    }
+    static func beginCast(_ phase:CB2R8StartupPhase)->Stamp? {
+        cast.map { Stamp(phase:phase,sink:$0) }
+    }
+    let phase:CB2R8StartupPhase
+    let start,finish:TimeInterval
+    let headers:TimeInterval?
+    let completed:Bool
+
+    @MainActor static func measure<T>(_ phase:CB2R8StartupPhase, _ sink:Sink?,
+                    _ work:() async throws->T) async rethrows->T {
+        guard let sink else { return try await work() }
+        let start=ProcessInfo.processInfo.systemUptime
+        var completed=false
+        defer { sink(Self(phase:phase,start:start,finish:ProcessInfo.processInfo.systemUptime,
+                          headers:nil,completed:completed)) }
+        let result=try await work()
+        completed=true
+        return result
+    }
+}
+// END R94 STARTUP SAMPLE
+#endif
+
+#if CAST_R8_INPLACE
 // BEGIN R8 FIRST-PLAY REPORT
 // Fixed local vocabulary: no API/provider text, resource names, URLs,
 // identifiers, signatures, media timestamps, credentials or receiver names.
@@ -41,11 +87,41 @@ struct CB2R8FirstPlayReport: Encodable {
              unsupported, invalid, notConfirmed, cancelled
     }
     struct Event:Codable { let point:Point; let result:Result; let elapsedMs:Int }
-    let format=CB2R8FirstPlayReport.version
+    struct StartupSpan:Encodable {
+        let phase:CB2R8StartupPhase
+        let startMs,endMs:Int
+        let headersMs:Int?
+        let completed:Bool
+    }
+    private(set) var format=CB2R8FirstPlayReport.version
     private(set) var events=[Event]()
     private var start:Double?
     private(set) var declaredText:CB2R8MPD.TextInventory?
-    private enum CodingKeys:String,CodingKey { case format,events,declaredText }
+    private(set) var startupTiming:[StartupSpan]?
+    private enum CodingKeys:String,CodingKey { case format,events,declaredText,startupTiming }
+
+    // Different requests can overlap and complete out of order. Keep the
+    // windows, not a sum and not one last value for each phase.
+    @discardableResult
+    mutating func recordStartup(_ sample:CB2R8StartupSample)->Bool {
+        guard let start,(startupTiming?.count ?? 0)<24,
+              start.isFinite,sample.start.isFinite,sample.finish.isFinite,
+              sample.start>=start,sample.finish>=sample.start else { return false }
+        if let headers=sample.headers {
+            guard headers.isFinite,headers>=sample.start,headers<=sample.finish else { return false }
+        }
+        let maxSeconds=3600.0
+        guard sample.finish-start<maxSeconds else { return false }
+        func relative(_ value:TimeInterval)->Int {
+            Int(((value-start)*100).rounded(.down))*10
+        }
+        let span=StartupSpan(phase:sample.phase,startMs:relative(sample.start),endMs:relative(sample.finish),
+                             headersMs:sample.headers.map(relative),completed:sample.completed)
+        if startupTiming==nil { startupTiming=[] }
+        startupTiming?.append(span)
+        format="r8-first-play.2"
+        return true
+    }
     mutating func recordTextDeclarations(_ value:CB2R8MPD.TextInventory)->Bool {
         guard declaredText==nil,events.last?.point == .manifest,events.last?.result == .progress else { return false }
         declaredText=value
@@ -272,7 +348,7 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
         guard CB2R8Policy.credential(key),let catalogue=endpoint("downloads?limit=100&page=1") else { throw CB2R8IntakeFailure.account }
         let until=ProcessInfo.processInfo.systemUptime+35
         step(.downloads)
-        let list=try await get(catalogue,bearer:key,max:1_000_000,until:until,current:current)
+        let list=try await timedGet(catalogue,bearer:key,max:1_000_000,until:until,phase:.listDownloads,current:current)
         guard let files=try JSONSerialization.jsonObject(with:list) as? [[String:Any]],files.count<=100 else { throw CB2R8IntakeFailure.shape }
         try live(current)
         return CatalogPick.parse(files,binding:Data(SHA256.hash(data:Data(key.utf8))),
@@ -289,11 +365,26 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
     }
     private var step:(CB2R8FirstPlayReport.Point)->Void={ _ in }
     private var observedText:(CB2R8MPD.TextInventory)->Void={ _ in }
+    private var observedStartup:CB2R8StartupSample.Sink?
     init(step:@escaping (CB2R8FirstPlayReport.Point)->Void,
-         observedText:@escaping (CB2R8MPD.TextInventory)->Void={ _ in }) {
+         observedText:@escaping (CB2R8MPD.TextInventory)->Void={ _ in },
+         observedStartup:CB2R8StartupSample.Sink?=nil) {
         self.init()
         self.step=step
         self.observedText=observedText
+        self.observedStartup=observedStartup
+    }
+
+    private func timedGet(_ url:URL,bearer:String?,max:Int,until:TimeInterval,phase:CB2R8StartupPhase,
+                          current:@MainActor ()->Bool) async throws->Data {
+        guard let observedStartup else {
+            return try await get(url,bearer:bearer,max:max,until:until,current:current)
+        }
+        let timing=CB2R8StartupSample.Transport(phase:phase,sink:observedStartup)
+        // Each structured child installs its own context before its GET.
+        return try await CB2R8StartupSample.$transport.withValue(timing) {
+            try await get(url,bearer:bearer,max:max,until:until,current:current)
+        }
     }
 #endif
     private let api=URL(string:"https://api.real-debrid.com/rest/1.0/")!
@@ -325,14 +416,32 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
         if let bearer { request.setValue("Bearer "+bearer,forHTTPHeaderField:"Authorization") }
 #if CAST_R8_INPLACE
+        let timing=CB2R8StartupSample.transport
+        var timingStart:TimeInterval?
+        var timingHeaders:TimeInterval?
+        var timingCompleted=false
+        defer {
+            if let timing, let timingStart {
+                timing.sink(CB2R8StartupSample(phase:timing.phase,start:timingStart,finish:ProcessInfo.processInfo.systemUptime,
+                                               headers:timingHeaders,completed:timingCompleted))
+            }
+        }
         // This is the app dispatch boundary. Later MPD/init reads belong
-        // to an already initiated attempt, not a second conversion.
+        // to an already initiated attempt, not a second conversion. Use the
+        // same last monotonic reading for the fence and the optional sample.
         if let catalogDispatchUntil,bearer != nil,url.path.hasPrefix("/rest/1.0/streaming/transcode/") {
             try live(current)
-            guard ProcessInfo.processInfo.systemUptime<catalogDispatchUntil else { throw CB2R8IntakeFailure.timeout }
+            let dispatchNow=ProcessInfo.processInfo.systemUptime
+            guard dispatchNow<catalogDispatchUntil else { throw CB2R8IntakeFailure.timeout }
+            if timing != nil { timingStart=dispatchNow }
+        } else if timing != nil {
+            timingStart=ProcessInfo.processInfo.systemUptime
         }
 #endif
         let (bytes,response)=try await session.bytes(for:request)
+#if CAST_R8_INPLACE
+        if timingStart != nil { timingHeaders=ProcessInfo.processInfo.systemUptime }
+#endif
         try live(current)
         guard let http=response as? HTTPURLResponse,http.statusCode==200,
               let landed=http.url,CB2R8Policy.identical(landed.absoluteString,url.absoluteString),
@@ -364,6 +473,9 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
               response.expectedContentLength<=0 || Int64(data.count)==response.expectedContentLength ||
               (bearer != nil && http.value(forHTTPHeaderField:"Content-Encoding") != nil)
         else { throw CB2R8IntakeFailure.resource }
+#if CAST_R8_INPLACE
+        timingCompleted=true
+#endif
         return data
     }
     private func endpoint(_ path:String)->URL? { URL(string:path,relativeTo:api)?.absoluteURL }
@@ -374,8 +486,10 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
         let until=ProcessInfo.processInfo.systemUptime+35
 #if CAST_R8_INPLACE
         step(.downloads)
-#endif
+        let list=try await timedGet(catalogue,bearer:key,max:1_000_000,until:until,phase:.verifyDownload,current:current)
+#else
         let list=try await get(catalogue,bearer:key,max:1_000_000,until:until,current:current)
+#endif
         guard let files=try JSONSerialization.jsonObject(with:list) as? [[String:Any]],files.count<=100 else { throw CB2R8IntakeFailure.shape }
         let matches=files.filter { if let download=$0["download"] as? String { return CB2R8Policy.identical(download,master) };return false }
         guard matches.count==1,let file=matches.first,let id=file["id"] as? String,CB2R8Policy.id(id),
@@ -390,8 +504,10 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
             }
         }
         step(.metadata)
-#endif
+        let raw=try await timedGet(metadata,bearer:key,max:1_000_000,until:until,phase:.metadata,current:current)
+#else
         let raw=try await get(metadata,bearer:key,max:1_000_000,until:until,current:current)
+#endif
         guard let info=try JSONSerialization.jsonObject(with:raw) as? [String:Any],
               let geometry=CB2R8Policy.metadataVideo(info) else { throw CB2R8IntakeFailure.format }
         // mediaInfos.filename is cleaned and its id is not a documented echo.
@@ -424,14 +540,18 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
         let until=ProcessInfo.processInfo.systemUptime+75
 #if CAST_R8_INPLACE
         step(.conversion)
-#endif
+        let raw=try await timedGet(conversion,bearer:key,max:1_000_000,until:until,phase:.conversion,current:current)
+#else
         let raw=try await get(conversion,bearer:key,max:1_000_000,until:until,current:current)
+#endif
         guard let response=try JSONSerialization.jsonObject(with:raw) as? [String:Any],
               let mpd=CB2R8Policy.rendition(response,route:choice.route) else { throw CB2R8IntakeFailure.variant }
 #if CAST_R8_INPLACE
         step(.manifest)
-#endif
+        let manifest=try await timedGet(mpd,bearer:nil,max:2_000_000,until:until,phase:.manifest,current:current)
+#else
         let manifest=try await get(mpd,bearer:nil,max:2_000_000,until:until,current:current)
+#endif
         let plan=try CB2R8MPD.parse(manifest,origin:mpd)
         // These bounded reads attach the exact future media inputs to the
         // selected delivery. Codec/geometry/timing are validated from byte
@@ -440,9 +560,12 @@ final class CB2R8NoRedirect: NSObject, URLSessionTaskDelegate {
         try live(current)
         observedText(plan.textInventory)
         step(.initPair)
-#endif
+        async let v=timedGet(plan.video.initialization,bearer:nil,max:1_048_576,until:until,phase:.videoInit,current:current)
+        async let a=timedGet(plan.audio.initialization,bearer:nil,max:1_048_576,until:until,phase:.audioInit,current:current)
+#else
         async let v=get(plan.video.initialization,bearer:nil,max:1_048_576,until:until,current:current)
         async let a=get(plan.audio.initialization,bearer:nil,max:1_048_576,until:until,current:current)
+#endif
         let (video,audio)=try await (v,a)
         try live(current)
         return try CB2R8Request(mpd:mpd,manifest:manifest,videoInit:video,audioInit:audio,

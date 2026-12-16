@@ -15,7 +15,17 @@ import GoogleCast
               reply.request == request else { return }
         finish(request,result:.success(reply))
     }
-    override func didDisconnect() { invalidate() }
+#if CAST_R8_INPLACE
+    private(set) var disconnectionEpoch = UUID()
+#endif
+    override func didDisconnect() {
+#if CAST_R8_INPLACE
+        // An SDK callback can invalidate the existing association without
+        // changing GCKCastSession or replacing this channel instance.
+        disconnectionEpoch = UUID()
+#endif
+        invalidate()
+    }
     func invalidate() {
         guard let request = waiting?.request else { return }
         finish(request,result:.failure(CB2Failure.uncertain))
@@ -59,7 +69,11 @@ import GoogleCast
 
 @MainActor final class CB2Sender {
     private weak var session: GCKCastSession?
+#if CAST_R8_INPLACE
+    private var channel = CB2CastChannel()
+#else
     private let channel = CB2CastChannel()
+#endif
     private var owner: CB2Owner?
     private var operation: UUID?
     private var lease = ""
@@ -69,6 +83,23 @@ import GoogleCast
     private(set) var status: CB2Status?
     var connected: Bool { owner != nil && CB2Wire.opaque(lease) && session != nil && channel.isConnected }
     var channelReady: Bool { channel.isConnected }
+#if CAST_R8_INPLACE
+    // Do not accept the readiness of a channel reattached during this wait.
+    // The returned check also fences changes to the SDK's identity on the same object.
+    func captureAttachment(_ selected:GCKCastSession) throws -> @MainActor () throws -> Bool {
+        let captured = try scopeOf(selected)
+        guard session === selected, scope == captured else { throw CB2Failure.changed }
+        let attached = channel
+        let epoch = attached.disconnectionEpoch
+        return { [weak self,weak selected,weak attached] in
+            guard let self, let selected, let attached, self.channel === attached,
+                  attached.disconnectionEpoch == epoch,
+                  self.session === selected, self.scope == captured,
+                  (try? self.scopeOf(selected)) == captured else { throw CB2Failure.changed }
+            return attached.isConnected
+        }
+    }
+#endif
     var delivery: String? { owner?.delivery }
     var busy: Bool { operation != nil }
     private var nowMs: Double { ProcessInfo.processInfo.systemUptime * 1000 }
@@ -115,7 +146,16 @@ import GoogleCast
     func attach(_ selected: GCKCastSession) throws {
         let id = try scopeOf(selected)
         if session === selected && scope == id { return }
+#if CAST_R8_INPLACE
+        detach()
+        // The channel is the attachment epoch. Disconnect/readiness callbacks
+        // from the old SDK object cannot satisfy or invalidate the new wait,
+        // even if the SDK returns to the same Cast session object.
+        channel = CB2CastChannel()
+        scope = id; session = selected; selected.add(channel)
+#else
         detach(); scope = id; session = selected; selected.add(channel)
+#endif
     }
     // A button from a retired panel has no authority even to rotate the
     // currently active control lease. Check before HELLO and after every await.
@@ -284,9 +324,22 @@ import GoogleCast
             throw error
         }
     }
+#if CAST_R8_INPLACE
+    func start(_ request:any CB2PlayableRequest, startup:CB2R8StartupSample.Sink?) async throws -> CB2Status {
+        try await CB2R8StartupSample.$cast.withValue(startup) { try await start(request) }
+    }
+#endif
     func start(_ request:any CB2PlayableRequest) async throws -> CB2Status {
 #if CAST_R8_INPLACE
         guard !R8InPlaceBoot.restoreOnly, try CB2Vault.r8ResumeHint()==nil else { throw CB2Failure.busy }
+        var bindTiming:CB2R8StartupSample.Stamp?
+        var loadTiming:CB2R8StartupSample.Stamp?
+        var statusTiming:CB2R8StartupSample.Stamp?
+        defer {
+            bindTiming?.finish(false)
+            loadTiming?.finish(false)
+            statusTiming?.finish(false)
+        }
 #endif
         let job = try begin(); defer { finish(job) }
         try request.validate()
@@ -305,7 +358,13 @@ import GoogleCast
         // owns at most a 60s staging record, never a film to recover.
         func current() -> Bool { (try? request.validate()) != nil }
         do {
+#if CAST_R8_INPLACE
+            bindTiming=CB2R8StartupSample.beginCast(.castBind)
+#endif
             _ = try await pair(job,with:o,fresh:true,current:current,sourceProof:request.sourceProof)
+#if CAST_R8_INPLACE
+            bindTiming?.finish(true);bindTiming=nil
+#endif
             try request.validate()
             if let proof=request.openingText,request.sourceProof=="mpd256" {
                 try await captions(job,proof:proof,choice:o.choice,current:current)
@@ -322,6 +381,9 @@ import GoogleCast
             var issued = o; issued.loadIssued = true
             try CB2Vault.write(issued); owner = issued
         } catch {
+#if CAST_R8_INPLACE
+            bindTiming?.finish(false);bindTiming=nil
+#endif
             // Release a proven, empty staging session, never another delivery.
             if operation == job, owner?.delivery == o.delivery, owner?.loadIssued == false {
                 await Task { @MainActor [weak self] in
@@ -342,6 +404,9 @@ import GoogleCast
 #endif
         do {
             try request.validate() // after Keychain, before encoding
+#if CAST_R8_INPLACE
+            loadTiming=CB2R8StartupSample.beginCast(.castLoadReply)
+#endif
             let m = try await send(job,"load",request.loadBody) { [weak self] in
                 guard let self, self.owner?.delivery == o.delivery,
                       self.scope == savedScope, self.owner?.choice == o.choice,
@@ -358,12 +423,24 @@ import GoogleCast
                 attempted = true
                 return true
             }
+#if CAST_R8_INPLACE
+            loadTiming?.finish(true);loadTiming=nil
+#endif
             guard m.accepted == true else { throw CB2Failure.uncertain }
             // Once emitted, expiry does not license a resend or a fresh route.
             // Read only what that same owner actually has.
+#if CAST_R8_INPLACE
+            statusTiming=CB2R8StartupSample.beginCast(.castInitialStatus)
+            let result=try await read(job)
+            statusTiming?.finish(true);statusTiming=nil
+            return result
+#else
             return try await read(job)
+#endif
         } catch {
 #if CAST_R8_INPLACE
+            loadTiming?.finish(false);loadTiming=nil
+            statusTiming?.finish(false);statusTiming=nil
             // Clear only the hint this attempt reserved and only if the final
             // synchronous dispatch fence did not grant permission to send.
             if !attempted && hintReserved { try? CB2Vault.clearR8Hint(expires:o.expires) }

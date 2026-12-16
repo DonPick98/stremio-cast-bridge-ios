@@ -21,6 +21,26 @@ import UIKit
     @Published private(set) var receiverCheckText:String?
     // Capability-only on explicit tap: a selected exact Cast session is not
     // CAF readiness, a decoded frame, or permission to request media.
+    // Capture a target before the one-gesture preparation. The qualifier
+    // follows the same source visit, foreground visit and Cast session.
+    func pinPrimaryTarget(for visit:UUID)->(@MainActor ()->Bool)? {
+        guard ReceiverConfiguration.independent,!R8InPlaceBoot.restoreOnly,
+              ownsSourceVisit(visit),UIApplication.shared.applicationState == .active,
+              !processing,delivery==nil,sender.delivery==nil,offered==nil,checkingReturn==nil,
+              (try? CB2Vault.r8ResumeHintIsAbsent()) == true,
+              let selected=try? sender.selectedTarget() else { return nil }
+        let foreground=foregroundVisit
+        return { [weak self] in
+            guard let self,self.foregroundVisit==foreground,self.ownsSourceVisit(visit),
+                  UIApplication.shared.applicationState == .active else { return false }
+            return selected()
+        }
+    }
+    func hasExactTarget() -> Bool {
+        guard UIApplication.shared.applicationState == .active,
+              let scope=try? sender.selectedTarget() else { return false }
+        return scope()
+    }
     func checkReceiverWithoutMedia() {
         guard ReceiverConfiguration.independent,!R8InPlaceBoot.restoreOnly,
               UIApplication.shared.applicationState == .active,!processing,
@@ -148,6 +168,14 @@ import UIKit
     func reportR8DeclaredText(_ attempt:UUID,_ declared:CB2R8MPD.TextInventory) {
         guard firstPlayAttempt == attempt else { return }
         if firstPlay.recordTextDeclarations(declared) { firstPlayCopied=false }
+    }
+    func startupObserver(_ attempt:UUID?)->CB2R8StartupSample.Sink? {
+        guard let attempt else { return nil }
+        return { [weak self] sample in
+            guard let self, self.firstPlayAttempt==attempt,
+                  UIApplication.shared.applicationState == .active else { return }
+            if self.firstPlay.recordStartup(sample) { self.firstPlayCopied=false }
+        }
     }
     func firstPlayIssue(_ error:Error, attempt:UUID?) {
         let issue:CB2R8FirstPlayReport.Result
@@ -449,12 +477,19 @@ import UIKit
         }
         try request.validate()
         guard UIApplication.shared.applicationState == .active else { throw CB2Failure.changed }
+#if CAST_R8_INPLACE
+        let timing=startupObserver(attempt)
+        try await CB2R8StartupSample.measure(.castAttach,timing) { try await attach() }
+#else
         try await attach()
+#endif
         try request.validate()
 #if CAST_R8_INPLACE
         reportR8(attempt,.channelReady)
-#endif
+        let result = try await sender.start(request,startup:timing)
+#else
         let result = try await sender.start(request)
+#endif
         try request.validate()
 #if CAST_R8_INPLACE
         if let attempt,firstPlayAttempt == attempt {
@@ -531,11 +566,20 @@ import UIKit
             sender.detach(); throw CB2Failure.unavailable
         }
         try sender.attach(selected)
+#if CAST_R8_INPLACE
+        let ready = try sender.captureAttachment(selected)
+        for attempt in 0...10 {
+            try Task.checkCancellation()
+            if try ready() { return }
+            if attempt < 10 { try await Task.sleep(nanoseconds:50_000_000) }
+        }
+#else
         for _ in 0..<10 {
             if sender.channelReady { return }
             try await Task.sleep(nanoseconds:50_000_000)
         }
         if sender.channelReady { return } // include the 500 ms boundary
+#endif
         throw CB2Failure.unavailable
     }
     private func monitor(expected:String? = nil) async throws -> CB2Status {
@@ -565,6 +609,9 @@ import UIKit
             if let expected, !sender.ownsPanel(expected) { throw CB2Failure.changed }
             return state
         } catch CB2Failure.closed(let retired) {
+#if CAST_R8_INPLACE
+            R8InPlaceBoot.releaseRestoreAfterTerminal()
+#endif
             await endPanel(retired)
             throw CB2Failure.unavailable
         }
@@ -710,7 +757,12 @@ import UIKit
             }
             guard sender.delivery == expected else { return false }
             if let s = try await sender.perform(action) { await show(s) }
-            else { unknown(); await endPanel(expected) }
+            else {
+#if CAST_R8_INPLACE
+                if case .stop = action { R8InPlaceBoot.releaseRestoreAfterTerminal() }
+#endif
+                unknown(); await endPanel(expected)
+            }
             return true // accepted or observed; show() independently validates progress.
         } catch {
             // The KEY is retained even on STOP timeout. No replay. The next
@@ -726,6 +778,7 @@ import UIKit
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = CB2PreviewModel.shared
 #if CAST_R8_INPLACE
+    @ObservedObject private var boot=R8InPlaceBoot.route
     private let directScene:UUID?
     init(directScene:UUID?=nil) { self.directScene=directScene }
 #endif
@@ -733,7 +786,7 @@ import UIKit
         VStack(spacing:24) {
             HStack { Text("Cast Bridge").font(.title2.bold()); Spacer()
 #if CAST_R8_INPLACE
-                if ReceiverConfiguration.independent && !R8InPlaceBoot.restoreOnly {
+                if ReceiverConfiguration.independent && !boot.restoreOnly {
                     CastButton().frame(width:44,height:44)
                 }
 #else
@@ -744,17 +797,6 @@ import UIKit
             Image(systemName:"tv").font(.system(size:44))
             Text(model.message).font(.headline).multilineTextAlignment(.center)
             Text(model.time).monospacedDigit().font(.largeTitle)
-#if CAST_R8_INPLACE
-            if !R8InPlaceBoot.restoreOnly && model.delivery==nil {
-                Button("Verifica ricevitore senza video") { model.checkReceiverWithoutMedia() }
-                    .font(.subheadline)
-                if let result=model.receiverCheckText { Text(result).font(.caption) }
-            }
-            if !model.firstPlay.events.isEmpty {
-                Button("Copia diagnostica di avvio") { model.copyFirstPlay() }.font(.subheadline)
-                if model.firstPlayCopied { Text("Rapporto anonimo copiato sul telefono.").font(.caption) }
-            }
-#endif
             if let id = model.checkingReturn, model.delivery == nil {
                 let visit = model.pasteVisit
                 VStack(spacing:10) {
@@ -773,7 +815,7 @@ import UIKit
                     .buttonStyle(.borderedProminent)
             }
 #if CAST_R8_INPLACE
-            if R8InPlaceBoot.restoreOnly {
+            if boot.restoreOnly {
                 if model.delivery==nil {
                     Text("Attendo la sessione già aperta; non avvierò un altro video.").font(.caption)
                 }
@@ -792,11 +834,13 @@ import UIKit
                     control("forward","goforward","Avanti",delivery)
                     control("stop","stop.fill","Interrompi",delivery)
                 }.font(.title2)
+#if !CAST_R8_INPLACE
                 if model.status?.route == "dash" {
                     Button("Copia dati di prova") { model.copyFieldReport(delivery) }
                         .font(.subheadline)
                     if let note = model.exportNotice { Text(note).font(.caption) }
                 }
+#endif
                 if let level = model.status?.volume {
                     HStack {
                         control("volume:"+String(max(0,level-50)),"speaker.minus","Riduci volume",delivery)
@@ -805,12 +849,37 @@ import UIKit
                     }
                 }
             }
+#if CAST_R8_INPLACE
+            diagnosticControls
+#endif
             Spacer()
         }.padding(24).preferredColorScheme(.dark)
             .onAppear { model.active(phase == .active) }
             .onChange(of:phase) { model.active($0 == .active) }
             .onDisappear { model.active(false) }
     }
+#if CAST_R8_INPLACE
+    @ViewBuilder private var diagnosticControls:some View {
+        let canCheck = !boot.restoreOnly && model.delivery==nil
+        let canExportReceiver = model.delivery != nil && model.status?.route == "dash"
+        if canCheck || canExportReceiver || !model.firstPlay.events.isEmpty {
+            DisclosureGroup("Diagnostica") {
+                if canCheck {
+                    Button("Verifica ricevitore senza video") { model.checkReceiverWithoutMedia() }.font(.caption)
+                    if let result=model.receiverCheckText { Text(result).font(.caption) }
+                }
+                if !model.firstPlay.events.isEmpty {
+                    Button("Copia diagnostica di avvio") { model.copyFirstPlay() }.font(.caption)
+                    if model.firstPlayCopied { Text("Rapporto anonimo copiato sul telefono.").font(.caption) }
+                }
+                if canExportReceiver,let delivery=model.delivery {
+                    Button("Copia dati di prova") { model.copyFieldReport(delivery) }.font(.caption)
+                    if let note=model.exportNotice { Text(note).font(.caption) }
+                }
+            }.font(.caption)
+        }
+    }
+#endif
     private func control(_ command:String,_ icon:String,_ label:String,_ owner:String) -> some View {
         Button { Task { _ = await model.control(command,on:owner) } } label: {
             Image(systemName:icon).frame(minWidth:44,minHeight:44)
@@ -833,6 +902,7 @@ import UIKit
     @State private var catalogRows:[CB2R8Intake.CatalogPick]?
     @State private var catalogPickUntil:TimeInterval?
     @State private var catalogExpiry:Task<Void,Never>?
+    @State private var singlePlayTarget:(@MainActor ()->Bool)?
 #endif
     @State private var master:String?
     @State private var candidate:CB2R8Intake.Choice?
@@ -915,8 +985,26 @@ import UIKit
             }
             if candidate != nil && !consumed && !busy {
                 Text("La prova chiede una conversione della sola sorgente scelta. L’audio originale e i sottotitoli non sono verificati.").font(.caption)
+#if CAST_R8_INPLACE
+                Button("Riproduci senza sottotitoli") {
+                    guard active(nonce),!busy,!consumed else { return }
+                    guard let target=model.pinPrimaryTarget(for:nonce),target() else {
+                        notice="Collega il ricevitore R8 prima di avviare. Non ho chiesto la conversione."
+                        return
+                    }
+                    singlePlayTarget=target
+                    prepare()
+                }.buttonStyle(.borderedProminent)
+                DisclosureGroup("Altre opzioni di prova") {
+                    Button("Prepara la prova senza sottotitoli") {
+                        singlePlayTarget=nil
+                        prepare()
+                    }.buttonStyle(.bordered)
+                }.font(.caption)
+#else
                 Button("Prepara la prova senza sottotitoli") { prepare() }
                     .buttonStyle(.bordered)
+#endif
             }
             if let prepared, !consumed {
                 Button("Riproduci sulla TV") {
@@ -950,7 +1038,7 @@ import UIKit
         master=nil;key="";candidate=nil;busy=false;consumed=false
 #if CAST_R8_INPLACE
         savedAccess=false;catalogRows=nil;catalogPickUntil=nil
-        catalogExpiry?.cancel();catalogExpiry=nil
+        catalogExpiry?.cancel();catalogExpiry=nil;singlePlayTarget=nil
 #endif
         notice="Copia in Stremio il link diretto del video scelto."
     }
@@ -1016,7 +1104,7 @@ import UIKit
             do {
                 let intake=CB2R8Intake(step:{ stage in
                     if active(expected) { model.reportR8(expected,stage) }
-                })
+                },observedStartup:model.startupObserver(expected))
                 let rows=try await intake.listCatalog(key:credential) { active(expected) }
                 guard active(expected) else { return }
                 catalogRows=rows
@@ -1062,7 +1150,7 @@ import UIKit
             do {
                 let intake=CB2R8Intake(step:{ stage in
                     if active(expected) { model.reportR8(expected,stage) }
-                })
+                },observedStartup:model.startupObserver(expected))
                 let pick=try await intake.select(row:row,key:credential) { active(expected) }
                 guard active(expected) else { return }
                 model.reportR8(expected,.sourceMatched)
@@ -1111,7 +1199,7 @@ import UIKit
 #if CAST_R8_INPLACE
                 let intake=CB2R8Intake(step:{ stage in
                     if active(expected) { model.reportR8(expected,stage) }
-                })
+                },observedStartup:model.startupObserver(expected))
                 let pick=try await intake.select(master:master,key:credential) { active(expected) }
 #else
                 let pick=try await CB2R8Intake().select(master:master,key:credential) { active(expected) }
@@ -1135,7 +1223,9 @@ import UIKit
     }
     private func prepare() {
 #if CAST_R8_INPLACE
-        guard !busy,!consumed,let candidate,active(nonce) else { return }
+        let playTarget=singlePlayTarget
+        singlePlayTarget=nil
+        guard !busy,!consumed,let candidate,active(nonce),playTarget?() != false else { return }
         if let until=catalogPickUntil,ProcessInfo.processInfo.systemUptime>=until {
             reset();notice="La scelta dai download è scaduta. Nessuna conversione avviata."
             return
@@ -1155,6 +1245,7 @@ import UIKit
         guard let approval=try? CB2CaptionEvidence.textGate(.previewWithoutText,expected:nil,proof:nil,
                     now:Int(Date().timeIntervalSince1970)) else { return }
         let expected=nonce,selectionDeadline=catalogPickUntil
+        let current: @MainActor ()->Bool = { active(expected) && playTarget?() != false }
 #else
         guard !busy,!consumed,let candidate,CB2R8Policy.credential(key),
               let approval=try? CB2CaptionEvidence.textGate(.previewWithoutText,expected:nil,proof:nil,
@@ -1175,15 +1266,27 @@ import UIKit
                     if active(expected) { model.reportR8(expected,stage) }
                 },observedText:{ declared in
                     if active(expected) { model.reportR8DeclaredText(expected,declared) }
-                })
+                },observedStartup:model.startupObserver(expected))
                 let ready=try await intake.prepareCatalogAware(candidate,key:credential,approval:approval,
-                                                               catalogDispatchUntil:selectionDeadline) { active(expected) }
+                                                               catalogDispatchUntil:selectionDeadline,current:current)
 #else
                 let ready=try await CB2R8Intake().prepare(candidate,key:credential,approval:approval) { active(expected) }
 #endif
                 guard active(expected) else { return }
 #if CAST_R8_INPLACE
                 model.preparedR8FirstPlay(ready,attempt:expected)
+                if playTarget != nil {
+                    // Confirm again at use. The request keeps this same
+                    // closure through begin, attach, signing and LOAD.
+                    consumed=true
+                    guard current(),model.acceptR8AV(ready) else {
+                        ready.withdraw()
+                        notice="Il ricevitore o la scelta sono cambiati. Non ho avviato il video."
+                        return
+                    }
+                    notice="Richiesta di avvio in corso. Il primo fotogramma non è ancora confermato."
+                    return
+                }
 #endif
                 prepared=ready
                 notice="Sorgente preparata. L’avvio e le immagini saranno verificati sul ricevitore."
