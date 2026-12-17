@@ -300,16 +300,24 @@ struct ContentView: View {
     private var captionAction: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { showTrackOptions = true } label: {
-                Label(cast.selectedSubtitle == "none"
-                      ? "Il video continua senza sottotitoli. Scegli un’altra traccia."
+                Label(cast.firstEnglishDecision != nil ? "Sottotitoli richiesti non pronti" :
+                      cast.selectedSubtitle == "none" ? "Il video continua senza sottotitoli. Scegli un’altra traccia."
                       : "Controlla i sottotitoli", systemImage: "captions.bubble")
                     .font(.subheadline.weight(.semibold))
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }.accessibilityHint("Mostra le tracce e le opzioni disponibili")
+            if let decision=cast.firstEnglishDecision {
+                let source=cast.sourceRevision
+                Button {
+                    cast.continueWithoutFirstEnglish(on:source,decision:decision)
+                } label: {
+                    Text("Disattiva sottotitoli per questo video").frame(minHeight:44).contentShape(Rectangle())
+                }
+            }
             // Preserve the full-file warning immediately before an explicit
             // retry. Never offer an unlabelled scan or skip the cost gate.
-            if let issue = cast.subtitleIssue, cast.selectedSubtitle != "none" {
+            if let issue = cast.subtitleIssue, cast.selectedSubtitle != "none" || cast.firstEnglishDecision != nil {
                 Text(issue).font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if cast.canRetryEmbeddedText {

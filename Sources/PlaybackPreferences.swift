@@ -64,11 +64,24 @@ enum PlaybackPreferences {
         let generic=[track.language,code,"und",Locale(identifier:"en").localizedString(forLanguageCode:code) ?? "",Locale(identifier:"it").localizedString(forLanguageCode:code) ?? ""]
         return text.isEmpty || generic.contains(where:{$0.caseInsensitiveCompare(text) == .orderedSame}) ? nil:text
     }
-    static func subtitle(_ tracks:[RDTrack],external:Bool,handoff:String?,externalLanguage:String? = nil,defaults:UserDefaults = .standard) -> String {
+    // A v1 handoff has a language hint, not proof of a tap. Honor a
+    // remembered explicit setting first, then the hint. The automatic
+    // default with neither is not a requirement, and a hint is not a waiver.
+    static func explicitInitialEnglish(handoff:String?,defaults:UserDefaults = .standard) -> Bool {
+        let saved=defaults.string(forKey:"cast.preferred.subtitle").map(language)
+        let requested=saved.flatMap { $0=="auto" || $0.isEmpty ? nil : $0 } ?? handoff.map(language)
+        return requested=="en"
+    }
+    static func firstEnglishLoadAllowed(required:Bool,selection:String,deferred:Bool,retainingVideoOnly:Bool,
+                                        registeredText:Bool,builtInText:Bool) -> Bool {
+        !required || (selection != "none" && !deferred && !retainingVideoOnly &&
+                      (registeredText || builtInText))
+    }
+    static func subtitle(_ tracks:[RDTrack],external:Bool,handoff:String?,externalLanguage:String? = nil,fixedInitialEnglish:Bool=false,defaults:UserDefaults = .standard) -> String {
         let raw = defaults.string(forKey:"cast.preferred.subtitle")
         let saved = raw == "auto" ? nil : raw
-        if saved == "none" || (saved == nil && handoff == "off") { return "none" }
-        let wanted = language(saved ?? handoff ?? "en")
+        if !fixedInitialEnglish && (saved=="none" || (saved==nil && handoff=="off")) { return "none" }
+        let wanted=fixedInitialEnglish ? "en":language(saved ?? handoff ?? "en")
         let rawSource=defaults.string(forKey:"cast.preferred.subtitleSource") ?? "internal"
         let source=["internal","external","externalOnly"].contains(rawSource) ? rawSource:"internal"
         let matchingExternal=external && wanted == language(externalLanguage ?? handoff ?? "en")
@@ -76,7 +89,7 @@ enum PlaybackPreferences {
         if source=="externalOnly"{return "none"}
         let candidates=tracks.filter{language($0.language)==wanted}
         let complete=candidates.first{!partialSubtitle($0.label)}
-        if let track=complete ?? candidates.first{return track.key}
+        if let track=complete ?? (fixedInitialEnglish ? nil:candidates.first){return track.key}
         return matchingExternal ? "external":"none"
     }
 }

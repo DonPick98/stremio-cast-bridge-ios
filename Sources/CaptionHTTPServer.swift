@@ -265,6 +265,9 @@ final class CaptionHTTPServer: @unchecked Sendable {
     func cancelPreparation(){revision=UUID()}
     func stop(){revision=UUID();server?.stop();previous?.stop();server=nil;previous=nil;urls=[:];externalKey=nil;identity="";peer=""}
     static func supportsDirectMedia(_ url:URL) async -> Bool {
+        (try? await probeDirectMedia(url,distinguishTemporaryFailure:false)) ?? false
+    }
+    static func probeDirectMedia(_ url:URL,distinguishTemporaryFailure:Bool) async throws -> Bool {
         guard url.scheme=="https",url.user==nil,url.password==nil else{return false}
         let config=URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest=4;config.timeoutIntervalForResource=6
@@ -273,6 +276,11 @@ final class CaptionHTTPServer: @unchecked Sendable {
             let session=URLSession(configuration:config);defer{session.invalidateAndCancel()}
             let (_,response)=try await session.bytes(for:request)
             guard let response=response as? HTTPURLResponse,response.url?.scheme=="https" else{throw CaptionFailure.network}
+            // A retryable HTTP result does not tell us what this source
+            // allows. Keep the existing policy for other callers.
+            if distinguishTemporaryFailure,[408,425,429,500,502,503,504].contains(response.statusCode) {
+                throw CaptionFailure.network
+            }
             return response
         }
         do{
@@ -287,6 +295,9 @@ final class CaptionHTTPServer: @unchecked Sendable {
             request.setValue("range, content-type, accept-encoding",forHTTPHeaderField:"Access-Control-Request-Headers")
             let preflight=try await headers(request)
             return DirectCaptionPolicy.allows(response:preflight,preflight:true)
-        }catch{return false}
+        }catch{
+            if distinguishTemporaryFailure {throw error}
+            return false
+        }
     }
 }

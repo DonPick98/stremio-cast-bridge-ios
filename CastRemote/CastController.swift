@@ -304,11 +304,86 @@ enum CastActionNotice: Equatable {
     @Published private(set) var subtitlePreparation = "Preparo i sottotitoli…"
     @Published private(set) var subtitleIssue:String?
     @Published private(set) var subtitlePlaybackWarning:String?
+    @Published private(set) var firstEnglishDecision:UUID?
+    private var firstEnglishSource:UUID?
+    private var firstEnglishOffMatches:(()->Bool)?
+    private var firstEnglishSentStream:UUID?
+    private var firstTextLanguage="en"
+    private func noteManualFirstText(_ declared:String?,chosen:Bool=true) {
+        guard !hasLoaded,!loadPending,prepared != nil,let declared else { return }
+        guard let lang=CastQualityPolicy.languageID(SubtitleLanguage.code(declared)),
+              lang=="en" || (chosen && requiresFirstEnglishText) else { return }
+        firstEnglishSource=sourceRequests.generation
+        firstEnglishSentStream=nil;firstEnglishDecision=nil;firstTextLanguage=lang
+    }
+    private var pickedFirstTextLanguage:String? {
+        let declared:String?
+        switch selectedSubtitle {
+        case "none": declared=nil
+        case "external": declared=externalSubtitleLanguage
+        case "embedded": declared=extractedCaptionLanguage
+        default: declared=prepared?.subtitles.first(where:{$0.key==selectedSubtitle})?.language
+        }
+        return declared.flatMap { CastQualityPolicy.languageID(SubtitleLanguage.code($0)) }
+    }
+    private var requiresFirstEnglishText:Bool {
+        firstEnglishSource.map { sourceRequests.accepts($0) } ?? false
+    }
+    private func firstEnglishReceiverContent(_ client:GCKRemoteMediaClient?)->[String] {
+        let info=client?.mediaStatus?.mediaInformation
+        return [info?.contentURL?.absoluteString,info?.contentID].compactMap { $0 }.map { contentDigest($0) }
+    }
+    private func offerFirstEnglishOff() {
+        let manager=GCKCastContext.sharedInstance().sessionManager
+        let session=manager.currentSession,receiver=client
+        let hadSession=session != nil,hadClient=receiver != nil,attached=manager.hasConnectedCastSession()
+        let media=receiver?.mediaStatus?.mediaSessionID,owner=loadedMediaSessionID
+        let content=firstEnglishReceiverContent(receiver),owned=ownsCurrentMedia
+        let stream=streamRequests.generation,loaded=loadedStreamGeneration,choice=subtitleChoices.generation
+        firstEnglishOffMatches={ [weak self,weak session,weak receiver] in
+            guard let self,
+                  (!hadSession || session != nil),(!hadClient || receiver != nil),
+                  session === manager.currentSession,receiver === self.client,
+                  attached==manager.hasConnectedCastSession(),
+                  media==receiver?.mediaStatus?.mediaSessionID,owner==self.loadedMediaSessionID,
+                  owned==self.ownsCurrentMedia,content==self.firstEnglishReceiverContent(receiver),
+                  stream==self.streamRequests.generation,loaded==self.loadedStreamGeneration,
+                  choice==self.subtitleChoices.generation else { return false }
+            return true
+        }
+        firstEnglishDecision=UUID()
+    }
+    private func waitForFirstEnglish() {
+        guard requiresFirstEnglishText else { return }
+        subtitleIssue="I sottotitoli richiesti non sono pronti. Scegli una traccia o riprova."
+        subtitlePlaybackWarning=subtitleIssue
+        guard !hasLoaded || !ownsCurrentMedia else { return }
+        offerFirstEnglishOff()
+        timeline.cancelActive()
+        awaitingQualityChoice=false;loading=false;wantsPlayback=false
+        message="Il video non è stato inviato senza i sottotitoli richiesti."
+        PlaybackDiagnostics.record(.tracks,["phase":"initial_english_wait"])
+    }
+    // This dismisses the requirement for this exact choice, not for new titles.
+    func continueWithoutFirstEnglish(on source:UUID,decision:UUID) {
+        guard sourceRevision==source,firstEnglishDecision==decision,requiresFirstEnglishText,
+              !hasLoaded,!loadPending,!loading,!busy,prepared != nil else { return }
+        guard firstEnglishOffMatches?()==true else {
+            offerFirstEnglishOff()
+            message="La riproduzione è cambiata. Conferma di nuovo se vuoi disattivare i sottotitoli per questo video."
+            return
+        }
+        firstEnglishOffMatches=nil
+        firstEnglishDecision=nil;firstEnglishSource=nil;firstEnglishSentStream=nil
+        // This chooses OFF for the source only. Play is a separate gesture on
+        // the current TV, not a queued LOAD that can cross a reconnect.
+        disableSubtitlesAndResume(rememberChoice:false,startNow:false)
+    }
     var hasCaptionAction: Bool {
         // A fallback hint without a failed choice is not a request for help.
         // A track disabled during recovery DOES still need user attention.
-        (wantsPlayback || hasLoaded || loading || awaitingQualityChoice || directCaptionStartBlocked) &&
-        subtitlePlaybackWarning != nil && (subtitleIssue != nil || selectedSubtitle == "none")
+        firstEnglishDecision != nil || ((wantsPlayback || hasLoaded || loading || awaitingQualityChoice || directCaptionStartBlocked) &&
+        subtitlePlaybackWarning != nil && (subtitleIssue != nil || selectedSubtitle == "none"))
     }
     @Published private(set) var subtitleDelay:Double = 0
     @Published private(set) var subtitleSourceFrameRate:Double?
@@ -335,6 +410,18 @@ enum CastActionNotice: Equatable {
         return sourceRequests.accepts(blocked.source) && subtitleChoices.accepts(blocked.choice)
     }
     private var mediaCORS:[URL:Bool]=[:]
+    // Legacy callers still see their old Bool. A first Direct external
+    // start distinguishes a cached transient error from a CORS decision.
+    private var mediaCORSTemporary:Set<URL>=[]
+    private func cachedMediaCORS(_ url:URL,requiresEvidence:Bool)->Bool? {
+        if requiresEvidence,mediaCORSTemporary.contains(url) {return nil}
+        return mediaCORS[url]
+    }
+    private func storeMediaCORS(_ allowed:Bool,temporary:Bool,for url:URL) {
+        if mediaCORS.count>=8 {mediaCORS.removeAll();mediaCORSTemporary.removeAll()}
+        mediaCORS[url]=allowed
+        if temporary {mediaCORSTemporary.insert(url)} else {mediaCORSTemporary.remove(url)}
+    }
     private var loadedDirectCaptionURLs:[Int:URL]=[:]
     private var loadedDirectCaptionIdentity=""
     private var cachedCaptionCatalog:(URL,CaptionCatalog)?
@@ -1159,6 +1246,12 @@ enum CastActionNotice: Equatable {
                 // cannot add tracks to a dispatched movie; never wait for it.
                 if automatic {await self.startupOpening?.value}
                 guard current(),self.subtitleIdentity==picked else{return}
+                if self.requiresFirstEnglishText,let job=self.startupTextTask {
+                    // Same bounded extraction and same choice, never another
+                    // read or scan to make an English-only opening possible.
+                    await Self.waitForDirectText(job,until:ContinuousClock.now.advanced(by:.milliseconds(1500)))
+                    guard current(),self.subtitleIdentity==picked else{return}
+                }
             } else if !videoStart && !self.fastTextDisabled && !self.captionIsIndependent,let address=try? EmbeddedMediaEngine.localAddress(to:peer) {
                 await self.remoteSlots.open(peer:peer,localIP:address)
                 guard current(),self.subtitleIdentity==picked else{return}
@@ -1959,6 +2052,10 @@ enum CastActionNotice: Equatable {
                     return directCaptionConfirmed(id,status:status,client:client,session:session)
                 } ?? true
                 if loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle,acceptedText {
+                    if freshClock,requiresFirstEnglishText,firstEnglishSentStream==streamRequests.generation,
+                       loadedStreamGeneration==streamRequests.generation {
+                        firstEnglishSource=nil;firstEnglishSentStream=nil;firstEnglishDecision=nil
+                    }
                     confirmedChoice=(selectedAudio,selectedSubtitle,selectedOnlineSubtitle,subtitleDelay,subtitleSourceFrameRate,subtitleMeasuredScale)
                 }
                 playWhenReady = playing
@@ -2292,6 +2389,8 @@ enum CastActionNotice: Equatable {
         UserDefaults.standard.set(lastGoodPosition,forKey:content.positionKey)
         position = lastGoodPosition
         let sourceToken = sourceRequests.generation
+        firstEnglishSource=PlaybackPreferences.explicitInitialEnglish(handoff:handoff.subtitleLanguage) ? sourceToken:nil
+        firstEnglishDecision=nil;firstEnglishSentStream=nil;firstTextLanguage="en"
         PlaybackDiagnostics.record(.source,["phase":"choose","generation":String(sourceToken.uuidString.prefix(8)),"position":PlaybackDiagnostics.number(lastGoodPosition)])
         busy = true; message = "Leggo audio e sottotitoli del file…"
         let owner="source-prepare-"+UUID().uuidString
@@ -2360,7 +2459,9 @@ enum CastActionNotice: Equatable {
                 compatibilityMode = false
                 let automaticExternal=SubtitleCatalog.sourceURL(sourceSubtitleOptions,language:defaultSubtitleLanguage,
                     fallback:handoff.externalSubtitleURL,fallbackLanguage:handoff.subtitleLanguage,automatic:true)
-                selectedSubtitle = PlaybackPreferences.subtitle(result.subtitles,external:automaticExternal != nil,handoff:handoff.subtitleLanguage,externalLanguage:defaultSubtitleLanguage)
+                selectedSubtitle = PlaybackPreferences.subtitle(result.subtitles,external:automaticExternal != nil,
+                    handoff:handoff.subtitleLanguage,externalLanguage:defaultSubtitleLanguage,
+                    fixedInitialEnglish:requiresFirstEnglishText)
                 restoreSubtitleDelay()
                 busy = false
                 if result.duration > 0 {
@@ -2376,6 +2477,7 @@ enum CastActionNotice: Equatable {
                     episodeIssue="La prossima puntata non offre i sottotitoli preferiti. Scegli una traccia o continua da Stremio."
                     message="Conferma i sottotitoli prima di continuare.";return
                 }
+                if requiresFirstEnglishText,selectedSubtitle=="none" { waitForFirstEnglish();return }
                 playbackIssue = nil
                 message = "Video pronto. Collega la TV per iniziare."
                 queueAutomaticSubtitleTiming()
@@ -2435,11 +2537,13 @@ enum CastActionNotice: Equatable {
         transportRetries = 0; recovery.reset()
         startPlayback(requestedPosition:nil,autoplay:playWhenReady)
     }
-    private func startPlayback(requestedPosition: Double?, autoplay: Bool, explicitSeek:Bool = false, recoveryAnchor:PacketCopyResume? = nil) {
+    private func startPlayback(requestedPosition: Double?, autoplay: Bool, explicitSeek:Bool = false, recoveryAnchor:PacketCopyResume? = nil, allowFirstDirectCaptionWait:Bool = true) {
         clearUpcomingEpisode()
         guard let prepared, client != nil else { message = "Collega prima il Chromecast e scegli un file."; actionNotice = .connect; return }
         guard !loading, !loadPending, !remotePreparing, subtitleRequest == nil else { return }
         guard embeddedCaptionTask == nil || selectedEmbeddedText else { return }
+        if requiresFirstEnglishText,selectedSubtitle=="none" { waitForFirstEnglish();return }
+        if requiresFirstEnglishText { firstEnglishDecision=nil }
         actionNotice = nil
         if trackIntent == .resumeStartup { trackIntent = .none }
         applyAutomaticSubtitleTimingIfSafe()
@@ -2475,7 +2579,9 @@ enum CastActionNotice: Equatable {
         PlaybackDiagnostics.record(.prepare,["phase":"route_plan","kind":receiverProfile.rawValue,
                                             "copyAudio":String(prepared.audio.first(where:{$0.key==audio})?.canCopyForCast == true),
                                             "codec":prepared.video?.codec ?? "unknown"])
-        let needsLocal = hlsTrack != nil || DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:mediaCORS[prepared.directURL])
+        let requiresDirectCaptionEvidence = textSelected && subtitle=="external" && !hasLoaded && !localProcessing && !remoteConverted
+        let corsAllowed=cachedMediaCORS(prepared.directURL,requiresEvidence:requiresDirectCaptionEvidence)
+        let needsLocal = hlsTrack != nil || DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:corsAllowed)
         if needsLocal,!hasLoaded,!remoteConverted,!forceLocalPlayback,
            !conversionApproved,!awaitingQualityChoice,requested==nil,recovery.attempts==0,
            CastQualityPolicy.shouldTryRemote(media:prepared,audio:audio,subtitle:subtitle,direct:direct,alreadyAttempted:triedPreferredRemote) {
@@ -2498,9 +2604,12 @@ enum CastActionNotice: Equatable {
                textSelected || selectedSubtitle=="none",editableRemoteSlots==nil {
                 actionNotice = .otherMedia;return
             }
-            let firstExternal = requested == nil && !explicitSeek && textSelected && selectedSubtitle == "external" &&
-                directCaptionTask == nil && directCaptionAttempt.isEmpty
-            if textSelected { prepareDirectCaption() }
+            let firstExternal = allowFirstDirectCaptionWait && !hasLoaded && requested == nil &&
+                !explicitSeek && textSelected && selectedSubtitle == "external"
+            // Replanning a tap that already waited may use an available
+            // track, but cannot probe again after that preparation failed.
+            // A choice that arrives after the deadline needs the next Play.
+            if textSelected && allowFirstDirectCaptionWait { prepareDirectCaption() }
             // Preparing text must not reload an already playing direct movie.
             if requested == nil,timeline.target == nil,hasLoaded,!localProcessing,ownsCurrentMedia,loadedSourceInput == prepared.directURL,loadedAudioKey == audio,
                textSelected,!directCaptionReady{return}
@@ -2967,7 +3076,26 @@ enum CastActionNotice: Equatable {
                 subtitleIssue="I sottotitoli scelti non sono pronti. Il video non è partito."
                 subtitlePlaybackWarning=subtitleIssue
                 message="Riproduci quando i sottotitoli sono pronti, oppure spegnili per continuare senza testo."
+                if requiresFirstEnglishText { offerFirstEnglishOff() }
                 return
+            }
+            if requiresFirstEnglishText {
+                // A registered, active TEXT descriptor, or the exact local
+                // video stream that already contains this text. A declared
+                // slot, pending extractor or separate receiver is not proof.
+                let localText = urlOverride != nil && nativeEngine?.streamURL==urlOverride &&
+                    nativeEngine?.running==true && nativeEngine?.failed==false &&
+                    nativeEngineGeneration==streamRequests.generation && !captionIsIndependent &&
+                    nativeSelection?.input==prepared.directURL && nativeSelection?.audio==selectedAudio &&
+                    nativeSelection?.captionIdentity==subtitleIdentity &&
+                    (hls || (selectedSubtitle.hasPrefix("vlc_") && nativeSelection?.subtitle==selectedSubtitle))
+                guard pickedFirstTextLanguage==firstTextLanguage,
+                      PlaybackPreferences.firstEnglishLoadAllowed(required:true,selection:selectedSubtitle,
+                            deferred:deferredText,retainingVideoOnly:retainingVideoOnly,
+                            registeredText:!hls && registeredActiveID != nil,builtInText:localText) else {
+                    if urlOverride != nil,!hasLoaded,!ownsCurrentMedia { stopLocalProcessing() }
+                    waitForFirstEnglish();return
+                }
             }
             var deferredText=deferredText, retainingVideoOnly=retainingVideoOnly
             if deferredText {
@@ -3071,6 +3199,7 @@ enum CastActionNotice: Equatable {
                 client:client,session:castSession,peer:castSession?.device.ipAddress,
                 previous:previousSession ?? loadedMediaSessionID,start:loadStartPosition,
                 remote:remoteManifest,downloadID:prepared.downloadID):nil
+            if requiresFirstEnglishText { firstEnglishSentStream=streamRequests.generation;firstEnglishDecision=nil }
             let request = client.loadMedia(with:load.build())
             loadRequest = request; request.delegate = self
             if deferredText {
@@ -3202,7 +3331,7 @@ enum CastActionNotice: Equatable {
     }
     var externalSubtitleURL: URL? {
         if let chosen = selectedOnlineSubtitle { return OnlineSubtitle.safeURL(chosen.url) }
-        guard PlaybackPreferences.subtitlesRequested(handoff:handoff?.subtitleLanguage) else { return nil }
+        guard requiresFirstEnglishText || PlaybackPreferences.subtitlesRequested(handoff:handoff?.subtitleLanguage) else { return nil }
         return SubtitleCatalog.sourceURL(sourceSubtitleOptions,language:defaultSubtitleLanguage,
             fallback:handoff?.externalSubtitleURL,fallbackLanguage:handoff?.subtitleLanguage)
     }
@@ -3220,7 +3349,9 @@ enum CastActionNotice: Equatable {
         captionCache.removeAll();captionFailures.removeAll();refreshCaptionCacheInfo()
         captionCacheMessage=cleared ? "Cache sottotitoli svuotata. La traccia attiva resta disponibile.":"Non riesco a eliminare tutti i file della cache. Puoi riprovare."
     }
-    var defaultSubtitleLanguage:String { PlaybackPreferences.subtitleLanguage(handoff:handoff?.subtitleLanguage) }
+    var defaultSubtitleLanguage:String {
+        requiresFirstEnglishText ? firstTextLanguage:PlaybackPreferences.subtitleLanguage(handoff:handoff?.subtitleLanguage)
+    }
     private func clearSubtitleChoices() {
         cancelStartupText()
         startupIssue=nil;subtitleBrowserIssue=nil
@@ -3286,6 +3417,7 @@ enum CastActionNotice: Equatable {
             return true
         }
         guard currentReceiver() else{return}
+        noteManualFirstText(subtitle.lang,chosen:false)
         let retained=retainedStartupIssue
         let interruptedDirect=loading && !loadPending && !hasLoaded && !remoteConverted && !localProcessing &&
             selectedSubtitle=="external" && expectedContentID==nil && prepared?.directContentType=="video/mp4"
@@ -3327,6 +3459,7 @@ enum CastActionNotice: Equatable {
                 }
                 if captionCache.count >= 8 { captionCache.removeAll() }
                 captionFailures[url] = nil; captionCache[url] = text; selectedOnlineSubtitle = subtitle; selectedSubtitle = "external"
+                noteManualFirstText(subtitle.lang)
                 // A source row and a manual selection can refer to the same
                 // exact sidecar. Retain the timing key chosen by the user, but
                 // reuse immutable URLs only for the same verified document.
@@ -3871,14 +4004,16 @@ enum CastActionNotice: Equatable {
             applySubtitleTiming(rebuildWindow:true)
         }
     }
-    func disableSubtitlesAndResume(automatic:Bool = false) {
+    func disableSubtitlesAndResume(automatic:Bool = false,rememberChoice:Bool = true,startNow:Bool = true) {
+        if automatic,requiresFirstEnglishText { waitForFirstEnglish();return }
+        if !automatic { firstEnglishSource=nil;firstEnglishSentStream=nil;firstEnglishDecision=nil }
         cancelRemotePreparation()
         directCaptionTask?.cancel();directCaptionTask=nil;directCaptionAttempt="";standardCaptions.cancelPreparation()
         if automatic {
             subtitlePlaybackWarning = "La traccia nel file ha bloccato la riproduzione. Il video è ripartito senza sottotitoli; puoi scegliere un’altra traccia. La tua lingua preferita è conservata."
         } else {
-            PlaybackPreferences.remember(audio:nil,subtitle:"none")
-            subtitlePlaybackWarning = nil
+            if rememberChoice { PlaybackPreferences.remember(audio:nil,subtitle:"none") }
+            subtitlePlaybackWarning=nil;subtitleIssue=nil
         }
         subtitleChoices.invalidate(); embeddedCaptionTask?.cancel(); embeddedCaptionTask = nil
         trackApplyTask?.cancel(); trackApplyTask = nil
@@ -3886,9 +4021,16 @@ enum CastActionNotice: Equatable {
         trackIntent = .none
         streamCheckTask?.cancel(); streamRequests.invalidate(); checkingStream = false
         loadTimeout?.cancel(); loadPending = false; loading = false; subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
-        nativeEngine?.setReceiverPaused(false)
-        startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
-        message = "Riprendo il video senza la traccia di sottotitoli che non si è avviata."
+        if startNow {
+            nativeEngine?.setReceiverPaused(false)
+            startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
+            if rememberChoice { message = "Riprendo il video senza la traccia di sottotitoli che non si è avviata." }
+            else if connected { message = "Avvio questa riproduzione senza sottotitoli." }
+        } else {
+            wantsPlayback=false
+            message=connected ? "Sottotitoli disattivati per questo video. Premi Riproduci." :
+                "Sottotitoli disattivati per questo video. Collega un Chromecast e premi Riproduci."
+        }
         PlaybackDiagnostics.record(.recovery,["phase":"subtitle_disabled","position":PlaybackDiagnostics.number(lastGoodPosition)])
     }
     func togglePlayback() { Task { _ = await handleCommand("toggle") } }
@@ -3994,6 +4136,18 @@ enum CastActionNotice: Equatable {
     }
     func selectSubtitle(_ key:String) {
         let selected = key == extractedCaptionKey && extractedCaptionText != nil ? "embedded" : key
+        if selected != "none" {
+            let language = selected=="external" ? externalSubtitleLanguage : selected=="embedded" ? extractedCaptionLanguage :
+                prepared?.subtitles.first(where:{$0.key==selected})?.language
+            noteManualFirstText(language)
+        }
+        if selected=="none",requiresFirstEnglishText {
+            firstEnglishSource=nil;firstEnglishSentStream=nil;firstEnglishDecision=nil
+            if selected==selectedSubtitle {
+                PlaybackPreferences.remember(audio:nil,subtitle:"none")
+                subtitleIssue=nil;subtitlePlaybackWarning=nil
+            }
+        }
         if selected==selectedSubtitle {
             // An in-flight browser pick is not yet the displayed choice.
             // Tapping OFF again must explicitly cancel it, not ignore it.
@@ -4021,6 +4175,7 @@ enum CastActionNotice: Equatable {
         subtitleSwitchFailed = false
         PlaybackDiagnostics.record(.tracks,["kind":audio ? "audio" : "subtitle","audio":selectedAudio,"subtitle":selectedSubtitle,"position":PlaybackDiagnostics.number(position)])
         if !audio {
+            firstEnglishDecision=nil
             cancelAutomaticSubtitleTiming()
             automaticAppliedDelay = nil
             autoSyncBestSubtitle = nil; autoSyncUndo = nil
@@ -4176,12 +4331,22 @@ enum CastActionNotice: Equatable {
                 }
             }
             do{
+                let requiresEvidence=kind==1 && !hasLoaded && !localProcessing && !remoteConverted
+                let cached=cachedMediaCORS(prepared.directURL,requiresEvidence:requiresEvidence)
+                var temporary=false
                 let allowed:Bool
-                if let cached=mediaCORS[prepared.directURL]{allowed=cached}
-                else{allowed=await StandardCaptionHost.supportsDirectMedia(prepared.directURL)}
+                if let cached {allowed=cached}
+                else{
+                    do {allowed=try await StandardCaptionHost.probeDirectMedia(prepared.directURL,distinguishTemporaryFailure:true)}
+                    catch {
+                        try Task.checkCancellation()
+                        if requiresEvidence {throw error}
+                        temporary=true;allowed=false
+                    }
+                }
                 try validateSource(source);try Task.checkCancellation()
                 guard subtitleChoices.accepts(choice),subtitleIdentity==identity,subtitleDelay==delay,subtitleTimeScale==timeScale else{throw CancellationError()}
-                if mediaCORS.count>=8{mediaCORS.removeAll()};mediaCORS[prepared.directURL]=allowed
+                if cached==nil {storeMediaCORS(allowed,temporary:temporary,for:prepared.directURL)}
                 if allowed{
                     let text:String
                     if kind==2,let extractedCaptionText{text=extractedCaptionText}
@@ -4232,8 +4397,9 @@ enum CastActionNotice: Equatable {
     }
 
     // The DMR cannot EDIT a track absent from its first LOAD. Only on a
-    // fresh direct start give the existing, explicitly selected sidecar a
-    // short head start. Never block on the CORS/VTT timeout or fetch twice.
+    // fresh direct start join the existing, explicitly selected sidecar.
+    // One bounded wait per Play, even if a tap arrives after preparation
+    // starts or the user changes cues while waiting. Never fetch twice.
     private func joinDirectCaption(at target:Double) -> Bool {
         guard !hasLoaded,!busy,!loading,!loadPending,!checkingStream,!localProcessing,
               !remotePreparing,!remoteConverted,!rejoinStatus.pending,!trackChangePending,subtitlePickTask==nil,
@@ -4245,10 +4411,10 @@ enum CastActionNotice: Equatable {
         let previous=client.mediaStatus?.mediaSessionID
         let oldURL=client.mediaStatus?.mediaInformation?.contentURL,oldID=client.mediaStatus?.mediaInformation?.contentID
         let audio=selectedAudio,identity=subtitleIdentity
-        let start=ContinuousClock.now
+        let latest=ContinuousClock.now.advanced(by:.milliseconds(1500))
         loading=true
         Task { [weak self] in
-            await Self.waitForDirectText(job,until:start.advanced(by:.milliseconds(200)))
+            await Self.waitForDirectText(job,until:latest)
             guard let self else{return}
             @MainActor func waiting()->Bool {
                 self.sourceRequests.accepts(source) && self.streamRequests.accepts(stream) &&
@@ -4259,7 +4425,6 @@ enum CastActionNotice: Equatable {
             // that user's replacement in the same start, never reset the
             // deadline on repeated changes and never wait for an OFF action.
             if !self.subtitleChoices.accepts(choice),self.selectedSubtitle=="external",self.selectedAudio==audio {
-                let latest=start.advanced(by:.milliseconds(500))
                 while waiting(),ContinuousClock.now<latest,
                       self.selectedSubtitle=="external",self.selectedAudio==audio,self.wantsPlayback,self.connected,
                       self.castSession===session,self.client===client,session.device.ipAddress==peer,
@@ -4301,7 +4466,7 @@ enum CastActionNotice: Equatable {
                     // A rejected track constructor must not trigger a replay.
                     self.trackIntent = .none
                 }
-                self.startPlayback(requestedPosition:nil,autoplay:self.playWhenReady)
+                self.startPlayback(requestedPosition:nil,autoplay:self.playWhenReady,allowFirstDirectCaptionWait:false)
                 return
             }
             self.dispatchDirect(media,at:target)
@@ -4910,6 +5075,7 @@ enum CastActionNotice: Equatable {
         work?.cancel();work=nil;busy=false
         episodeRequest=UUID();episodeBusy=false
         sourceRevision = UUID()
+        firstEnglishSource=nil;firstEnglishSentStream=nil;firstEnglishDecision=nil
         stopCaptionDelivery()
         independentCaptions.clearSource();loadedAudioKey="";loadedSourceInput=nil
         processingDetail = "Automatico"
