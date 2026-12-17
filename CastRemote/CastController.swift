@@ -307,7 +307,7 @@ enum CastActionNotice: Equatable {
     var hasCaptionAction: Bool {
         // A fallback hint without a failed choice is not a request for help.
         // A track disabled during recovery DOES still need user attention.
-        (wantsPlayback || hasLoaded || loading || awaitingQualityChoice) &&
+        (wantsPlayback || hasLoaded || loading || awaitingQualityChoice || directCaptionStartBlocked) &&
         subtitlePlaybackWarning != nil && (subtitleIssue != nil || selectedSubtitle == "none")
     }
     @Published private(set) var subtitleDelay:Double = 0
@@ -329,6 +329,11 @@ enum CastActionNotice: Equatable {
     private let standardCaptions=StandardCaptionHost()
     private var directCaptionTask:Task<Void,Never>?
     private var directCaptionAttempt=""
+    private var blockedDirectCaptionChoice:(source:UUID,choice:UUID)?
+    private var directCaptionStartBlocked:Bool {
+        guard let blocked=blockedDirectCaptionChoice,!hasLoaded,selectedSubtitle=="external" else{return false}
+        return sourceRequests.accepts(blocked.source) && subtitleChoices.accepts(blocked.choice)
+    }
     private var mediaCORS:[URL:Bool]=[:]
     private var loadedDirectCaptionURLs:[Int:URL]=[:]
     private var loadedDirectCaptionIdentity=""
@@ -625,7 +630,13 @@ enum CastActionNotice: Equatable {
         if remoteConverted {
             return loadedSubtitle == "none" ? "TV autonoma · video convertito" : "Video da Real-Debrid · sottotitoli tramite iPhone"
         }
-        if loadedSubtitle != nil && loadedSubtitle != "none" {return "Video diretto · sottotitoli tramite iPhone"}
+        if loadedSubtitle != nil && loadedSubtitle != "none" {
+            if let id=activeTextID,let client,let session=castSession,let status=client.mediaStatus,
+               directCaptionConfirmed(id,status:status,client:client,session:session) {
+                return "Video diretto · sottotitoli tramite iPhone"
+            }
+            return "Video diretto · sottotitoli non confermati"
+        }
         return "TV autonoma · video originale"
     }
     private func cancelRemotePreparation() {
@@ -1546,6 +1557,39 @@ enum CastActionNotice: Equatable {
         updateStatusTimer()
     }
     private var networkLoad:NetworkLoadWitness?
+    private final class DirectCaptionLoadProof {
+        let receiver:Int
+        let stream:UUID
+        weak var session:GCKCastSession?
+        weak var client:GCKRemoteMediaClient?
+        init(receiver:Int,stream:UUID,session:GCKCastSession,client:GCKRemoteMediaClient) {
+            self.receiver=receiver;self.stream=stream;self.session=session;self.client=client
+        }
+    }
+    private var directCaptionLoadProof:DirectCaptionLoadProof?
+    private func directCaptionConfirmed(_ id:Int,status:GCKMediaStatus,client:GCKRemoteMediaClient,session:GCKCastSession)->Bool {
+        guard id>0,let proof=directCaptionLoadProof,proof.receiver==status.mediaSessionID,
+              loadedMediaSessionID==proof.receiver,proof.session===session,
+              proof.client===client,streamRequests.accepts(proof.stream),
+              loadedStreamGeneration==proof.stream,client===self.client,session===castSession,
+              status===client.mediaStatus,ownsCurrentMedia else{return false}
+        guard status.activeTrackIDs?.contains(NSNumber(value:id))==true,
+              let expected=loadedDirectCaptionURLs[id],
+              let tracks=status.mediaInformation?.mediaTracks else{return false}
+        let matches=tracks.filter{$0.identifier==id}
+        guard matches.count==1,let track=matches.first,track.type == .text else{return false}
+        let actual:String?=track.contentIdentifier
+        return actual?.utf8.elementsEqual(expected.absoluteString.utf8)==true
+    }
+    private func retireDirectCaptionProofOnMediaChange(_ status:GCKMediaStatus,client:GCKRemoteMediaClient) {
+        // Only a current SDK sample from the original client can retire this
+        // witness. An absent/zero ID is unknown, not evidence of replacement.
+        guard let proof=directCaptionLoadProof,let session=castSession,
+              proof.client===client,proof.session===session,client===observedClient,
+              client===self.client,status===client.mediaStatus,status.mediaSessionID>0,
+              status.mediaSessionID != proof.receiver else{return}
+        directCaptionLoadProof=nil
+    }
     private var remoteFallbackWarning:String {
         "La TV non ha avviato il flusso remoto con la traccia scelta. Provo il file originale mantenendo i sottotitoli."
     }
@@ -1590,7 +1634,10 @@ enum CastActionNotice: Equatable {
         guard client === observedClient, client === self.client else { return }
         let sameSample=mediaStatus != nil && mediaStatus?.mediaSessionID==client.mediaStatus?.mediaSessionID &&
             mediaStatus?.playerState==client.mediaStatus?.playerState && mediaStatus?.streamPosition==client.mediaStatus?.streamPosition
-        if sameSample,let mediaStatus {observeNetworkLoad(client,mediaStatus)}
+        if sameSample,let mediaStatus {
+            retireDirectCaptionProofOnMediaChange(mediaStatus,client:client)
+            observeNetworkLoad(client,mediaStatus)
+        }
         updateStatus(fresh:mediaStatus != nil,freshClock:sameSample)
         observeHLSError(client,mediaStatus)
         primeStartupText(client,mediaStatus)
@@ -1884,6 +1931,18 @@ enum CastActionNotice: Equatable {
                     playbackIssue = nil
                     if actionNotice == .resume || actionNotice == .playback { actionNotice = nil }
                 }
+                // Only an acknowledged, positively attributed LOAD can establish
+                // a Classic text witness. Same URL, reused ID or a late generic
+                // SDK state alone are not positive evidence.
+                if loadPending,loadAccepted,!localProcessing,!remoteConverted,fresh,freshClock,status===client.mediaStatus,
+                   let sent=networkLoad,sent.acknowledged,!sent.expired,
+                   let candidate=sent.receiver,candidate>0,candidate==status.mediaSessionID,
+                   sent.ownsPending(id:candidate,raw:status.streamPosition,playing:reportsPlaying),
+                   sent.session==ObjectIdentifier(session),sent.client==ObjectIdentifier(client),
+                   sourceRequests.accepts(sent.source),streamRequests.accepts(sent.stream),
+                   loadedStreamGeneration==sent.stream {
+                    directCaptionLoadProof=DirectCaptionLoadProof(receiver:candidate,stream:sent.stream,session:session,client:client)
+                }
                 networkLoad=nil
                 // A fresh LOAD establishes direct track ownership. A later
                 // status with the same video URL but a new session cannot
@@ -1895,7 +1954,10 @@ enum CastActionNotice: Equatable {
                 episodeAutoplay=nil;requireEpisodeLanguage=false
                 syncStremioProgress(force:wasPlaying && !playing)
                 // A moving video is not proof the requested sidecar was accepted.
-                let acceptedText = (!localProcessing && !remoteConverted) || (activeTextID.map { status.activeTrackIDs?.contains(NSNumber(value:$0))==true } ?? true)
+                let acceptedText = activeTextID.map { id in
+                    if localProcessing || remoteConverted {return status.activeTrackIDs?.contains(NSNumber(value:id))==true}
+                    return directCaptionConfirmed(id,status:status,client:client,session:session)
+                } ?? true
                 if loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle,acceptedText {
                     confirmedChoice=(selectedAudio,selectedSubtitle,selectedOnlineSubtitle,subtitleDelay,subtitleSourceFrameRate,subtitleMeasuredScale)
                 }
@@ -2893,6 +2955,20 @@ enum CastActionNotice: Equatable {
                 }
             }
             let registeredActiveID = activeID.flatMap { registeredCaptions[$0] == nil ? nil : $0 }
+            // A Classic Direct start with explicitly selected external text
+            // must not silently play without it. Preserve video-only starts
+            // the user actually chose and all already-running/remote routes.
+            if urlOverride==nil,remoteManifest==nil,!hasLoaded,!captionIsIndependent,
+               selectedSubtitle=="external",registeredActiveID==nil {
+                timeline.cancelActive()
+                blockedDirectCaptionChoice=(sourceRequests.generation,subtitleChoices.generation)
+                loading=false;wantsPlayback=false
+                subtitleSwitchFailed=true
+                subtitleIssue="I sottotitoli scelti non sono pronti. Il video non è partito."
+                subtitlePlaybackWarning=subtitleIssue
+                message="Riproduci quando i sottotitoli sono pronti, oppure spegnili per continuare senza testo."
+                return
+            }
             var deferredText=deferredText, retainingVideoOnly=retainingVideoOnly
             if deferredText {
                 guard remoteManifest != nil,!hls,!hasLoaded,!fastTextDisabled,!captionIsIndependent,
@@ -2947,6 +3023,8 @@ enum CastActionNotice: Equatable {
             }
             if !deferredText && !(hls && ownsFallbackText) {cancelStartupText()}
             bufferingSince=nil
+            blockedDirectCaptionChoice=nil
+            directCaptionLoadProof=nil
             loadPending = true
             loadStartPosition = urlOverride == nil ? max(0,lastGoodPosition) : loadOffset
             lastAppliedSubtitleDelay = subtitleDelay
@@ -4090,7 +4168,13 @@ enum CastActionNotice: Equatable {
         let source=sourceRequests.generation,choice=subtitleChoices.generation
         subtitleDownloadBusy=true;subtitlePreparation="Collego i sottotitoli alla TV…"
         directCaptionTask=Task{
-            defer{if sourceRequests.accepts(source),subtitleChoices.accepts(choice),directCaptionAttempt==key{directCaptionTask=nil;subtitleDownloadBusy=false}}
+            var retryFreshExternal=false
+            defer{
+                if sourceRequests.accepts(source),subtitleChoices.accepts(choice),directCaptionAttempt==key {
+                    directCaptionTask=nil;subtitleDownloadBusy=false
+                    if retryFreshExternal {directCaptionAttempt=""}
+                }
+            }
             do{
                 let allowed:Bool
                 if let cached=mediaCORS[prepared.directURL]{allowed=cached}
@@ -4118,7 +4202,16 @@ enum CastActionNotice: Equatable {
                 if hasLoaded,!loading,!checkingStream,!loadPending,timeline.target==nil,timeline.queuedTarget==nil{load(preservePosition:true)}
             }catch{
                 guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice),directCaptionAttempt==key else{return}
-                subtitleIssue="Non riesco a collegare questi sottotitoli. Il video continua; puoi riprovare."
+                if kind==1,!hasLoaded,!localProcessing,!remoteConverted,subtitleIdentity==identity,
+                   subtitleDelay==delay,subtitleTimeScale==timeScale,
+                   castSession?.device.ipAddress==peer {
+                    // Enable the next explicit tap, not an automatic retry.
+                    // readCaption still owns its existing per-URL cooldown.
+                    retryFreshExternal=true
+                }
+                subtitleIssue=directCaptionStartBlocked
+                    ? "Non ho avviato il video senza i sottotitoli scelti. Puoi riprovare oppure spegnerli."
+                    : "Non riesco a collegare questi sottotitoli. Il video continua; puoi riprovare."
                 subtitlePlaybackWarning=subtitleIssue
                 PlaybackDiagnostics.record(.tracks,["phase":"direct_caption_failed","code":(error as? CaptionFailure).map{String(describing:$0)} ?? "network"])
             }
