@@ -78,6 +78,7 @@ private extension CastActionNotice {
         case .resume: return "Riproduzione interrotta. Puoi riprendere dal punto salvato."
         case .seek: return "La TV non ha confermato il salto. Prova un altro punto."
         case .audio: return "La TV ha mantenuto l’audio precedente. Scegli un’altra traccia."
+        case .initialAudio: return "Scegli una traccia audio per questo video. La preferenza salvata non cambia."
         case .tracks: return "Questa combinazione non funziona. Cambia audio o sottotitoli."
         }
     }
@@ -272,6 +273,10 @@ struct ContentView: View {
                 if notice == .setup {
                     Button { cast.showSetup = true } label: {
                         Text("Configura sorgenti").frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                } else if notice == .initialAudio {
+                    Button { openTracks(audio:true) } label: {
+                        Text("Scegli traccia audio").frame(minHeight:44).contentShape(Rectangle())
                     }
                 } else if notice == .audio || notice == .tracks {
                     Button { showTrackOptions = true } label: {
@@ -687,6 +692,7 @@ struct ContentView: View {
     }
     private func sectionLabel(_ title: String) -> some View { Text(title.uppercased()).font(.system(size:10,weight:.semibold)).tracking(1.3).foregroundStyle(.secondary) }
     private func audioSummary(_ media: RDPreparedMedia) -> String {
+        if cast.selectedAudio.isEmpty,cast.actionNotice == .initialAudio {return "Da scegliere"}
         guard let track = media.audio.first(where:{$0.key == cast.selectedAudio}) else {
             return media.audioCodecsDescription.isEmpty ? "Audio del file" : "Audio del file · " + media.audioCodecsDescription
         }

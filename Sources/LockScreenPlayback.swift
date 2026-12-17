@@ -169,6 +169,10 @@ import MobileVLCKit
     /// when its current content was fresh enough to skip an IPC update.
     func publish(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,step:Int) -> Bool
     func end()
+    func setClassicDelivery(_ delivery:String?, canSeek:Bool)
+}
+extension CastPlaybackPanelPresenting {
+    func setClassicDelivery(_ delivery:String?, canSeek:Bool) {}
 }
 
 /// Prefer the interactive Cast remote. Keep Apple's media card as the sole
@@ -185,7 +189,7 @@ import MobileVLCKit
     private var publishPolicy=SystemMediaPublishPolicy()
     private let panel: any CastPlaybackPanelPresenting
     private var usesSystemPlayer = false
-    private var latest:(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,local:Bool,at:TimeInterval)?
+    private var latest:(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,local:Bool,at:TimeInterval,delivery:String?,canSeek:Bool)?
     init(panel: (any CastPlaybackPanelPresenting)? = nil) {
         self.panel = panel ?? CastPlaybackPanel()
         self.panel.onUnavailable={ [weak self] in self?.refreshPresentation() }
@@ -241,14 +245,15 @@ import MobileVLCKit
         let elapsed=value.playing && !value.loading ? max(0,ProcessInfo.processInfo.systemUptime-value.at):0
         let position=value.position+elapsed
         update(title:value.title,device:value.device,position:value.duration>0 ? min(value.duration,position):position,
-               duration:value.duration,playing:value.playing,loading:value.loading,local:value.local)
+               duration:value.duration,playing:value.playing,loading:value.loading,local:value.local,classicDelivery:value.delivery,classicCanSeek:value.canSeek)
     }
-    func update(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,local:Bool) {
+    func update(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,local:Bool,classicDelivery:String?=nil,classicCanSeek:Bool=false) {
         active = true
         let step=PlaybackPreferences.seekStep()
         let position=max(0,position.isFinite ? position:0)
         let duration=max(0,duration.isFinite ? duration:0)
-        latest=(title,device,position,duration,playing,loading,local,ProcessInfo.processInfo.systemUptime)
+        latest=(title,device,position,duration,playing,loading,local,ProcessInfo.processInfo.systemUptime,classicDelivery,classicCanSeek)
+        panel.setClassicDelivery(classicDelivery,canSeek:classicCanSeek)
         if panel.publish(title:title,device:device,position:position,duration:duration,playing:playing,loading:loading,step:Int(step)) {
             if usesSystemPlayer { clearSystemPlayer(reason:"cast_panel") }
             PlaybackDiagnostics.shared.changed("controls_surface",event:.app,["phase":"controls_surface","mode":"panel"])
@@ -317,6 +322,11 @@ import MobileVLCKit
     private var last:State?
     private var dismissed=false
     private var publishing:Task<Void,Never>?
+    private var classicDelivery:String?
+    private var classicCanSeek=false
+    func setClassicDelivery(_ delivery:String?,canSeek:Bool) {
+        classicDelivery=delivery;classicCanSeek=canSeek
+    }
     private func observe(_ activity:Activity<CastActivityAttributes>) {
         observation?.cancel()
         observation=Task { [weak self] in
@@ -350,7 +360,7 @@ import MobileVLCKit
         let now=Date()
         let status=(loading ? "Caricamento" : (playing ? "In riproduzione" : "In pausa"))+" · "+device
         let state=State(status:status,playing:playing && !loading,position:position,duration:duration,
-                        updatedAt:now,title:title,skipSeconds:step)
+                        updatedAt:now,title:title,skipSeconds:step,classicDelivery:classicDelivery,classicCanSeek:classicCanSeek)
         let content=ActivityContent(state:state,staleDate:now.addingTimeInterval(loading ? 60 : max(1800,duration-position+60)))
         if current == nil {
             current=Activity<CastActivityAttributes>.activities.first {
@@ -378,7 +388,7 @@ import MobileVLCKit
         }
         guard activity.activityState == .active || activity.activityState == .stale else {return false}
         if let old=last,old.title==state.title,old.status==state.status,old.playing==state.playing,
-           old.duration==duration,old.skipSeconds==step {
+           old.duration==duration,old.skipSeconds==step,old.classicDelivery==state.classicDelivery,old.classicCanSeek==state.classicCanSeek {
             let elapsed=now.timeIntervalSince(old.updatedAt)
             let expected=old.position+(old.playing ? max(0,elapsed):0)
             if activity.activityState == .active,abs(position-expected)<2 && (!state.playing || elapsed<120) {return true}

@@ -16,11 +16,12 @@ struct CastBridgeWidgets: WidgetBundle {
     }
 }
 
+#if !CAST_AUTONOMOUS_PREVIEW
 @available(iOS 18.0, *)
 struct CastPlayControl:ControlWidget {
     var body:some ControlWidgetConfiguration {
         StaticControlConfiguration(kind:"app.castbridge.playpause") {
-            ControlWidgetButton(action:CastToggleIntent()) {
+            ControlWidgetButton(action:CastCurrentTVToggleIntent()) {
                 Label("Play e pausa TV",systemImage:"playpause.fill")
             }
         }
@@ -33,7 +34,7 @@ struct CastPlayControl:ControlWidget {
 struct CastStopControl:ControlWidget {
     var body:some ControlWidgetConfiguration {
         StaticControlConfiguration(kind:"app.castbridge.stop") {
-            ControlWidgetButton(action:CastStopIntent()) {
+            ControlWidgetButton(action:CastCurrentTVStopIntent()) {
                 Label("Stop TV",systemImage:"stop.fill")
             }
         }
@@ -41,6 +42,8 @@ struct CastStopControl:ControlWidget {
         .description("Interrompi la trasmissione di Cast Bridge.")
     }
 }
+
+#endif
 
 struct CastLiveActivity: Widget {
     var body: some WidgetConfiguration {
@@ -61,15 +64,7 @@ struct CastLiveActivity: Widget {
                         Button(intent:CB2ControlIntent("stop",on:context.state.previewDelivery)) { Image(systemName:"stop.fill") }.accessibilityLabel("Interrompi trasmissione")
                     }.buttonStyle(.plain)
 #else
-                    HStack {
-                        Button(intent: CastBackIntent()) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"gobackward") }
-                        Spacer()
-                        Button(intent: CastToggleIntent()) { Image(systemName: context.state.playing ? "pause.fill" : "play.fill") }
-                        Spacer()
-                        Button(intent: CastForwardIntent()) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"goforward") }
-                        Spacer()
-                        Button(intent:CastStopIntent()) { Image(systemName:"stop.fill") }.accessibilityLabel("Interrompi trasmissione")
-                    }.buttonStyle(.plain)
+                    classicButtons(context)
 #endif
                 }
 
@@ -97,15 +92,7 @@ struct CastLiveActivity: Widget {
                                 Button(intent:CB2ControlIntent("stop",on:context.state.previewDelivery)) {Image(systemName:"stop.fill")}.accessibilityLabel("Interrompi trasmissione")
                             }.buttonStyle(.plain)
 #else
-                            HStack {
-                                Button(intent:CastBackIntent()) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"gobackward") }
-                                Spacer()
-                                Button(intent:CastToggleIntent()) { Image(systemName:context.state.playing ? "pause.fill" : "play.fill") }
-                                Spacer()
-                                Button(intent:CastForwardIntent()) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"goforward") }
-                                Spacer()
-                                Button(intent:CastStopIntent()) {Image(systemName:"stop.fill")}.accessibilityLabel("Interrompi trasmissione")
-                            }.buttonStyle(.plain)
+                            classicButtons(context)
 #endif
                         }
                     }
@@ -115,6 +102,30 @@ struct CastLiveActivity: Widget {
               minimal: { Image(systemName: "tv") }
         }
     }
+
+#if !CAST_AUTONOMOUS_PREVIEW
+    @available(iOS 17.0, *)
+    @ViewBuilder private func classicButtons(_ context:ActivityViewContext<CastActivityAttributes>) -> some View {
+        if let scope=context.state.classicDelivery {
+            HStack {
+                if context.state.classicCanSeek == true {
+                    Button(intent:CastClassicActivityIntent("back",on:scope)) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"gobackward") }
+                    Spacer()
+                }
+                Button(intent:CastClassicActivityIntent("toggle",on:scope)) { Image(systemName:context.state.playing ? "pause.fill" : "play.fill") }
+                Spacer()
+                if context.state.classicCanSeek == true {
+                    Button(intent:CastClassicActivityIntent("forward",on:scope)) { Label("\(context.state.skipSeconds ?? 30)s",systemImage:"goforward") }
+                    Spacer()
+                }
+                Button(intent:CastClassicActivityIntent("stop",on:scope)) { Image(systemName:"stop.fill") }
+                    .accessibilityLabel("Interrompi trasmissione")
+            }.buttonStyle(.plain)
+        } else {
+            Text("Apri Cast Bridge per i controlli").font(.caption)
+        }
+    }
+#endif
 
     @ViewBuilder private func timeline(_ context: ActivityViewContext<CastActivityAttributes>) -> some View {
         let state = context.state

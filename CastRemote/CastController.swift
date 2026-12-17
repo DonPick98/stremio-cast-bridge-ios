@@ -11,7 +11,7 @@ import Network
 /// A new valid selection or an acknowledged recovery clears the previous action.
 enum CastActionNotice: Equatable {
     case setup, reopen, expired, network, openFailed, sourceChanged, source, notReady
-    case limited(seconds: Int?), connect, sameNetwork, otherMedia, playback, resume, seek, audio, tracks
+    case limited(seconds: Int?), connect, sameNetwork, otherMedia, playback, resume, seek, audio, initialAudio, tracks
 
     static func sourceError(_ error: Error, opening: Bool = false) -> Self {
         switch error {
@@ -306,6 +306,36 @@ enum CastActionNotice: Equatable {
     @Published private(set) var subtitlePlaybackWarning:String?
     @Published private(set) var firstEnglishDecision:UUID?
     private var firstEnglishSource:UUID?
+    private var initialAudioChoiceSource:UUID?
+    private var initialAudioOverrideSource:UUID?
+    private var initialAudioEntryPreference:(source:UUID,setting:String?)?
+    private var needsInitialAudioChoice:Bool {
+        !hasLoaded && (initialAudioChoiceSource.map { sourceRequests.accepts($0) } ?? false)
+    }
+    private func blockForInitialAudioChoice() -> Bool {
+        guard !hasLoaded else {return false}
+        if needsInitialAudioChoice {waitForInitialAudioChoice();return true}
+        guard let entry=initialAudioEntryPreference,sourceRequests.accepts(entry.source),
+              initialAudioOverrideSource.map({sourceRequests.accepts($0)}) != true,
+              preferredAudioSettingChanged(from:entry.setting) else {return false}
+        // A setting changed during preparation. Do not retry on another file,
+        // select the new language by guesswork or resume an already queued Play.
+        episodeAutoplay=nil
+        selectedAudio=""
+        initialAudioChoiceSource=entry.source
+        waitForInitialAudioChoice()
+        return true
+    }
+    private func preferredAudioSettingChanged(from snapshot:String?) -> Bool {
+        UserDefaults.standard.string(forKey:"cast.preferred.audio") != snapshot
+    }
+    private func waitForInitialAudioChoice() {
+        wantsPlayback=false
+        timeline.cancelActive()
+        awaitingQualityChoice=false;loading=false
+        actionNotice = .initialAudio
+        message="Il video non è stato inviato. Scegli una traccia audio."
+    }
     private var firstEnglishOffMatches:(()->Bool)?
     private var firstEnglishSentStream:UUID?
     private var firstTextLanguage="en"
@@ -1120,6 +1150,7 @@ enum CastActionNotice: Equatable {
         return id
     }
     private func prepareRemotePlayback(reusing existing:URL?,automatic:Bool=false,recoveryDeadline:ContinuousClock.Instant?=nil) {
+        if blockForInitialAudioChoice() {return}
         guard canOfferRemote,!remotePreparing,!loading,!checkingStream,!loadPending,
               connected,let media=prepared,let id=media.downloadID,
               let key=configuration?.realDebridKey,!key.isEmpty,
@@ -1231,7 +1262,9 @@ enum CastActionNotice: Equatable {
                     if self.hasLoaded,self.remoteConverted,self.loadedAudioKey != audio,
                        let previous=media.audio.first(where:{$0.key==self.loadedAudioKey}) {
                         self.selectedAudio=previous.key
-                        PlaybackPreferences.remember(audio:previous,subtitle:nil)
+                        if self.initialAudioOverrideSource.map({self.sourceRequests.accepts($0)}) != true {
+                            PlaybackPreferences.remember(audio:previous,subtitle:nil)
+                        }
                         self.playbackIssue="Audio non confermato da Real-Debrid. Resta attiva la traccia precedente. Torna al file originale per cambiare lingua."
                         self.actionNotice = .audio
                     } else {
@@ -1375,6 +1408,19 @@ enum CastActionNotice: Equatable {
     private var intentCorrectionRequest:GCKRequest?
     private var intentCorrection:Bool?
     private let lockScreen = LockScreenPlayback()
+    private final class ClassicActivityScope {
+        let delivery=UUID()
+        let source:UUID
+        let stream:UUID
+        let media:Int
+        weak var session:GCKCastSession?
+        weak var client:GCKRemoteMediaClient?
+        init(source:UUID,stream:UUID,media:Int,session:GCKCastSession,client:GCKRemoteMediaClient) {
+            self.source=source;self.stream=stream;self.media=media;self.session=session;self.client=client
+        }
+    }
+    private var classicActivityScope:ClassicActivityScope?
+    private var commandClassicScope:ClassicActivityScope?
     private var lastDevice: GCKDevice?
     private var reconnectTask: Task<Void,Never>?
     private var rejoinStatus = CastRejoinStatus()
@@ -1435,6 +1481,11 @@ enum CastActionNotice: Equatable {
         positionKey = UserDefaults.standard.string(forKey: "cast.session.positionKey")
         if let positionKey { lastGoodPosition = UserDefaults.standard.double(forKey: positionKey) }
         CastActivityCommands.handler = { [weak self] command in await self?.systemCommand(command) ?? false }
+#if !CAST_AUTONOMOUS_PREVIEW
+        CastActivityCommands.activityHandler = { [weak self] command,delivery in
+            await self?.classicActivityCommand(command,delivery:delivery) ?? false
+        }
+#endif
         lockScreen.handler = { [weak self] command in await self?.systemCommand(command) ?? false }
     }
     deinit { bufferingPathMonitor.cancel() }
@@ -1599,12 +1650,14 @@ enum CastActionNotice: Equatable {
 #if CAST_R8_INPLACE
         guard acceptsClassic(session) else { return }
 #endif
+        retireClassicActivityScope()
         refreshConnection()
     }
     func sessionManager(_ manager: GCKSessionManager, didResumeSession session: GCKSession) {
 #if CAST_R8_INPLACE
         guard acceptsClassic(session) else { return }
 #endif
+        retireClassicActivityScope()
         refreshConnection()
     }
     @objc(sessionManager:didSuspendSession:withReason:)
@@ -1633,6 +1686,7 @@ enum CastActionNotice: Equatable {
         connected = false; updateStatusTimer()
     }
     private func castConnectionLost() {
+        retireClassicActivityScope()
         pendingHLSError=nil
         if startupText != nil {failStartupText(index:false)}
         connected = false; clearBufferingConnectionNotice()
@@ -1886,6 +1940,12 @@ enum CastActionNotice: Equatable {
         if !userAdjustingVolume { volume = Double(session.currentDeviceVolume) }
         deviceMuted = session.currentDeviceMuted
         if let status = client.mediaStatus {
+            if freshClock, let scope=classicActivityScope,
+               scope.session !== session || scope.client !== client ||
+               (status.mediaSessionID > 0 && scope.media != status.mediaSessionID) ||
+               (status.mediaInformation != nil && !ownsCurrentMedia) {
+                retireClassicActivityScope()
+            }
             PlaybackDiagnostics.shared.changed("receiver",event:.cast,["status":String(status.playerState.rawValue),"idle":String(status.idleReason.rawValue),"owned":String(ownsCurrentMedia),"pending":String(loadPending),"local":String(localProcessing),"session":String(status.mediaSessionID),"previousSession":String(loadedMediaSessionID ?? 0)])
             if Date().timeIntervalSince(lastDiagnosticSnapshot) >= 15 {
                 lastDiagnosticSnapshot = Date()
@@ -2047,6 +2107,7 @@ enum CastActionNotice: Equatable {
                     loadedMediaSessionID=status.mediaSessionID
                 }
                 hasLoaded = true; wantsPlayback = true
+                initialAudioEntryPreference=nil
                 episodeAutoplay=nil;requireEpisodeLanguage=false
                 syncStremioProgress(force:wasPlaying && !playing)
                 // A moving video is not proof the requested sidecar was accepted.
@@ -2068,6 +2129,7 @@ enum CastActionNotice: Equatable {
                     verifyRemoteText()
                 }
                 if !checkingStream { message = playing ? "In riproduzione sulla TV." : "In pausa sulla TV." }
+                if freshClock { refreshClassicActivityScope(session:session,client:client,status:status) }
                 updateActivity(status: playing ? "In riproduzione" : "In pausa")
                 prepareDirectControls()
                 flushQueuedSeek()
@@ -2129,6 +2191,7 @@ enum CastActionNotice: Equatable {
         }
     }
     private func abandonDelivery() {
+        retireClassicActivityScope()
         networkLoad=nil
         discardHandoff()
         actionNotice = nil
@@ -2143,6 +2206,7 @@ enum CastActionNotice: Equatable {
         lockScreen.clear(); hasLoaded = false; playing = false
     }
     private func finishOwnedPlayback() {
+        retireClassicActivityScope()
         networkLoad=nil
         guard wantsPlayback || hasLoaded else{return}
         actionNotice = nil
@@ -2392,6 +2456,12 @@ enum CastActionNotice: Equatable {
         UserDefaults.standard.set(lastGoodPosition,forKey:content.positionKey)
         position = lastGoodPosition
         let sourceToken = sourceRequests.generation
+        // Capture the user's remembered language for this source only.
+        // "Dalla sorgente" (auto) is not an explicit language request.
+        let preferredAudioSetting=UserDefaults.standard.string(forKey:"cast.preferred.audio")
+        let preferredAudioLanguage=preferredAudioSetting.flatMap {CastQualityPolicy.languageID($0)}
+        initialAudioChoiceSource=nil;initialAudioOverrideSource=nil
+        initialAudioEntryPreference=(sourceToken,preferredAudioSetting)
         firstEnglishSource=PlaybackPreferences.explicitInitialEnglish(handoff:handoff.subtitleLanguage) ? sourceToken:nil
         firstEnglishDecision=nil;firstEnglishSentStream=nil;firstTextLanguage="en"
         PlaybackDiagnostics.record(.source,["phase":"choose","generation":String(sourceToken.uuidString.prefix(8)),"position":PlaybackDiagnostics.number(lastGoodPosition)])
@@ -2449,12 +2519,31 @@ enum CastActionNotice: Equatable {
                     try validateSource(sourceToken)
                     if let remote {lastGoodPosition=remote;position=remote;UserDefaults.standard.set(remote,forKey:content.positionKey)}
                 }
-                if requireEpisodeLanguage,let language=UserDefaults.standard.string(forKey:"cast.preferred.audio"),language != "auto",
-                   !result.audio.contains(where:{PlaybackPreferences.language($0.language)==language}) {
+                if requireEpisodeLanguage,!preferredAudioSettingChanged(from:preferredAudioSetting),
+                   let setting=preferredAudioSetting,setting != "auto",
+                   !result.audio.contains(where:{
+                       (CastQualityPolicy.languageID($0.language) ?? PlaybackPreferences.language($0.language)) ==
+                           (preferredAudioLanguage ?? setting)
+                   }) {
                     busy=false;if advanceAutoplaySource(){return};episodeIssue="La sorgente della prossima puntata non contiene l’audio preferito. Continua da Stremio o scegli un’altra sorgente."
                     message="Scegli una sorgente con la lingua desiderata.";return
                 }
-                prepared = result; selectedAudio = PlaybackPreferences.audio(result.audio,fallback:result.defaultAudioKey)
+                prepared = result
+                if let language=preferredAudioLanguage {
+                    let matches=result.audio.filter {CastQualityPolicy.languageID($0.language)==language}
+                    // Language tags cannot distinguish original, commentary or another track in that language.
+                    let picked=matches.count==1 && result.audio.filter({$0.key==matches[0].key}).count==1
+                        ? matches[0]:nil
+                    selectedAudio=picked?.key ?? ""
+                    if picked==nil {
+                        initialAudioChoiceSource=sourceToken
+                        // Pause this automatic episode on its already prepared source.
+                        // A matching language tag alone cannot order two different programs.
+                        if requireEpisodeLanguage {episodeAutoplay=nil}
+                    }
+                } else {
+                    selectedAudio=result.defaultAudioKey
+                }
                 PlaybackDiagnostics.record(.metadata,["codec":result.video?.codec ?? "unknown","width":String(result.video?.width ?? 0),"height":String(result.video?.height ?? 0),"fps":PlaybackDiagnostics.number(result.video?.frameRate ?? 0),"duration":PlaybackDiagnostics.number(result.duration),"tracks":String(result.audio.count),"subtitle":String(result.subtitles.count)])
                 for track in result.audio { PlaybackDiagnostics.record(.metadata,["kind":"audio","audio":track.key,"codec":track.codec,"tracks":String(track.channels ?? 0)]) }
                 for track in result.subtitles { PlaybackDiagnostics.record(.metadata,["kind":"subtitle","subtitle":track.key,"codec":track.codec]) }
@@ -2475,6 +2564,7 @@ enum CastActionNotice: Equatable {
                     if let positionKey { UserDefaults.standard.set(restored,forKey:positionKey) }
                     position = lastGoodPosition
                 }
+                if blockForInitialAudioChoice() {return}
                 if requireEpisodeLanguage,selectedSubtitle=="none",PlaybackPreferences.subtitlesRequested(handoff:handoff.subtitleLanguage) {
                     if advanceAutoplaySource(){return}
                     episodeIssue="La prossima puntata non offre i sottotitoli preferiti. Scegli una traccia o continua da Stremio."
@@ -2528,6 +2618,7 @@ enum CastActionNotice: Equatable {
     }
     func load(preservePosition: Bool = false) {
         guard !episodeBusy else{return}
+        if blockForInitialAudioChoice() {return}
         if recovery.returnSpent,!hasLoaded {
             guard !remotePreparing,!checkingStream,!loading,!loadPending else{return}
             // A new user attempt must not inherit the failed local-only route
@@ -2545,6 +2636,7 @@ enum CastActionNotice: Equatable {
         guard let prepared, client != nil else { message = "Collega prima il Chromecast e scegli un file."; actionNotice = .connect; return }
         guard !loading, !loadPending, !remotePreparing, subtitleRequest == nil else { return }
         guard embeddedCaptionTask == nil || selectedEmbeddedText else { return }
+        if blockForInitialAudioChoice() {return}
         if requiresFirstEnglishText,selectedSubtitle=="none" { waitForFirstEnglish();return }
         if requiresFirstEnglishText { firstEnglishDecision=nil }
         actionNotice = nil
@@ -2966,6 +3058,11 @@ enum CastActionNotice: Equatable {
         guard streamRequests.accepts(stream) else { throw CancellationError() }
     }
     private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true, remoteManifest:URL? = nil, deferredText:Bool = false,retainingVideoOnly:Bool = false) {
+        if blockForInitialAudioChoice() {
+            if let urlOverride,nativeEngine?.streamURL==urlOverride,
+               nativeEngineGeneration==streamRequests.generation,!hasLoaded,!ownsCurrentMedia {stopLocalProcessing()}
+            return
+        }
         PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay),"mode":remoteManifest != nil ? "remote":urlOverride == nil ? "direct":nativeEngine?.progressiveCaptions != nil ? "hls":"buffered"])
         guard let prepared else { return }
         guard let client, GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
@@ -3156,6 +3253,7 @@ enum CastActionNotice: Equatable {
             bufferingSince=nil
             blockedDirectCaptionChoice=nil
             directCaptionLoadProof=nil
+            retireClassicActivityScope()
             loadPending = true
             loadStartPosition = urlOverride == nil ? max(0,lastGoodPosition) : loadOffset
             lastAppliedSubtitleDelay = subtitleDelay
@@ -4166,6 +4264,20 @@ enum CastActionNotice: Equatable {
         tracksChanged(audio:false)
     }
     func selectAudio(_ key:String) {
+        let correctingInitialChoice = !hasLoaded &&
+            (initialAudioOverrideSource.map { sourceRequests.accepts($0) } ?? false)
+        if needsInitialAudioChoice || correctingInitialChoice {
+            guard !busy,!loading,!loadPending,!remotePreparing,
+                  prepared?.audio.filter({$0.key==key}).count==1 else{return}
+            // This exception is for one source. Do not change the stored
+            // preference or queue a Play that could cross a TV change.
+            selectedAudio=key;initialAudioChoiceSource=nil
+            initialAudioOverrideSource=sourceRequests.generation
+            wantsPlayback=false;trackIntent = .none;actionNotice=nil
+            message=connected ? "Traccia scelta per questo video. Premi Riproduci." :
+                "Traccia scelta per questo video. Collega un Chromecast e premi Riproduci."
+            return
+        }
         guard key != selectedAudio else { return }
         selectedAudio = key
         tracksChanged(audio:true)
@@ -4713,6 +4825,7 @@ enum CastActionNotice: Equatable {
     }
     private func backgroundProcessingExpired() {
         guard localProcessing || checkingStream else { return }
+        retireClassicActivityScope()
         samplePlaybackEnergy()
         playbackEnergy.end()
         clearUpcomingEpisode()
@@ -4911,6 +5024,74 @@ enum CastActionNotice: Equatable {
         lockScreen.refreshNextUpdate()
         updateActivity(status:playing ? "In riproduzione":"In pausa")
     }
+    private func retireClassicActivityScope() {
+        classicActivityScope=nil
+        if commandClassicScope != nil { finishCommand(false) }
+    }
+    private func classicActivityOwner(_ scope:ClassicActivityScope) -> GCKRemoteMediaClient? {
+        guard classicActivityScope === scope, connected,!rejoinStatus.pending,hasLoaded,
+              !loadPending,!loading,!checkingStream,!backgroundServiceStopped,
+              sourceRequests.accepts(scope.source),streamRequests.accepts(scope.stream),loadedStreamGeneration==scope.stream,
+              GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession(),
+              let session=scope.session,session === castSession,
+              let owner=scope.client,owner === client,
+              ownsCurrentMedia, owner.mediaStatus?.mediaSessionID==scope.media,loadedMediaSessionID==scope.media
+        else { return nil }
+        return owner
+    }
+    private func refreshClassicActivityScope(session:GCKCastSession,client:GCKRemoteMediaClient,status:GCKMediaStatus) {
+        guard hasLoaded,!loadPending,!loading,!checkingStream,!rejoinStatus.pending,!backgroundServiceStopped,
+              status === client.mediaStatus,session === castSession,client === self.client,ownsCurrentMedia,
+              status.mediaSessionID>0,loadedMediaSessionID==status.mediaSessionID,
+              let stream=loadedStreamGeneration,streamRequests.accepts(stream) else { return }
+        if let current=classicActivityScope,classicActivityOwner(current) != nil { return }
+        retireClassicActivityScope()
+        classicActivityScope=ClassicActivityScope(source:sourceRequests.generation,stream:stream,
+            media:status.mediaSessionID,session:session,client:client)
+    }
+    private func classicActivityCommand(_ action:String,delivery:UUID) async -> Bool {
+        guard let scope=classicActivityScope,scope.delivery==delivery,
+              commandContinuation==nil,classicActivityOwner(scope) != nil else { return false }
+        let lease=CastBackgroundLease(name:"TV activity control")
+        defer { lease.end() }
+        return await withCheckedContinuation { continuation in
+            // Instantiate only one command on the pinned SDK client. Do not reconnect,
+            // recapture, switch transports or replay a toggle after an uncertain ACK.
+            guard !Task.isCancelled,commandContinuation==nil,
+                  let owner=classicActivityOwner(scope),let status=owner.mediaStatus,
+                  status.playerState == .playing || status.playerState == .paused else {
+                continuation.resume(returning:false);return
+            }
+            let request:GCKRequest
+            switch action {
+            case "toggle":
+                intentCorrectionRequest?.cancel();intentCorrectionRequest=nil;intentCorrection=nil
+                controlRequests.invalidate();playbackIntent.reset()
+                request = status.playerState == .playing ? owner.pause() : owner.play()
+            case "stop":
+                request=owner.stop()
+            case "forward","back":
+                // A local producer may need a replacement stream for a seek.
+                // Keep that operation in the app, not in this bound activity.
+                guard !localProcessing,
+                      let target=CastWire.seekTarget(action,current:lastGoodPosition,duration:duration,step:PlaybackPreferences.seekStep())
+                else {continuation.resume(returning:false);return}
+                let options=GCKMediaSeekOptions();options.interval=target
+                request=owner.seek(with:options)
+            default:
+                continuation.resume(returning:false);return
+            }
+            commandClassicScope=scope
+            commandAction=action;commandGeneration=controlRequests.generation
+            commandContinuation=continuation;commandRequest=request;request.delegate=self
+            PlaybackDiagnostics.record(.command,requestFields(request,phase:"scoped_activity_send"))
+            commandTimeout=Task { [weak self,weak request] in
+                do {try await Task.sleep(nanoseconds:8_000_000_000)} catch {return}
+                guard let self,let request,self.commandRequest === request else {return}
+                self.finishCommand(false)
+            }
+        }
+    }
     private func systemCommand(_ command:String) async -> Bool {
         if command == "stop" { discardHandoff() }
         let lease=CastBackgroundLease(name:"TV control")
@@ -5055,15 +5236,22 @@ enum CastActionNotice: Equatable {
     }
     private func finishCommand(_ success: Bool) {
         guard let continuation = commandContinuation else { return }
-        if !success,let generation=commandGeneration,controlRequests.accepts(generation) { playbackIntent.reset();intentCorrection=nil }
-        commandGeneration=nil;commandAction="none"
+        let scoped=commandClassicScope
+        let stillOwned=scoped.map { classicActivityOwner($0) != nil } ?? true
+        let accepted=success && stillOwned
+        if !accepted,stillOwned,scoped==nil,let generation=commandGeneration,controlRequests.accepts(generation) {
+            playbackIntent.reset();intentCorrection=nil
+        }
+        commandClassicScope=nil;commandGeneration=nil;commandAction="none"
         commandContinuation = nil; commandRequest = nil
         commandTimeout?.cancel(); commandTimeout = nil
-        continuation.resume(returning: success)
-        if success { updateStatus() }
-        flushQueuedSeek()
+        continuation.resume(returning:accepted)
+        guard stillOwned else { return }
+        if accepted { updateStatus() }
+        if scoped==nil { flushQueuedSeek() }
     }
     private func resetPlayback(preserveAutoplay:Bool=false) {
+        retireClassicActivityScope()
         networkLoad=nil
         discardHandoff()
         actionNotice = nil
@@ -5078,6 +5266,7 @@ enum CastActionNotice: Equatable {
         work?.cancel();work=nil;busy=false
         episodeRequest=UUID();episodeBusy=false
         sourceRevision = UUID()
+        initialAudioChoiceSource=nil;initialAudioOverrideSource=nil;initialAudioEntryPreference=nil
         firstEnglishSource=nil;firstEnglishSentStream=nil;firstEnglishDecision=nil
         stopCaptionDelivery()
         independentCaptions.clearSource();loadedAudioKey="";loadedSourceInput=nil
@@ -5115,7 +5304,9 @@ enum CastActionNotice: Equatable {
         if wantsPlayback && (hasLoaded || loadPending || localProcessing) {
             let waiting=loading || timeline.target != nil || timeline.queuedTarget != nil ||
                 (!fromDirectControl && (bufferingSince != nil || rejoinStatus.pending || !connected))
-            lockScreen.update(title:displayTitle,device:deviceName,position:lastGoodPosition,duration:duration,playing:playing,loading:waiting,local:localProcessing)
+            let owner=classicActivityScope.flatMap { classicActivityOwner($0) != nil ? $0.delivery.uuidString : nil }
+            lockScreen.update(title:displayTitle,device:deviceName,position:lastGoodPosition,duration:duration,
+                playing:playing,loading:waiting,local:localProcessing,classicDelivery:owner,classicCanSeek:!localProcessing)
         }
     }
 }
