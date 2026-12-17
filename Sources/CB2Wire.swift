@@ -309,6 +309,10 @@ struct CB2Owner: Codable {
     static func r8ResumeHintIsAbsent() throws -> Bool {
         try storedR8Hint()==nil
     }
+    static func r8ResumeHintAllowsNewPlayback() throws -> Bool {
+        guard let expires = try storedR8Hint() else { return true }
+        return expires <= Int(Date().timeIntervalSince1970)
+    }
     static func reserveR8Hint(expires:Int) throws {
         let now=Int(Date().timeIntervalSince1970)
         guard validR8Hint(expires,now) else { throw CB2Failure.expired }

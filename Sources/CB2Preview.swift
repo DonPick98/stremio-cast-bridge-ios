@@ -27,7 +27,7 @@ import UIKit
         guard ReceiverConfiguration.independent,!R8InPlaceBoot.restoreOnly,
               ownsSourceVisit(visit),UIApplication.shared.applicationState == .active,
               !processing,delivery==nil,sender.delivery==nil,offered==nil,checkingReturn==nil,
-              (try? CB2Vault.r8ResumeHintIsAbsent()) == true,
+              (try? CB2Vault.r8ResumeHintAllowsNewPlayback()) == true,
               let selected=try? sender.selectedTarget() else { return nil }
         let foreground=foregroundVisit
         return { [weak self] in
@@ -989,7 +989,13 @@ import UIKit
                 Button("Riproduci senza sottotitoli") {
                     guard active(nonce),!busy,!consumed else { return }
                     guard let target=model.pinPrimaryTarget(for:nonce),target() else {
-                        notice="Collega il ricevitore R8 prima di avviare. Non ho chiesto la conversione."
+                        if !model.hasExactTarget() {
+                            notice="Collega il ricevitore R8 prima di avviare. Non ho chiesto la conversione."
+                        } else if (try? CB2Vault.r8ResumeHintAllowsNewPlayback()) != true {
+                            notice="La sessione precedente o il suo stato salvato impediscono un nuovo avvio. Non ho chiesto la conversione."
+                        } else {
+                            notice="La sorgente o la sessione selezionata non sono più pronte per l’avvio. Non ho chiesto la conversione."
+                        }
                         return
                     }
                     singlePlayTarget=target
