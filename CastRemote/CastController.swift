@@ -1558,6 +1558,9 @@ enum CastActionNotice: Equatable {
             self.transferCheckpoint=(identity,now,metrics)
         }
     }
+    var canRunOfflineLab: Bool {
+        !busy && !hasLoaded && !loading && !loadPending && !checkingStream && !remotePreparing
+    }
     func copyDiagnostics() {
         PlaybackDiagnostics.record(.snapshot,["phase":"copy","connected":String(connected),"local":String(localProcessing),"position":PlaybackDiagnostics.number(position),"duration":PlaybackDiagnostics.number(duration),"pending":String(loading || loadPending || checkingStream || remotePreparing)])
         samplePlaybackEnergy()

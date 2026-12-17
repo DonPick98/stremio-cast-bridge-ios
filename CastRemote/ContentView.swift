@@ -1,8 +1,6 @@
 import SwiftUI
 import UIKit
-#if CAST_R8_INPLACE
 import UniformTypeIdentifiers
-#endif
 
 enum CastPalette {
     static let background = Color(red: 0.045, green: 0.042, blue: 0.083)
@@ -1127,7 +1125,15 @@ private struct TrackSelectionSheet:View,Equatable {
 private struct PlaybackDiagnosticsView: View {
     @EnvironmentObject private var cast: CastController
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var offlineLab = OfflinePlaybackLab()
     @State private var copied = false
+    @State private var exportLab = false
+    @State private var labExportFailed = false
+
+    private var allowOfflineLab: Bool {
+        scenePhase == .active && cast.canRunOfflineLab
+    }
 
     var body: some View {
         NavigationStack {
@@ -1148,6 +1154,25 @@ private struct PlaybackDiagnosticsView: View {
                     if cast.remotePreparing { Text(cast.remoteActionLabel) }
                     if cast.subtitleDownloadBusy { Text(cast.subtitlePreparation) }
                 } header: { Text("Stato") }
+                Section("Prova locale") {
+                    Button("Prova senza Chromecast") {
+                        if allowOfflineLab { offlineLab.begin() }
+                    }.disabled(!allowOfflineLab || offlineLab.running)
+                     .accessibilityIdentifier("offline-lab-start")
+                    Text("Usa solo un campione incluso nell’app. Nessuna TV o rete utilizzata dal test.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if offlineLab.running {
+                        Button("Interrompi prova") { offlineLab.cancel() }
+                    }
+                    if offlineLab.running || offlineLab.report != nil {
+                        ForEach(offlineLab.steps) { step in
+                            LabeledContent(step.stage.label, value:step.result.label)
+                        }
+                    }
+                    if offlineLab.report != nil {
+                        Button("Esporta rapporto LAB") { exportLab=true }
+                    }
+                }
                 if let media = cast.prepared {
                     Section("Sorgente") {
                         Text(MediaDisplayTitle.safeLabel(cast.selectedSource?.displayName) ?? "Sorgente")
@@ -1167,7 +1192,14 @@ private struct PlaybackDiagnosticsView: View {
                 Button("OK", role: .cancel) { }
             } message: { Text("Hai copiato gli ultimi due minuti di attività. Nessun dato è stato inviato.") }
         }.preferredColorScheme(.dark).tint(CastPalette.accent)
-            .onChange(of: cast.sourceRevision) { _ in dismiss() }
+            .fileExporter(isPresented:$exportLab,document:offlineLab.report.map {OfflineLabDocument(data:$0)},
+                          contentType:.json,defaultFilename:"CastBridge-LAB") { result in
+                if case .failure = result { labExportFailed=true }
+            }
+            .alert("Rapporto non esportato",isPresented:$labExportFailed) { Button("OK",role:.cancel){} }
+            .onChange(of: allowOfflineLab) { if !$0 {offlineLab.cancel()} }
+            .onChange(of: cast.sourceRevision) { _ in offlineLab.cancel();dismiss() }
+            .onDisappear { offlineLab.cancel() }
     }
 }
 
