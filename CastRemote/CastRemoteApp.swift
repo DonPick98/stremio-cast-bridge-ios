@@ -382,9 +382,93 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
+// R8 only: observe the SDK; picker visibility is not an SDK signal.
+@MainActor private final class R8DiscoveryTrace:NSObject,ObservableObject,GCKSessionManagerListener {
+    private enum Scan:String { case activeNotObserved, activeZeroEligible, sdkEligiblePickerUnknown }
+    private enum Launch:String { case notObserved, starting, startedExactReceiver, startedUnverified, failed }
+    @Published private var scan:Scan?
+    @Published private var launch:Launch = .notObserved
+    var canCopy:Bool { scan != nil }
+    private var activeSeen=false,eligibleSeen=false
+    private var deadline:TimeInterval=0
+    private var isSceneActive:(@MainActor ()->Bool)?
+    private weak var manager:GCKSessionManager?
+    private weak var starting:GCKSession?
+    private var sampler:Task<Void,Never>?
+    private var live:Bool {
+        isSceneActive?()==true && UIApplication.shared.applicationState == .active &&
+            R8InPlaceBoot.isTrial && !R8InPlaceBoot.restoreOnly
+    }
+    private var acceptsEvents:Bool { live && ProcessInfo.processInfo.systemUptime<deadline }
+
+    func begin(_ context:GCKCastContext,scene:@escaping @MainActor ()->Bool) {
+        clear()
+        isSceneActive=scene
+        guard live else { clear();return }
+        deadline=ProcessInfo.processInfo.systemUptime+15
+        manager=context.sessionManager
+        manager?.add(self)
+        sampler=Task { @MainActor [weak self,weak context] in
+            while !Task.isCancelled {
+                guard let self,let context else { return }
+                guard self.live else { self.clear();return }
+                if !self.acceptsEvents {
+                    if self.scan==nil { self.scan = .activeNotObserved }
+                    self.stopObserving()
+                    return
+                }
+                let discovery=context.discoveryManager
+                self.activeSeen = self.activeSeen || discovery.discoveryActive
+                self.eligibleSeen = self.eligibleSeen || discovery.deviceCount>0
+                if self.eligibleSeen { self.scan = .sdkEligiblePickerUnknown }
+                else if self.activeSeen { self.scan = .activeZeroEligible }
+                do { try await Task.sleep(nanoseconds:250_000_000) } catch { return }
+            }
+        }
+    }
+
+    private func stopObserving() {
+        sampler?.cancel();sampler=nil
+        manager?.remove(self);manager=nil;starting=nil;isSceneActive=nil;deadline=0
+    }
+    func clear() {
+        stopObserving();scan=nil;launch = .notObserved;activeSeen=false;eligibleSeen=false
+    }
+
+    @objc(sessionManager:willStartSession:)
+    func sessionManager(_ manager:GCKSessionManager,willStart session:GCKSession) {
+        guard acceptsEvents,self.manager === manager,session is GCKCastSession,launch == .notObserved else { return }
+        starting=session;launch = .starting
+    }
+    func sessionManager(_ manager:GCKSessionManager,didStart session:GCKSession) {
+        guard acceptsEvents,self.manager === manager,starting === session,launch == .starting else { return }
+        // The SDK start callback alone does not identify which receiver
+        // started, and its application metadata may not be populated yet.
+        let observed=(session as? GCKCastSession)?.applicationMetadata?.applicationID
+        let expected=R8InPlaceBoot.selectedReceiver
+        starting=nil
+        launch = expected != nil && observed == expected ? .startedExactReceiver : .startedUnverified
+    }
+    @objc(sessionManager:didFailToStartSession:withError:)
+    func sessionManager(_ manager:GCKSessionManager,didFailToStart session:GCKSession,withError _:Error) {
+        guard acceptsEvents,self.manager === manager,starting === session,launch == .starting else { return }
+        starting=nil;launch = .failed
+    }
+
+    func copy(sceneActive:Bool) {
+        guard sceneActive,UIApplication.shared.applicationState == .active,let scan,
+              R8InPlaceBoot.isTrial,!R8InPlaceBoot.restoreOnly else { return }
+        let count=eligibleSeen ? "oneOrMore" : "zeroObserved"
+        let report="route=r8; scan=\(scan.rawValue); eligible=\(count); picker=unknown; launch=\(launch.rawValue)"
+        UIPasteboard.general.setItems([["public.utf8-plain-text":report]],
+                                     options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(300)])
+    }
+}
+
 @MainActor private struct R8InPlaceScreen:View {
     @Environment(\.scenePhase) private var phase
     let scene:UUID
+    @StateObject private var discoveryTrace=R8DiscoveryTrace()
     @State private var latestPhase:ScenePhase?
     @State private var handoffAttempt=false
     @State private var persistentTrial=R8InPlaceBoot.prefersPersistentTrial
@@ -406,6 +490,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             }
             .onChange(of:phase) { value in
                 latestPhase=value
+                if value != .active { discoveryTrace.clear() }
                 CB2PreviewModel.shared.updateDirect(scene:scene,phase:value)
                 showPendingPicker(value)
             }
@@ -414,9 +499,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 showPendingPicker(latestPhase ?? phase)
             }
             .onReceive(NotificationCenter.default.publisher(for:UIApplication.didEnterBackgroundNotification)) { _ in
+                discoveryTrace.clear()
                 CB2PreviewModel.shared.leaveDirect(scene:scene)
             }
-            .onDisappear { CB2PreviewModel.shared.leaveDirect(scene:scene) }
+            .onDisappear {
+                discoveryTrace.clear()
+                CB2PreviewModel.shared.leaveDirect(scene:scene)
+            }
             .alert("Sorgente per il percorso classico",isPresented:$handoffAttempt) {
                 Button("OK",role:.cancel){}
             } message: {
@@ -424,6 +513,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             }
             .safeAreaInset(edge:.bottom) {
                 VStack(spacing:4) {
+                    if phase == .active,discoveryTrace.canCopy {
+                        Button("Copia diagnostica ricerca TV") {
+                            discoveryTrace.copy(sceneActive:(latestPhase ?? phase) == .active)
+                        }.font(.caption)
+                    }
                     if persistentTrial || profileSaved || profileError {
                         DisclosureGroup("Impostazioni sviluppatore") {
                             if !profileSaved {
@@ -445,7 +539,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     private func showPendingPicker(_ value:ScenePhase) {
         guard R8InPlaceBoot.takePickerOffer(scene:scene,sceneActive:value == .active),
               !CB2PreviewModel.shared.hasExactTarget() else { return }
-        GCKCastContext.sharedInstance().presentCastDialog()
+        let cast=GCKCastContext.sharedInstance()
+        discoveryTrace.begin(cast) { (latestPhase ?? phase) == .active }
+        cast.discoveryManager.startDiscovery()
+        cast.presentCastDialog()
     }
 
 }
