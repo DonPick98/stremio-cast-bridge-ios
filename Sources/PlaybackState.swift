@@ -293,7 +293,98 @@ struct CastRejoinStatus {
         return idle && now - connectedAt >= 5 ? .missing : .wait
     }
 
+    mutating func settleUnconfirmedTerminal(now:TimeInterval) -> Bool {
+        guard pending,let connectedAt,now-connectedAt>=10 else{return false}
+        reset();return true
+    }
+
     mutating func reset() { self = Self() }
+}
+
+struct CastNaturalEndWitness {
+    struct Scope:Equatable {
+        let source:UUID
+        let stream:UUID
+        let seek:UUID
+        let client:ObjectIdentifier
+        let session:ObjectIdentifier
+        let media:Int
+    }
+    private var scope:Scope?
+    private var lastRaw:Double?
+    private var lastAt:TimeInterval?
+    private var lastDuration:Double?
+    private var proved: (at:TimeInterval,remaining:Double)?
+    private var reported=false
+    private var firstProbe=false
+    private var bridgeProbe=false
+    private var finalProbe=false
+    private var lastProbe:TimeInterval?
+
+    private mutating func bind(_ next:Scope) {
+        if scope != next {self=Self();scope=next}
+    }
+
+    mutating func pause(scope next:Scope) {
+        bind(next);lastRaw=nil;lastAt=nil;lastDuration=nil;proved=nil
+    }
+
+    mutating func observe(scope next:Scope,raw:Double,duration:Double,now:TimeInterval) {
+        bind(next)
+        guard raw.isFinite,duration.isFinite,now.isFinite,duration>0,raw>=0,raw<=duration+1 else{return}
+        if let p=lastRaw,let at=lastAt,let priorDuration=lastDuration {
+            if raw==p,duration==priorDuration {return}
+            proved=nil
+            let elapsed=now-at
+            let remaining=max(0,duration-raw)
+            // Two raw advancing callbacks, not a timer estimate. The extra tail
+            // room admits the 5 s background cadence; expected end remains narrow.
+            if duration==priorDuration,elapsed>0,elapsed<=8,raw-p>=0.15,
+               raw-p>=0.55*elapsed-0.25,raw-p<=1.55*elapsed+0.25,remaining<=5.5 {
+                proved=(now,remaining)
+            }
+        }
+        lastRaw=raw;lastAt=now;lastDuration=duration
+    }
+
+    mutating func shouldProbe(scope next:Scope,estimate:Double,duration:Double,now:TimeInterval) -> Bool {
+        bind(next)
+        guard estimate.isFinite,duration.isFinite,now.isFinite,duration>0,estimate>=0,
+              estimate<=duration+1,(lastProbe.map{now-$0>=1.8} ?? true),
+              (proved.map{now-$0.at>$0.remaining+1.25} ?? true) else{return false}
+        let remaining=duration-estimate
+        if remaining<=5.5 {
+            guard !finalProbe else{return false}
+            finalProbe=true
+        } else if remaining<=8 {
+            guard !bridgeProbe else{return false}
+            bridgeProbe=true
+        } else {
+            guard remaining<=12,!firstProbe else{return false}
+            firstProbe=true
+        }
+        lastProbe=now
+        return true
+    }
+
+    mutating func consume(scope next:Scope,now:TimeInterval) -> Bool {
+        guard scope==next,let proved,now.isFinite else{return false}
+        let elapsed=now-proved.at
+        guard elapsed>=max(0,proved.remaining-0.8),elapsed<=proved.remaining+1.25 else{return false}
+        self.proved=nil
+        return true
+    }
+
+    mutating func reportUnconfirmed(scope next:Scope,now:TimeInterval) -> Bool {
+        bind(next)
+        guard !reported else{return false}
+        // A recent progressing clock still far from end rejects the claim
+        // without changing the new delivery's visible status.
+        if let at=lastAt,let raw=lastRaw,let duration=lastDuration,
+           now>=at,now-at<=6,duration-raw>max(6,now-at+2) {return false}
+        reported=true
+        return true
+    }
 }
 
 enum PlaybackCompletion {

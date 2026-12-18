@@ -294,7 +294,21 @@ import Network
     private var preparedCache: [String:(RDPreparedMedia,Date)] = [:]
     private var originalURL: URL?
     private var work: Task<Void, Never>?
-    private var loadRequest: GCKRequest?
+    private struct ProgressiveLoadAnchorFence {
+        let session:ObjectIdentifier
+        let client:ObjectIdentifier
+        let engine:ObjectIdentifier
+        let source:UUID
+        let stream:UUID
+        let choice:UUID
+        let control:UUID
+        let downloadID:String
+        let sentAt:TimeInterval
+    }
+    private var progressiveLoadAnchorFence:ProgressiveLoadAnchorFence?
+    private var loadRequest:GCKRequest? {
+        didSet {progressiveLoadAnchorFence=nil}
+    }
     private var timer: Timer?
     private var lastPersistedPosition: Double?
     private var lastGoodPosition: Double = 0
@@ -393,6 +407,7 @@ import Network
     private var expectedContentID: String?
     private var loadedSignature: String?
     private var loadedStreamGeneration: UUID?
+    private var naturalEnd=CastNaturalEndWitness()
     private var loadedMediaSessionID:Int?
     private var loadedSubtitle: String?
     private var subtitleDeadline: Task<Void,Never>?
@@ -1156,6 +1171,7 @@ import Network
         if let device = castSession?.device { lastDevice = device }
         if retryImmediately && !manager.hasConnectedCastSession() { reconnectControls(immediate:true) }
         updateStatus()
+        if let status=client?.mediaStatus,blocksAutomaticWorkForTerminal(status) {return}
         if resumePendingRecovery() { return }
         if trackIntent == .resumeStartup && !hasLoaded {
             applyPendingTrackChange()
@@ -1192,6 +1208,7 @@ import Network
         connected = false; updateStatusTimer()
     }
     private func castConnectionLost() {
+        naturalEnd=CastNaturalEndWitness()
         if startupText != nil {failStartupText(index:false)}
         connected = false; clearBufferingConnectionNotice()
         if wantsPlayback && !backgroundServiceStopped {
@@ -1214,7 +1231,7 @@ import Network
         guard client === observedClient, client === self.client else { return }
         let sameSample=mediaStatus != nil && mediaStatus?.mediaSessionID==client.mediaStatus?.mediaSessionID &&
             mediaStatus?.playerState==client.mediaStatus?.playerState && mediaStatus?.streamPosition==client.mediaStatus?.streamPosition
-        updateStatus(fresh:mediaStatus != nil,freshClock:sameSample)
+        updateStatus(fresh:mediaStatus != nil,freshClock:sameSample,terminalSample:mediaStatus)
     }
     private func updateStatusTimer() {
         let interval = CastStatusCadence.interval(foreground:UIApplication.shared.applicationState == .active,
@@ -1228,7 +1245,27 @@ import Network
         }
         timer?.tolerance = interval / 10
     }
-    private func updateStatus(fresh: Bool = false,freshClock:Bool=false) {
+    private func naturalEndScope(_ status:GCKMediaStatus,session:GCKCastSession,client:GCKRemoteMediaClient) -> CastNaturalEndWitness.Scope? {
+        guard hasLoaded,!loadPending,!checkingStream,!seekIntent.pending,
+              timeline.target==nil,timeline.queuedTarget==nil,
+              client === observedClient,client === self.client,session === castSession,
+              let stream=loadedStreamGeneration,streamRequests.accepts(stream),
+              status.mediaSessionID>0,status.mediaSessionID==loadedMediaSessionID else{return nil}
+        return .init(source:sourceRequests.generation,stream:stream,seek:seekIntent.generation,
+                     client:ObjectIdentifier(client),session:ObjectIdentifier(session),media:status.mediaSessionID)
+    }
+
+    private func blocksAutomaticWorkForTerminal(_ status:GCKMediaStatus) -> Bool {
+        guard status.playerState == .idle,status.idleReason == .finished,
+              status.mediaInformation == nil || ownsCurrentMedia else{return false}
+        // A terminal status cannot describe a replacement that is still preparing
+        // or has not yet been confirmed. Never let it cancel that transaction.
+        if loadPending || checkingStream {return true}
+        guard let stream=loadedStreamGeneration,streamRequests.accepts(stream) else{return false}
+        return hasLoaded || (loadedMediaSessionID ?? 0)>0
+    }
+
+    private func updateStatus(fresh: Bool = false,freshClock:Bool=false,terminalSample:GCKMediaStatus?=nil) {
         defer { updateStatusTimer(); updateBufferingConnectionNotice() }
         let isConnected = GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession()
         PlaybackDiagnostics.shared.changed("connection",event:.cast,["connected":String(isConnected)])
@@ -1242,6 +1279,28 @@ import Network
         if justConnected {reorderSources()}
         guard !backgroundServiceStopped else { return }
         reconnectTask?.cancel(); reconnectTask = nil
+        // FINISHED can outlive a LOAD, including when CAF reuses URL and mediaSessionID.
+        // Consume it here, before any reconnect/recovery or ordinary playback side effects.
+        if let status=client.mediaStatus,blocksAutomaticWorkForTerminal(status) {
+            guard !loadPending,!checkingStream else{return}
+            let now=ProcessInfo.processInfo.systemUptime
+            let scope=terminalSample === status ? naturalEndScope(status,session:session,client:client) : nil
+            if let scope,naturalEnd.consume(scope:scope,now:now) {
+                if bufferedResume != nil {finishCommand(false,refresh:false,flush:false,restorePump:false)}
+                finishOwnedPlayback()
+            } else if rejoinStatus.pending {
+                if rejoinStatus.settleUnconfirmedTerminal(now:now) {
+                    PlaybackDiagnostics.record(.cast,["phase":"rejoin","result":"terminal_unconfirmed"])
+                    message="Fine della riproduzione non confermata. La posizione è conservata."
+                } else if rejoinStatus.shouldRequest(now:now) {
+                    client.requestStatus()
+                }
+            } else if let scope,naturalEnd.reportUnconfirmed(scope:scope,now:now) {
+                PlaybackDiagnostics.record(.cast,["phase":"terminal","result":"unconfirmed"])
+                message="Fine della riproduzione non confermata. La posizione è conservata."
+            }
+            return
+        }
         if rejoinStatus.pending {
             let now = ProcessInfo.processInfo.systemUptime
             if rejoinStatus.shouldRequest(now:now) { client.requestStatus() }
@@ -1258,10 +1317,6 @@ import Network
             PlaybackDiagnostics.record(.cast,["phase":"rejoin","result":String(describing:decision)])
             switch decision {
             case .owned:
-                if idle && status.idleReason == .finished && hasLoaded && !loadPending && !checkingStream {
-                    finishOwnedPlayback()
-                    return
-                }
                 if loadPending {
                     // A fresh status for the requested content can outlive the
                     // transport acknowledgement. Existing readiness checks still apply.
@@ -1275,11 +1330,6 @@ import Network
                 abandonDelivery(); message = "La TV sta riproducendo un altro contenuto."
                 return
             case .missing:
-                if PlaybackCompletion.detachedEnd(finished:status.idleReason == .finished,hasLoaded:hasLoaded,
-                    pending:loadPending,informationPresent:false,currentSession:status.mediaSessionID,lastSession:loadedMediaSessionID) {
-                    finishOwnedPlayback()
-                    return
-                }
                 if !checkingStream {
                     clearLoadRequest()
                     if !recoverPlayback(allowVideoConversion:false,forceLocalOnDirectFailure:false,transportOnly:true) {
@@ -1306,9 +1356,6 @@ import Network
             // requested position, autoplay intent and any new preparation intact.
             if checkingStream { return }
             if let loadedStreamGeneration, !streamRequests.accepts(loadedStreamGeneration) { return }
-            if PlaybackCompletion.detachedEnd(finished:status.playerState == .idle && status.idleReason == .finished,hasLoaded:hasLoaded,pending:loadPending,informationPresent:status.mediaInformation != nil,currentSession:status.mediaSessionID,lastSession:loadedMediaSessionID) {
-                finishOwnedPlayback();return
-            }
             if status.playerState == .idle, status.idleReason == .cancelled, hasLoaded, !loadPending,
                status.mediaInformation == nil, let loadedMediaSessionID, loadedMediaSessionID > 0,
                loadedMediaSessionID == status.mediaSessionID {
@@ -1389,6 +1436,19 @@ import Network
             let known = prepared?.duration ?? UserDefaults.standard.double(forKey:"cast.session.duration")
             let d = localProcessing ? (known > 0 ? known : (reported > 0 ? reported + streamOffset : duration)) : (reported.isFinite && reported > 0 ? reported : (known > 0 ? known : duration))
             if d.isFinite && d > 0 { duration = d }
+            if let scope=naturalEndScope(status,session:session,client:client),bufferedResume==nil {
+                let now=ProcessInfo.processInfo.systemUptime
+                if status.playerState == .playing,playWhenReady {
+                    if terminalSample === status {
+                        naturalEnd.observe(scope:scope,raw:reportedTime,duration:duration,now:now)
+                    }
+                    if !fresh,naturalEnd.shouldProbe(scope:scope,estimate:observed,duration:duration,now:now) {
+                        client.requestStatus()
+                    }
+                } else if status.playerState == .paused {
+                    naturalEnd.pause(scope:scope)
+                }
+            }
             let currentLoad = !loadPending || loadAccepted
             if localProcessing,!loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil {
                 let expected=playWhenReady && (status.playerState == .playing || status.playerState == .buffering)
@@ -1443,8 +1503,6 @@ import Network
                 if recoverPlayback(allowVideoConversion:false) { return }
                 message = "La riproduzione si è interrotta. Riprova: la posizione è conservata."
                 updateActivity(status: "Errore: apri l’app per riprovare")
-            } else if status.playerState == .idle && currentLoad && status.idleReason == .finished {
-                finishOwnedPlayback()
             } else if status.playerState == .idle && currentLoad && status.idleReason == .cancelled {
                 abandonDelivery(); message = "Riproduzione interrotta."
             }
@@ -1777,7 +1835,8 @@ import Network
         transportRetries = 0; recovery.reset()
         startPlayback(requestedPosition:nil,autoplay:playWhenReady)
     }
-    private func startPlayback(requestedPosition: Double?, autoplay: Bool, explicitSeek:Bool = false) {
+    private func startPlayback(requestedPosition: Double?, autoplay: Bool, explicitSeek:Bool = false,
+                               rejectedHLSAnchor:PacketCopyResume? = nil) {
         clearUpcomingEpisode()
         guard let prepared, client != nil else { message = "Collega prima il Chromecast e scegli un file."; return }
         guard !loading, !loadPending, !remotePreparing, subtitleRequest == nil else { return }
@@ -1923,6 +1982,11 @@ import Network
             var progressiveResume:PacketCopyResume?
             do {
                 guard let self else { return }
+                if let rejectedHLSAnchor,autoplay,!explicitSeek,requested != nil,hlsTrack==nil,
+                   !overlayText,burnedSubtitle=="none",copyable,self.localFallbackLevel==0,
+                   rejectedHLSAnchor.offset>0,abs(rejectedHLSAnchor.offset-start)<=0.001 {
+                    progressiveResume=rejectedHLSAnchor
+                }
                 if let forwardFrom {
                     // This is the normal copy probe, shared with both engines,
                     // not an additional download or a hidden transcode.
@@ -2046,6 +2110,9 @@ import Network
                             try self.validateStream(source:sourceToken,stream:streamToken)
                         }
                         let resolvedStart=mode == .copy ? max(start,progressiveResume?.offset ?? 0):start
+                        if mode == .copy,let rejectedHLSAnchor,progressiveResume?.absoluteSeek==rejectedHLSAnchor.absoluteSeek {
+                            PlaybackDiagnostics.record(.seek,["phase":"rejected_hls_anchor_reused","offset":PlaybackDiagnostics.number(resolvedStart)])
+                        }
                         let url = try await engine.start(input:prepared.directURL,deviceIP:host,start:resolvedStart,videoMode:mode,audioID:audioID,subtitleID:subtitleID,style:appearance,copyAudio:copyAudio,repairAudio:repairAudio,audioIndex:audioIndex,subtitleIndex:subtitleIndex,captions:captions,subtitleDelay:delay,captionTimeScale:timeScale,video:prepared.video,bitmapSubtitle:bitmapSubtitle,audioCodec:audioTrack?.codec ?? "",subtitleTrack:sourceSubtitle,expectsHEVC:expectsHEVC,normalizeOverlayInput:normalizeOverlay,resolvedCaption:resolvedCaption,reusingResume:progressiveResume)
                         try self.validateStream(source:sourceToken,stream:streamToken)
                         guard self.prepared?.directURL == prepared.directURL, self.selectedAudio == audio, separateCaption ? self.captionIsIndependent:self.selectedSubtitle == subtitle,
@@ -2434,14 +2501,44 @@ import Network
             samplePlaybackEnergy()
             playbackEnergy.addLoad()
             timeline.dispatchedLoad(now:Date.timeIntervalSinceReferenceDate)
+            naturalEnd=CastNaturalEndWitness()
             let request = client.loadMedia(with:load.build())
-            loadRequest = request; request.delegate = self
+            loadRequest = request
+            if hls,autoplay,let session=castSession,let engine=nativeEngine,
+               let stream=nativeEngineGeneration,streamRequests.accepts(stream),let downloadID=prepared.downloadID,
+               let anchor=engine.progressiveResume,anchor.offset>0 {
+                progressiveLoadAnchorFence = .init(session:ObjectIdentifier(session),client:ObjectIdentifier(client),engine:ObjectIdentifier(engine),
+                    source:sourceRequests.generation,stream:stream,choice:subtitleChoices.generation,control:controlRequests.generation,
+                    downloadID:downloadID,sentAt:ProcessInfo.processInfo.systemUptime)
+            }
+            request.delegate = self
             if deferredText {reserveStartupText()}
             message = "Invio il video al Chromecast…"
             updateActivity(status: "Caricamento")
             armLoadTimeout()
             updateStatusTimer()
         } catch { message = "Non riesco a preparare il video con queste tracce." }
+    }
+    private func reuseRejectedHLSAnchor() -> PacketCopyResume? {
+        // Only the SDK rejection of the still-pending LOAD can take this hint.
+        // Never keep an anchor for a later retry after a seek, pause, or reconnect.
+        guard let fence=progressiveLoadAnchorFence,loadPending,!hasLoaded,localProcessing,connected,playWhenReady,
+              !rejoinStatus.pending,!backgroundServiceStopped,timeline.queuedTarget==nil,
+              sourceRequests.accepts(fence.source),streamRequests.accepts(fence.stream),
+              subtitleChoices.accepts(fence.choice),controlRequests.accepts(fence.control),
+              nativeEngineGeneration==fence.stream,loadedStreamGeneration==fence.stream,
+              let session=castSession,ObjectIdentifier(session)==fence.session,
+              let client,ObjectIdentifier(client)==fence.client,
+              let prepared,prepared.downloadID==fence.downloadID,loadedSourceInput==prepared.directURL,
+              let selection=nativeSelection,selection.input==prepared.directURL,selection.audio==selectedAudio,
+              loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle,selection.captionIdentity==subtitleIdentity,
+              subtitleDelay==lastAppliedSubtitleDelay,subtitleTimeScale==lastAppliedSubtitleScale,
+              let engine=nativeEngine,ObjectIdentifier(engine)==fence.engine,engine.progressiveCaptions != nil,
+              let manifest=engine.streamURL,expectedContentID==manifest.absoluteString,
+              let anchor=engine.progressiveResume,let target=timeline.target,
+              target.isFinite,target>0,abs(anchor.offset-target)<=0.001,anchor.offset==engine.offset else{return nil}
+        let elapsed=ProcessInfo.processInfo.systemUptime-fence.sentAt
+        return elapsed>=0 && elapsed<=10 ? anchor:nil
     }
     private func clearLoadRequest() {
         cancelStartupText()
@@ -3791,7 +3888,8 @@ import Network
         standardCaptions.stop();loadedDirectCaptionURLs=[:];loadedDirectCaptionIdentity=""
         subtitleDownloadBusy=false
     }
-    @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true, transportOnly:Bool = false) -> Bool {
+    @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true,
+                                                    transportOnly:Bool = false,rejectedHLSAnchor:PacketCopyResume? = nil) -> Bool {
         guard prepared != nil,wantsPlayback else { return false }
         if !transportOnly,nativeEngine?.progressiveCaptions != nil {progressiveCaptionFailed=true}
         if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle,let engine=nativeEngine {
@@ -3820,10 +3918,11 @@ import Network
         }
         PlaybackDiagnostics.record(.recovery,["phase":"queued","attempt":String(recovery.attempts),"position":PlaybackDiagnostics.number(lastConfirmedPosition ?? lastGoodPosition),"connected":String(connected)])
         if !connected { reconnectControls() }
-        _ = resumePendingRecovery()
+        _ = resumePendingRecovery(rejectedHLSAnchor:alreadyPending || transportOnly ? nil : rejectedHLSAnchor)
         return true
     }
-    @discardableResult private func resumePendingRecovery() -> Bool {
+    @discardableResult private func resumePendingRecovery(rejectedHLSAnchor:PacketCopyResume? = nil) -> Bool {
+        if let status=client?.mediaStatus,blocksAutomaticWorkForTerminal(status) {return false}
         guard !awaitingQualityChoice,wantsPlayback,prepared != nil,client != nil,!rejoinStatus.pending,
               recovery.begin(connected:connected,blocked:checkingStream || loading || loadPending || subtitleRequest != nil) else { return false }
         playbackEnergy.addRecovery()
@@ -3833,7 +3932,7 @@ import Network
         lastGoodPosition = timeline.consumeQueued() ?? timeline.target ?? lastConfirmedPosition ?? lastGoodPosition
         progress.reset()
         message = "Ripristino il flusso sulla TV…"
-        startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady)
+        startPlayback(requestedPosition:lastGoodPosition,autoplay:playWhenReady,rejectedHLSAnchor:rejectedHLSAnchor)
         return true
     }
     func setVolume(_ value: Double) { castSession?.setDeviceVolume(Float(min(1,max(0,value)))) }
@@ -3891,8 +3990,10 @@ import Network
             if !GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() {
                 loadRequest = nil; castConnectionLost(); return
             }
+            let rejectedAnchor=error.code==30 ? reuseRejectedHLSAnchor():nil
             clearLoadRequest()
-            if nativeEngine?.progressiveCaptions != nil,recoverPlayback(allowVideoConversion:false){return}
+            if nativeEngine?.progressiveCaptions != nil,
+               recoverPlayback(allowVideoConversion:false,rejectedHLSAnchor:rejectedAnchor){return}
             if advanceAutoplaySource() || recoverPlayback(allowVideoConversion:false) { return }
             message = "Errore Cast \(error.code): il formato non è stato riprodotto dopo l’adattamento automatico."
             playbackIssue = message; updateActivity(status:"Apri l’app per riprovare")
