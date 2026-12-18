@@ -18,11 +18,20 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ github.ref == 'refs/heads/fix/castbridge-validation' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 30
     steps:
       - name: Checkout source
         uses: actions/checkout@v6
+
+      - name: Verify the Standard trial iPhoneOS toolchain
+        if: github.ref == 'refs/heads/fix/castbridge-validation'
+        run: |
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          test "$(xcodebuild -version | sed -n '1p')" = "Xcode 26.6"
+          test "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 18
+          command -v pod
 
       - name: Test independent caption model and receiver
         run: |
@@ -112,7 +121,12 @@ jobs:
           RECEIVER_ID: ${{ inputs.receiver_app_id || 'CC1AD845' }}
         run: |
           [[ "$RECEIVER_ID" =~ ^[A-Fa-f0-9]{8}$ ]]
+          trial_device_args=()
+          if [[ "$GITHUB_REF" == "refs/heads/fix/castbridge-validation" ]]; then
+            trial_device_args=(-destination 'generic/platform=iOS' ARCHS=arm64 ONLY_ACTIVE_ARCH=NO)
+          fi
           xcodebuild \
+            "${trial_device_args[@]}" \
             -workspace CastRemote.xcworkspace \
             -scheme CastRemote \
             -configuration Release \
@@ -135,6 +149,10 @@ jobs:
           app="$RUNNER_TEMP/castremote-build/Build/Products/Release-iphoneos/CastRemote.app"
           test -d "$app"
           test -d "$app/PlugIns/CastLiveActivity.appex"
+          if [[ "$GITHUB_REF" == "refs/heads/fix/castbridge-validation" ]]; then
+            test "$(xcrun lipo -archs "$app/CastRemote")" = arm64
+            test "$(xcrun lipo -archs "$app/PlugIns/CastLiveActivity.appex/CastLiveActivity")" = arm64
+          fi
           test -f "$app/LGPL-2.1.txt"
           test -f "$app/LGPL-3.0.txt"
           test -f "$app/GPL-3.0.txt"
