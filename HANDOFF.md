@@ -1,3 +1,15 @@
+## Verifica locale da main b811c0a · 0.8.26 (89) · fix/castbridge-validation
+
+FT-007 / CB-005 / CB-006 / CB-007 restano da collaudare su iPhone e Chromecast con CC1AD845. Nessuna IPA prodotta. Nessun deploy.
+
+- [ ] CB-033 · P1 · Slot WebVTT duplicati · IMPLEMENTATO_DA_VERIFICARE
+- [ ] CB-034 · P2 · Decodifica WebVTT nel servizio opzionale · IMPLEMENTATO_DA_VERIFICARE
+
+**CB-033** · Analisi del codice in Sources/CaptionHTTPServer.swift. Due bind simultanei della stessa chiave possono superare il controllo prima della sospensione e consumare due URL. Nessuna riproduzione fisica. Assegnazione per chiave nella coda seriale del server. Tests/RemoteCaptionSlotTests.swift ora richiede un solo ID per coppia simultanea, cinque tracce dopo un GET anticipato e rifiuto della sesta valida. Eseguire build-ios su macOS e provare cambi rapidi, pausa, blocco e ripresa sulla TV verificando posizione, audio e testo.
+
+**CB-034** · SubtitleService/worker.mjs. Test locale con byte FF riproduceva un’eccezione di decodifica. Ora HTTP 400, caricamento e lettura CRLF invariati. Quattro test Node superati con database simulato. Da verificare sul runtime Worker con D1 di prova.
+
+Linux · build Receiver e 14 test superati. Superati DecoderTrialVerifierTests, FrameIdentityTests, IndexedCaptionTests, ProgressiveHLSCaptionTests e VideoQualityAuditTests. Fixture MKV locale con due frame, 66820 byte letti su 8389226. Swift controllato solo sintatticamente con tree-sitter sui due file modificati. Nessuna modifica alle build R8.
 # 0.8.26 (89) · Cast Bridge
 
 Migliora la preparazione dei sottotitoli nella lingua scelta e mantiene il video separato dalle scansioni delle tracce. Il collaudo sul vecchio Chromecast resta da fare.

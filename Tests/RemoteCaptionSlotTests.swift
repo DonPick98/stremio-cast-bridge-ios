@@ -21,7 +21,10 @@ import Foundation
         for index in 0..<5 {
             let key=RemoteCaptionKey(identity:"track-\(index)",delay:0,scale:1)
             let text="WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nline-\(index)\n\n"
-            guard let id=await pool.bind(key,text:text) else{fatalError("No track")}
+            async let first=pool.bind(key,text:text)
+            async let second=pool.bind(key,text:text)
+            let (a,b)=await (first,second)
+            guard let id=a, b==id else{fatalError("Concurrent binds must share one track")}
             precondition(id != prefetched && assigned.insert(id).inserted)
             precondition(pool.id(key,peer:"127.0.0.2")==nil)
             precondition(key.registered(id,urls:pool.urls,loaded:initial)==id)
@@ -31,7 +34,7 @@ import Foundation
             let repeated=await pool.bind(key,text:text)
             precondition(repeated==id)
         }
-        let exhausted=await pool.bind(RemoteCaptionKey(identity:"more",delay:1,scale:1),text:"invalid")
+        let exhausted=await pool.bind(RemoteCaptionKey(identity:"more",delay:1,scale:1),text:"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nextra\n\n")
         precondition(exhausted==nil && pool.urls==initial)
         pool.stop()
         precondition(pool.urls.isEmpty)

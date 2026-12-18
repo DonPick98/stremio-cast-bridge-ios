@@ -14,6 +14,8 @@ final class CaptionHTTPServer: @unchecked Sendable {
     private var assets:[String:(Data,String)] = [:]
     private var order:[String] = []
     private var requestedAssets=Set<String>()
+    // Reserve on the same serial queue as GET, even during overlapping binds.
+    private var assignments=[String:RemoteCaptionKey]()
     func receivedGET(for path:String) async -> Bool {
         await withCheckedContinuation { continuation in
             queue.async { continuation.resume(returning:self.requestedAssets.contains(path)) }
@@ -48,7 +50,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
         }
     }
     func setState(epoch:String,data:Data){queue.async { if data.count <= 16384 {self.stateEpoch=epoch;self.state=data} }}
-    func clearAssets(){queue.async{self.assets.removeAll();self.order.removeAll();self.requestedAssets.removeAll()}}
+    func clearAssets(){queue.async{self.assets.removeAll();self.order.removeAll();self.requestedAssets.removeAll();self.assignments.removeAll()}}
     func publish(_ data:Data,format:CaptionFormat) async throws -> URL {
         try await publish(data,extension:format.rawValue,type:format == .vtt ? "text/vtt; charset=utf-8":"text/plain; charset=utf-8",font:false)
     }
@@ -63,19 +65,24 @@ final class CaptionHTTPServer: @unchecked Sendable {
             let path=self.prefix+UUID().uuidString+"."+ext
             self.assets[path]=(data,type);if !font{self.order.append(path)}
             while !self.order.isEmpty && (self.order.count > 24 || self.assets.values.reduce(0,{$0+$1.0.count}) > 33_554_432) {
-                let old=self.order.removeFirst();self.assets.removeValue(forKey:old);self.requestedAssets.remove(old)
+                let old=self.order.removeFirst();self.assets.removeValue(forKey:old);self.requestedAssets.remove(old);self.assignments.removeValue(forKey:old)
             }
             c.resume(returning:URL(string:"http://\(self.localIP):\(self.port)\(path)")!)
         }}
     }
     // Never change a URL that a receiver might already have cached.
-    func bindUnused(_ data:Data,to candidates:[URL]) async -> URL? {
+    func bindUnused(_ data:Data,key:RemoteCaptionKey,to candidates:[URL]) async -> URL? {
         await withCheckedContinuation { result in
             queue.async {
+                if let existing=candidates.first(where:{self.assignments[$0.path]==key}) {
+                    result.resume(returning:existing)
+                    return
+                }
                 let empty=Data("WEBVTT\n\n".utf8)
                 guard self.port>0,data.count<=2_097_152,
                       let url=candidates.first(where:{ !self.requestedAssets.contains($0.path) &&
-                          self.assets[$0.path]?.0==empty }) else{result.resume(returning:nil);return}
+                          self.assignments[$0.path]==nil && self.assets[$0.path]?.0==empty }) else{result.resume(returning:nil);return}
+                self.assignments[url.path]=key
                 self.assets[url.path]=(data,"text/vtt; charset=utf-8")
                 result.resume(returning:url)
             }
@@ -131,7 +138,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
         connection.send(content:data,completion:.contentProcessed{_ in self.close(id)})
     }
     private func close(_ id:UUID){connections.removeValue(forKey:id)?.cancel()}
-    private func finish(){let c=opening;opening=nil;c?.resume(throwing:CaptionFailure.network);listener?.cancel();listener=nil;for id in Array(connections.keys){close(id)};assets.removeAll();order.removeAll();port=0}
+    private func finish(){let c=opening;opening=nil;c?.resume(throwing:CaptionFailure.network);listener?.cancel();listener=nil;for id in Array(connections.keys){close(id)};assets.removeAll();order.removeAll();assignments.removeAll();requestedAssets.removeAll();port=0}
     func stop(){queue.async{self.finish()}}
 }
 
@@ -175,7 +182,7 @@ final class CaptionHTTPServer: @unchecked Sendable {
             try? WebVTTTimeline.rebased(text,offset:0,delay:key.delay,timeScale:key.scale)
         }.value
         guard let data,!Task.isCancelled,self.server===server,
-              let url=await server.bindUnused(data,to:options),self.server===server,
+              let url=await server.bindUnused(data,key:key,to:options),self.server===server,
               let id=urls.first(where:{$0.value==url})?.key else{return nil}
         bound[key]=id
         return id

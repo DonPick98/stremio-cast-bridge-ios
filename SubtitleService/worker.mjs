@@ -19,8 +19,10 @@ export default {
       try { while(true){const {value,done}=await reader.read();if(done)break;size+=value.length;if(size>1_000_000)return json({error:'TOO_LARGE'},413);chunks.push(value);} }
       finally {await reader.cancel().catch(()=>{});}
       const data=new Uint8Array(size);let offset=0;for(const c of chunks){data.set(c,offset);offset+=c.length;}
-      const text=new TextDecoder('utf-8',{fatal:true}).decode(data);
-      if(!text.startsWith('WEBVTT\n')||!text.includes('-->')||text.includes('\0'))return json({error:'INVALID_VTT'},400);
+      let text;
+      try { text=new TextDecoder('utf-8',{fatal:true}).decode(data); }
+      catch { return json({error:'INVALID_VTT'},400); }
+      if(!/^WEBVTT(?:\r\n?|\n)/.test(text)||!text.includes('-->')||text.includes('\0'))return json({error:'INVALID_VTT'},400);
       const now=Math.floor(Date.now()/1000),expires=now+86400;
       // Shared service cap is enforced by the INSERT itself to avoid concurrent
       // uploads racing a separate count query. Expired objects are removed.
