@@ -9,6 +9,67 @@ struct LocalTransferMetrics:Sendable {
     let upstreamWait:TimeInterval
     let downstreamWait:TimeInterval
     let receiverNetworkErrorAt:TimeInterval?
+    let canary: LocalMediaCanarySample
+}
+
+struct LocalMediaCanarySample: Sendable, Equatable {
+    var count = 0
+    var firstFour = [String]()
+    var none = 0
+    var zero = 0
+    var other = 0
+    var initResponses = 0
+    var maxCompletedFragmentsOnOneResponse = 0
+    var unknownResponses = 0
+}
+
+/// Observer only: no retained payload, Range change or HTTP behavior change.
+struct LocalMediaCanaryBoxes {
+    private var header = [UInt8]()
+    private var remaining: UInt64 = 0
+    private var kind: UInt32 = 0
+    private var sawFileType = false
+    private var sawMoov = false
+    private var needsMdat = false
+    private(set) var fragments = 0
+    private(set) var unknown = false
+    var hasInit: Bool { sawFileType && sawMoov }
+    mutating func markUnknown() { unknown = true; header.removeAll() }
+    mutating func consume(_ data: Data) {
+        var i = data.startIndex
+        while i < data.endIndex && !unknown {
+            if remaining != 0 {
+                let step = Int(min(remaining, UInt64(data.endIndex-i)))
+                i += step; remaining -= UInt64(step)
+                if remaining == 0 { complete() }
+                continue
+            }
+            header.append(data[i]); i += 1
+            if header.count < 8 { continue }
+            let small = header.prefix(4).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            let width = small == 1 ? 16 : 8
+            if header.count < width { continue }
+            let size = width == 16 ? header.suffix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) } : small
+            guard size >= UInt64(width) else { markUnknown(); return }
+            kind = header[4..<8].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            header.removeAll(keepingCapacity:true)
+            remaining = size - UInt64(width)
+            if remaining == 0 { complete() }
+        }
+    }
+    private mutating func complete() {
+        switch kind {
+        case 0x66747970: sawFileType = true // ftyp
+        case 0x6d6f6f76: sawMoov = true // moov
+        case 0x6d6f6f66:
+            guard hasInit, !needsMdat else {markUnknown();return}
+            needsMdat = true // moof
+        case 0x6d646174:
+            guard needsMdat else { markUnknown(); return }
+            needsMdat = false; fragments = min(fragments+1, 1_000_000) // mdat
+        default: break
+        }
+    }
 }
 
 /// An anonymous socket pair retains every encoder packet. Unlike VLC's live
@@ -155,6 +216,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var upstreamWait:TimeInterval = 0
     private var downstreamWait:TimeInterval = 0
     private var receiverNetworkErrorAt:TimeInterval?
+    private var localMediaCanary = LocalMediaCanarySample()
     private func trace(_ message:String) {
 #if CAST_ENGINE_TESTING
         FileHandle.standardOutput.write(Data("Cast proxy \(Date().timeIntervalSince1970): \(message)\n".utf8))
@@ -177,6 +239,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         var sending = false
         var streaming = false
         var lastData = Date()
+        var mediaBoxes = LocalMediaCanaryBoxes()
+        var observeMediaBoxes = false
         init(_ client: NWConnection) { self.client = client }
     }
     init(localIP:String, peer:String, producerPort:UInt16, contentType:String = "video/mp4", captions:[Int:Data] = [:], expectsHEVC:Bool = false) {
@@ -250,7 +314,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
     func transferMetrics() async -> LocalTransferMetrics {
         await withCheckedContinuation { c in queue.async {
-            c.resume(returning:LocalTransferMetrics(bytes:self.deliveredBytes,upstreamWait:self.upstreamWait,downstreamWait:self.downstreamWait,receiverNetworkErrorAt:self.receiverNetworkErrorAt))
+            c.resume(returning:LocalTransferMetrics(bytes:self.deliveredBytes,upstreamWait:self.upstreamWait,downstreamWait:self.downstreamWait,receiverNetworkErrorAt:self.receiverNetworkErrorAt,canary:self.localMediaCanary))
         } }
     }
 #if CAST_ENGINE_TESTING
@@ -382,6 +446,41 @@ final class LocalStreamProxy: @unchecked Sendable {
               ([path]+additionalPaths).contains(String(parts[1])), ["HTTP/1.0","HTTP/1.1"].contains(String(parts[2])) else { throw LocalStreamError.request }
         return String(parts[0])
     }
+    static func canaryRangeKind(_ request:Data) -> String {
+        // The parser already validated exact peer/path and a bounded header.
+        guard let header=String(data:request,encoding:.utf8) else {return "other"}
+        var values=[String]()
+        for line in header.components(separatedBy:"\r\n").dropFirst() {
+            if let colon=line.firstIndex(of:":"),
+               line[..<colon].trimmingCharacters(in:.whitespaces).lowercased()=="range" {
+                values.append(line[line.index(after:colon)...].trimmingCharacters(in:.whitespaces).lowercased())
+            }
+        }
+        if values.isEmpty {return "none"}
+        return values==["bytes=0-"] ? "zero" : "other"
+    }
+    private func countMediaGET(_ request:Data) {
+        let kind=Self.canaryRangeKind(request)
+        guard localMediaCanary.count < 1_000_000 else {return}
+        localMediaCanary.count += 1
+        if localMediaCanary.firstFour.count<4 { localMediaCanary.firstFour.append(kind) }
+        switch kind {case "none": localMediaCanary.none += 1
+        case "zero": localMediaCanary.zero += 1
+        default: localMediaCanary.other += 1}
+    }
+    private func noteSuccessfulMediaBody(_ body:Data, pair:Pair, header:Data?=nil) {
+        if let header {
+            let utf8=String(data:header,encoding:.utf8)?.lowercased() ?? ""
+            pair.observeMediaBoxes=contentType=="video/mp4" && !utf8.isEmpty &&
+                !utf8.contains("\r\ntransfer-encoding:") && !utf8.contains("\r\ncontent-encoding:")
+        }
+        guard pair.observeMediaBoxes else {return}
+        let alreadyInit=pair.mediaBoxes.hasInit, alreadyUnknown=pair.mediaBoxes.unknown
+        pair.mediaBoxes.consume(body)
+        if !alreadyInit,pair.mediaBoxes.hasInit {localMediaCanary.initResponses += 1}
+        if alreadyUnknown != pair.mediaBoxes.unknown {localMediaCanary.unknownResponses += 1}
+        localMediaCanary.maxCompletedFragmentsOnOneResponse=max(localMediaCanary.maxCompletedFragmentsOnOneResponse,pair.mediaBoxes.fragments)
+    }
     private func request(_ id: UUID, buffer: Data) {
         guard let pair = pairs[id] else { return }
         pair.client.receive(minimumIncompleteLength:1,maximumLength:4096) { [weak self] data,_,complete,error in
@@ -410,7 +509,10 @@ final class LocalStreamProxy: @unchecked Sendable {
                             } else {
                                 self.sendCaption(nil,head:method == "HEAD",id:id)
                             }
-                        } else { self.connectProducer(id,method:method) }
+                        } else {
+                            if method=="GET" { self.countMediaGET(received) }
+                            self.connectProducer(id,method:method)
+                        }
                     }
                 } else if complete || error != nil { self.close(id) }
                 else { self.request(id,buffer:received) }
@@ -463,6 +565,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             pair.client.send(content:stream.header+stream.body,contentContext:stream.complete ? .finalMessage : .defaultMessage,isComplete:true,completion:.contentProcessed { [weak self] error in
                 guard let self else { return }
                 self.observeReceiverError(error)
+                if error==nil,self.pairs[id] === pair {self.noteSuccessfulMediaBody(stream.body,pair:pair,header:stream.header)}
                 self.trace("warm send done error=\(String(describing:error))")
                 if error != nil || stream.complete { self.close(id) } else { self.pipe(id) }
             })
@@ -491,6 +594,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             do {
                 if let (header,body) = try Self.responseHeader(received,contentType:self.contentType) {
                     pair.client.send(content:header+body,contentContext:complete ? .finalMessage : .defaultMessage,isComplete:complete,completion:.contentProcessed { error in
+                        if error==nil,self.pairs[id] === pair {self.noteSuccessfulMediaBody(body,pair:pair,header:header)}
                         if error != nil { self.close(id) }
                         else if complete { self.close(id) }
                         else { self.pipe(id) }
@@ -516,7 +620,10 @@ final class LocalStreamProxy: @unchecked Sendable {
                 self.downstreamWait += Date().timeIntervalSince(sendBegan)
                 self.observeReceiverError(error)
                 pair.sending = false
-                if error == nil { self.deliveredBytes += data?.count ?? 0 }
+                if error == nil {
+                    self.deliveredBytes += data?.count ?? 0
+                    if let data,self.pairs[id] === pair {self.noteSuccessfulMediaBody(data,pair:pair)}
+                }
                 if error != nil || complete { self.close(id) } else { self.pipe(id) }
             })
         }

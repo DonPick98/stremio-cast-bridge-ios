@@ -168,6 +168,44 @@ struct PlaybackIntent {
     mutating func reset() { pending = nil }
 }
 
+/// Requires two actual advancing receiver samples on the same scoped PLAY.
+struct BufferedResumeWitness {
+    let start:Double
+    let began:TimeInterval
+    private var first:(time:Double,received:TimeInterval)?
+    private var mostRecent:TimeInterval?
+    private var discontinuity=false
+
+    init(start:Double,now:TimeInterval) {self.start=start;began=now}
+
+    mutating func observe(_ time:Double,at now:TimeInterval,fresh:Bool,playing:Bool) {
+        guard fresh,!discontinuity else{return}
+        let elapsed=now-began
+        guard playing,elapsed.isFinite,elapsed>=0,elapsed<=5 else {
+            first=nil;mostRecent=nil;return
+        }
+        guard time.isFinite,time>=max(0,start-1),time<=start+elapsed+1 else {
+            first=nil;mostRecent=nil;discontinuity=true;return
+        }
+        guard let first else {self.first=(time,now);return}
+        let media=time-first.time,wall=now-first.received
+        // A seek from a second controller can keep our media ID. Do not turn
+        // its position jump into a successful PLAY of the old position.
+        guard wall>=0,media>=(-0.25),media<=wall+0.5 else {
+            self.first=nil;mostRecent=nil;discontinuity=true;return
+        }
+        if media>=0.25 {
+            self.first=(time,now)
+            mostRecent=now
+        }
+    }
+
+    func recentMovement(at now:TimeInterval)->Bool {
+        guard let mostRecent else{return false}
+        return now>=mostRecent && now-mostRecent<=1.5 && now-began<=5
+    }
+}
+
 /// Recovery intent survives a disconnected Cast socket. Only an actual start
 /// consumes a retry; repeated callbacks for the same outage coalesce.
 struct PlaybackRecoveryState {

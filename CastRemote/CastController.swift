@@ -278,6 +278,9 @@ import Network
     private var loadedDirectCaptionIdentity=""
     private var cachedCaptionCatalog:(URL,CaptionCatalog)?
     private var extractedCaptionKey = ""
+    private var exactASSDocument:(source:UUID,choice:UUID,key:String)?
+    private var failedBufferedASS:(source:UUID,choice:UUID,key:String)?
+    private var bufferedASSBinding:(engine:ObjectIdentifier,source:UUID,choice:UUID,key:String,document:String)?
     private var extractedCaptionLanguage = "en"
     private var lastAppliedSubtitleDelay:Double = 0
     private var pendingSubtitleDelay:Double?
@@ -951,6 +954,16 @@ import Network
     private var nativeEngineGeneration:UUID?
     private var commandRequest: GCKRequest?
     private var commandContinuation: CheckedContinuation<Bool, Never>?
+    private struct BufferedResumeScope:Equatable {
+        let session:ObjectIdentifier
+        let client:ObjectIdentifier
+        let engine:ObjectIdentifier
+        let source:UUID
+        let stream:UUID
+        let mediaID:Int
+    }
+    private var bufferedResume:(scope:BufferedResumeScope,control:UUID,accepted:Bool,witness:BufferedResumeWitness)?
+    private var bufferedResumeProbe:Task<Void,Never>?
     private var commandTimeout: Task<Void, Never>?
     private var commandAction = "none"
     private var commandGeneration:UUID?
@@ -1111,6 +1124,16 @@ import Network
                 if seconds>0 {
                     PlaybackDiagnostics.record(.producer,["phase":"transfer","bytes":String(metrics.bytes),"seconds":PlaybackDiagnostics.number(seconds),"rate":PlaybackDiagnostics.number(Double(max(0,metrics.bytes-old.metrics.bytes))*8/seconds),"upstreamWait":PlaybackDiagnostics.number(max(0,metrics.upstreamWait-old.metrics.upstreamWait)),"downstreamWait":PlaybackDiagnostics.number(max(0,metrics.downstreamWait-old.metrics.downstreamWait)),"paused":String(!self.playWhenReady),"mode":String(describing:engine.diagnosticMode),"generation":String((self.nativeEngineGeneration ?? self.streamRequests.generation).uuidString.prefix(8))])
                 }
+            }
+            let canary=metrics.canary
+            if canary.count>0,(self.transferCheckpoint?.engine != identity || self.transferCheckpoint?.metrics.canary != canary),
+               let generation=self.nativeEngineGeneration,self.streamRequests.accepts(generation) {
+                PlaybackDiagnostics.record(.producer,["phase":"local_transport_canary",
+                    "generation":String(generation.uuidString.prefix(8)),
+                    "get":String(canary.count),"getOrder":canary.firstFour.joined(separator:":"),
+                    "rangeNone":String(canary.none),"rangeZero":String(canary.zero),"rangeOther":String(canary.other),
+                    "initSent":String(canary.initResponses),"fragmentsSentMax":String(canary.maxCompletedFragmentsOnOneResponse),
+                    "shapeUnknown":String(canary.unknownResponses)])
             }
             if let generation=self.nativeEngineGeneration { self.playbackEnergy.observeBytes(metrics.bytes,generation:generation) }
             self.transferCheckpoint=(identity,now,metrics)
@@ -1305,6 +1328,20 @@ import Network
             if loadPending && !loadAccepted { return }
             if status.playerState != .buffering {bufferingSince=nil}
             if loadPending && status.playerState == .idle && status.idleReason != .error { return }
+            if var resume=bufferedResume {
+                if !controlRequests.accepts(resume.control) || bufferedResumeScope(client) != resume.scope ||
+                   (fresh && freshClock && status.playerState == .idle) {
+                    // Let the normal receiver state machine handle a genuine current terminal status.
+                    finishCommand(false,refresh:false,flush:false,restorePump:false)
+                } else {
+                    // During this one attempt a stale PAUSED does not send another PLAY.
+                    let now=ProcessInfo.processInfo.systemUptime
+                    resume.witness.observe(status.streamPosition,at:now,fresh:fresh && freshClock,playing:status.playerState == .playing)
+                    bufferedResume=resume
+                    guard resume.accepted,status.playerState == .playing,resume.witness.recentMovement(at:now) else{return}
+                    finishCommand(true,refresh:false,flush:false)
+                }
+            }
             if (status.playerState == .playing || status.playerState == .paused) && !playbackIntent.accepts(status.playerState == .playing) {
                 if intentCorrection != playWhenReady {
                     intentCorrection=playWhenReady
@@ -1819,11 +1856,27 @@ import Network
         let previousFallback=localFallbackLevel
         if selection != nativeSelection { localFallbackLevel = 0 }
         let requiredCaption = separateCaption ? nil:subtitle == "external" ? 1 : subtitle == "embedded" ? 2 : nil
+        let bufferedASSKey = separateCaption || overlayText || burnedSubtitle != "none" ? nil : selectedASSKey(in:prepared,selection:subtitle)
+        let assChoice = subtitleChoices.generation
+        let assClient = self.client, assSession = self.castSession
+        let assInitialStatus=assClient?.mediaStatus
+        let assContentID=assInitialStatus?.mediaInformation?.contentID
+        let assContentURL=assInitialStatus?.mediaInformation?.contentURL
+        let assLanguage=prepared.subtitles.first(where:{$0.key==bufferedASSKey})?.language ?? "und"
         let delay = subtitleDelay
         let timeScale = subtitleTimeScale
         if requested == nil, hasLoaded, ownsCurrentMedia, selection == nativeSelection, let engine = nativeEngine, engine.running, engine.progressiveCaptions == nil, let url = engine.streamURL, requiredCaption == nil || engine.captionURLs[requiredCaption!] != nil {
-            sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:playWhenReady)
-            return
+            if bufferedASSKey == nil {
+                sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:playWhenReady)
+                return
+            }
+            if let binding=bufferedASSBinding,binding.engine==ObjectIdentifier(engine),binding.key==bufferedASSKey,
+               sourceRequests.accepts(binding.source),subtitleChoices.accepts(binding.choice),
+               let caption=preparedBufferedASSTrack(engine,document:binding.document,language:assLanguage,delay:delay,scale:timeScale) {
+                sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:playWhenReady,bufferedASS:caption)
+                return
+            }
+            // An unbound older engine cannot prove what its lazy URL renders. Build a verified candidate instead.
         }
         guard let host = castSession?.device.ipAddress, CastWire.localIPv4(host) else { playbackIssue = EmbeddedMediaError.address.localizedDescription; return }
         let start = requested ?? timeline.target ?? lastGoodPosition
@@ -1833,6 +1886,7 @@ import Network
         let previousDetail=processingDetail
         let previousChoice=confirmedChoice
         let previousEngine=nativeEngine
+        let assPreviousMediaID=assInitialStatus?.mediaSessionID
         // The dashboard already shows the requested position. Use only a
         // sample from our previous receiver to identify a real forward jump.
         let forwardFrom:Double? = {
@@ -1929,8 +1983,25 @@ import Network
                     }
                 }
                 var captions: [Int:String] = [:]
+                if let key=bufferedASSKey {
+                    // Reuse a single existing extraction. Only complete text from the exact selected track may enter buffered LOAD.
+                    if self.extractedCaptionKey != key || self.extractedCaptionText == nil {
+                        if let existing=self.embeddedCaptionTask { await existing.value }
+                        else if self.selectedSubtitle==key,self.startupRetry==nil {
+                            await self.extractSelectedTextTrack(indexOnly:!previousLoaded)
+                        }
+                    }
+                    try self.validateStream(source:sourceToken,stream:streamToken)
+                    guard self.subtitleChoices.accepts(assChoice),self.selectedSubtitle==subtitle,
+                          self.selectedAudio==audio else {missingDocument=true;throw CaptionFailure.cancelled}
+                    guard key==self.extractedCaptionKey,let text=self.extractedCaptionText,
+                          (try? WebVTTTimeline.phrases(text).isEmpty)==false else {
+                        missingDocument=true;throw CaptionFailure.document
+                    }
+                    captions[2]=text
+                }
                 for (id,url) in [(1,selection.external),(2,selection.extracted)] {
-                    if id == requiredCaption {
+                    if id == requiredCaption,captions[id]==nil {
                         if id == 2, let text = self.extractedCaptionText { captions[id] = text }
                         else if let url, let text = await self.readCaption(url) { captions[id] = text }
                     }
@@ -1979,7 +2050,7 @@ import Network
                         try self.validateStream(source:sourceToken,stream:streamToken)
                         guard self.prepared?.directURL == prepared.directURL, self.selectedAudio == audio, separateCaption ? self.captionIsIndependent:self.selectedSubtitle == subtitle,
                               separateCaption || (self.externalSubtitleURL == selection.external && self.subtitleIdentity == selection.captionIdentity),
-                              requiredCaption.map({engine.captionID(kind:$0,delay:self.subtitleDelay,timeScale:self.subtitleTimeScale) != nil}) ?? true,
+                              bufferedASSKey != nil || (requiredCaption.map({engine.captionID(kind:$0,delay:self.subtitleDelay,timeScale:self.subtitleTimeScale) != nil}) ?? true),
                               !overlayText || self.subtitleDelay == delay,
                               burnedSubtitle == "none" || SubtitleAppearance.load() == appearance else {
                             engine.stop()
@@ -1995,10 +2066,36 @@ import Network
                             self.flushQueuedSeek();return
                         }
                         var publishedSelection=selection
+                        var preparedASS:PreparedBufferedASSTrack?
+                        if let key=bufferedASSKey {
+                            guard self.subtitleChoices.accepts(assChoice),self.selectedASSKey(in:prepared,selection:self.selectedSubtitle)==key,
+                                  self.subtitleDelay==delay,self.subtitleTimeScale==timeScale,
+                                  self.client===assClient,self.castSession===assSession,
+                                  self.connected,!self.rejoinStatus.pending,GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession(),
+                                  !self.loadPending,self.subtitleRequest==nil,
+                                  !previousLoaded || ((assPreviousMediaID ?? 0)>0 && self.ownsCurrentMedia),
+                                  self.client?.mediaStatus?.mediaSessionID==assPreviousMediaID,
+                                  self.client?.mediaStatus?.mediaInformation?.contentID==assContentID,
+                                  self.client?.mediaStatus?.mediaInformation?.contentURL==assContentURL else {
+                                missingDocument=true;throw CaptionFailure.document
+                            }
+                            guard let frozenDocument=captions[2],
+                                  let track=self.preparedBufferedASSTrack(engine,document:frozenDocument,language:assLanguage,delay:delay,scale:timeScale) else {
+                                missingDocument=true;throw CaptionFailure.document
+                            }
+                            preparedASS=track
+                            self.bufferedASSBinding=(ObjectIdentifier(engine),sourceToken,assChoice,key,frozenDocument)
+                            self.failedBufferedASS=nil
+                            // Both labels name one exact document; retain the timing already used by the engine.
+                            self.selectedSubtitle="embedded"
+                            publishedSelection=NativeSelection(input:selection.input,audio:selection.audio,subtitle:selection.subtitle,
+                                appearance:selection.appearance,external:selection.external,extracted:self.embeddedSubtitleURL,
+                                captionIdentity:self.subtitleIdentity,overlayDelay:selection.overlayDelay)
+                        }
                         // Extraction can finish while engine.start is suspended.
                         // Attach it before this candidate's first LOAD instead of
                         // starting a second encoder after the video begins.
-                        if !separateCaption, !overlayText, self.selectedEmbeddedText,
+                        if bufferedASSKey == nil,!separateCaption, !overlayText, self.selectedEmbeddedText,
                            self.extractedCaptionKey == subtitle, let text=self.extractedCaptionText {
                             let previousDelay=self.subtitleDelay
                             let previousScale=self.subtitleMeasuredScale
@@ -2020,6 +2117,7 @@ import Network
                         if !separateCaption,self.selectedEmbeddedText {
                             self.extractedCaptionLanguage = prepared.subtitles.first(where:{$0.key==subtitle})?.language ?? "und"
                         }
+                        if preparedASS == nil {self.bufferedASSBinding=nil}
                         self.nativeEngine?.stop()
                         self.nativeEngine = engine;self.nativeEngineGeneration=streamToken; self.nativeSelection = publishedSelection
                         if burnedSubtitle != "none" { engine.setBurnedSubtitleDelay(self.subtitleDelay) }
@@ -2055,7 +2153,7 @@ import Network
                         }
                         self.lastGoodPosition = engine.offset; self.position = engine.offset
                         self.checkingStream = false; self.loading = false
-                        self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady)
+                        self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady,bufferedASS:preparedASS)
                         return
                     } catch {
                         let code=engine.startupFailureCode ?? (error as? EmbeddedMediaError).map{String(describing:$0)} ?? "other"
@@ -2066,6 +2164,7 @@ import Network
                         }
                         PlaybackDiagnostics.record(.error,["phase":"prepare","mode":String(describing:mode),"kind":String(describing:type(of:error)),"code":code])
                         engine.stop(); lastError = error
+                        if missingDocument {throw error}
                         try self.validateStream(source:sourceToken,stream:streamToken)
                     }
                 }
@@ -2085,10 +2184,33 @@ import Network
                 // A failed candidate never owns the current receiver session.
                 // Restore the generation and timeline as well as the UI, or
                 // old receiver updates and the next selection remain blocked.
-                if previousLoaded,previousEngine?.failed != true,self.ownsCurrentMedia {
-                    let latestChoiceChanged=self.selectedAudio != audio || self.selectedSubtitle != subtitle
+                let sameASSDelivery=bufferedASSKey == nil || (self.client===assClient && self.castSession===assSession &&
+                    self.client?.mediaStatus?.mediaSessionID==assPreviousMediaID &&
+                    self.client?.mediaStatus?.mediaInformation?.contentID==assContentID &&
+                    self.client?.mediaStatus?.mediaInformation?.contentURL==assContentURL)
+                let latestChoiceChanged=self.selectedAudio != audio || self.selectedSubtitle != subtitle ||
+                    (bufferedASSKey != nil && !self.subtitleChoices.accepts(assChoice))
+                if previousLoaded,previousEngine?.failed != true,self.ownsCurrentMedia,sameASSDelivery {
                     self.streamRequests=previousRequests;self.timeline=self.timeline.restoring(previousTimeline)
                     self.hasLoaded=true;self.processingDetail=previousDetail;self.localFallbackLevel=previousFallback
+                    if let key=bufferedASSKey,missingDocument {
+                        // This candidate never published a producer or dispatched LOAD. Do not retry it as an encoder failure.
+                        if self.connected,!self.rejoinStatus.pending,let id=assPreviousMediaID,id>0,
+                           let status=assClient?.mediaStatus,status.mediaSessionID==id,
+                           status.playerState == .playing || status.playerState == .paused {
+                            let oldPosition=status.streamPosition+self.streamOffset
+                            if oldPosition.isFinite,oldPosition>=0 {self.position=oldPosition;self.lastGoodPosition=oldPosition}
+                            self.nativeEngine?.setReceiverPaused(!self.playWhenReady)
+                            _ = self.playWhenReady ? assClient?.play():assClient?.pause()
+                        }
+                        if !latestChoiceChanged {
+                            self.trackIntent = .none
+                            self.failedBufferedASS=(sourceToken,assChoice,key)
+                            self.subtitleIssue="La traccia integrata non è pronta. Ho mantenuto la riproduzione precedente."
+                            self.subtitlePlaybackWarning=self.subtitleIssue;self.playbackIssue=nil
+                        }
+                        self.flushQueuedSeek();self.applyPendingTrackChange();return
+                    }
                     if let forwardFrom,progressiveResume==nil {
                         // We could not verify an advancing frame. Keep the
                         // existing stream and never report the target as real.
@@ -2119,6 +2241,11 @@ import Network
                     PlaybackDiagnostics.record(.recovery,["phase":"track_rollback","audio":audio,"subtitle":subtitle])
                     self.flushQueuedSeek();self.applyPendingTrackChange();return
                 }
+                if bufferedASSKey != nil,missingDocument,!sameASSDelivery {
+                    // A receiver or delivery changed while awaiting this candidate. Do not recover, replace, or command it.
+                    self.timeline.cancelActive()
+                    return
+                }
                 self.timeline.cancelActive();self.loadedStreamGeneration=nil;self.progress.reset()
                 self.hasLoaded = false
                 if blockedConversion {
@@ -2126,6 +2253,10 @@ import Network
                     return
                 }
                 if missingDocument {
+                    if let key=bufferedASSKey {
+                        guard !latestChoiceChanged else {self.applyPendingTrackChange();return}
+                        self.failedBufferedASS=(sourceToken,assChoice,key)
+                    }
                     self.subtitleIssue="Non riesco a leggere la traccia selezionata. Riprova o scegli un’altra traccia."
                     self.subtitlePlaybackWarning=self.subtitleIssue
                     self.playbackIssue=self.subtitleIssue
@@ -2143,7 +2274,24 @@ import Network
         try validateSource(source)
         guard streamRequests.accepts(stream) else { throw CancellationError() }
     }
-    private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true, remoteManifest:URL? = nil, deferredText:Bool = false,retainingVideoOnly:Bool = false) {
+    private struct PreparedBufferedASSTrack {
+        let id:Int
+        let url:URL
+        let track:GCKMediaTrack
+    }
+    private func preparedBufferedASSTrack(_ engine:EmbeddedMediaEngine,document:String,language:String,delay:Double,scale:Double) -> PreparedBufferedASSTrack? {
+        guard engine.progressiveCaptions == nil,
+              let id=engine.captionID(kind:2,delay:delay,timeScale:scale),let url=engine.captionURLs[id] else{return nil}
+        // URLs register lazy renderers. Validate this exact renderer now so a malformed
+        // later cue cannot fail for the first time on the TV after we discard its old engine.
+        let variantDelay=engine.captionWindow.delay(for:id)
+        guard (try? WebVTTTimeline.rebased(document,offset:engine.offset,delay:variantDelay,timeScale:scale)) != nil,
+              let track=GCKMediaTrack(identifier:id,contentIdentifier:url.absoluteString,contentType:"text/vtt",type:.text,
+                                      textSubtype:.subtitles,name:SubtitleLanguage.name(language),
+                                      languageCode:SubtitleLanguage.code(language),customData:nil) else {return nil}
+        return .init(id:id,url:url,track:track)
+    }
+    private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true, remoteManifest:URL? = nil, deferredText:Bool = false,retainingVideoOnly:Bool = false,bufferedASS:PreparedBufferedASSTrack? = nil) {
         PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay),"mode":remoteManifest != nil ? "remote":urlOverride == nil ? "direct":nativeEngine?.progressiveCaptions != nil ? "hls":"buffered"])
         guard let prepared else { return }
         guard let client, GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
@@ -2164,7 +2312,7 @@ import Network
             let signature = url.absoluteString + (captionIsIndependent ? "|receiver":"|" + captions.sorted(by:{$0.key<$1.key}).map{"\($0.key):\($0.value.absoluteString)"}.joined(separator:"|"))
             let captionKind = captionIsIndependent ? nil:selectedSubtitle == "external" ? 1 : selectedSubtitle == "embedded" ? 2 : nil
             let standardID:Int? = captionKind.flatMap{kind in urlOverride != nil ? nativeEngine?.captionID(kind:kind,delay:subtitleDelay,timeScale:subtitleTimeScale) : standardCaptions.identifier(kind:kind,delay:subtitleDelay,timeScale:subtitleTimeScale)}.flatMap{captions[$0] == nil ? nil : $0}
-            let activeID=reservedID ?? standardID
+            let activeID=bufferedASS?.id ?? reservedID ?? standardID
             // Text tracks are attached even when disabled, so selecting one
             // later does not need to reload the movie or recreate its buffer.
             if remoteManifest==nil && hasLoaded && ownsCurrentMedia && loadedSignature == signature && loadedSubtitle != selectedSubtitle,
@@ -2205,6 +2353,10 @@ import Network
             var textTracks: [GCKMediaTrack] = []
             var registeredCaptions:[Int:URL] = [:]
             for (id,url) in captions.sorted(by:{$0.key < $1.key}) {
+                if let bufferedASS,id==bufferedASS.id,url==bufferedASS.url {
+                    textTracks.append(bufferedASS.track);registeredCaptions[id]=bufferedASS.url
+                    continue
+                }
                 let kind = SubtitleWindow.kind(id)
                 let language = kind == 2 ? extractedCaptionLanguage : externalSubtitleLanguage
                 let window = urlOverride != nil ? (nativeEngine?.captionWindow ?? SubtitleWindow(center:0)) : standardCaptions.window
@@ -2434,7 +2586,7 @@ import Network
         subtitleSearchTask = nil; subtitlePickTask = nil
         onlineSubtitles = []; selectedOnlineSubtitle = nil; subtitleSearchBusy = false; subtitleDownloadBusy = false; subtitleIssue = nil
         subtitleSearchStamp = .distantPast; subtitleRetryAfter = .distantPast
-        extractedCaptionText = nil; extractedCaptionKey = ""; extractedCaptionLanguage = "en"
+        extractedCaptionText = nil; extractedCaptionKey = ""; extractedCaptionLanguage = "en"; exactASSDocument=nil;failedBufferedASS=nil
         cachedCaptionCatalog=nil
         subtitleDelay = 0; subtitleSourceFrameRate = nil; subtitleMeasuredScale = nil
         lastAppliedSubtitleDelay = 0; lastAppliedSubtitleScale = 1; pendingSubtitleDelay = nil
@@ -3062,6 +3214,14 @@ import Network
             position:timeline.target ?? lastGoodPosition,duration:prepared.duration,delay:subtitleDelay,timeScale:subtitleTimeScale)
     }
     func retryIndependentCaptions(){
+        if let failure=failedBufferedASS,let prepared,selectedSubtitle=="embedded",
+           sourceRequests.accepts(failure.source),subtitleChoices.accepts(failure.choice),
+           selectedASSKey(in:prepared,selection:selectedSubtitle)==failure.key,
+           !loading,!checkingStream,!loadPending,connected {
+            failedBufferedASS=nil
+            load(preservePosition:true)
+            return
+        }
         // Settings and the dashboard share the same cost and identity gate.
         // A second tap before the first task starts must not escalate a retry.
         if selectedEmbeddedText {
@@ -3252,6 +3412,11 @@ import Network
               let track=prepared?.subtitles.first(where:{$0.key==selectedSubtitle}),CaptionTrack.isTextCodec(track.codec) else {return false}
         return progressiveCaptionFailed || !CastReceiverVideoProfile(modelName:castSession?.device.modelName).supportsProgressiveCaptions
     }
+    private func selectedASSKey(in media:RDPreparedMedia,selection:String)->String? {
+        let key=selection=="embedded" ? extractedCaptionKey:selection
+        guard key.hasPrefix("vlc_"),media.subtitles.contains(where:{$0.key==key && CaptionTrack.canonicalCodec($0.codec)=="ass"}) else{return nil}
+        return key
+    }
     private var selectedEmbeddedText:Bool{
         guard selectedSubtitle.hasPrefix("vlc_"),let track=prepared?.subtitles.first(where:{$0.key==selectedSubtitle}) else{return false}
         return CaptionTrack.isTextCodec(track.codec)
@@ -3262,6 +3427,11 @@ import Network
         guard !captionIsIndependent,selectedEmbeddedText,embeddedCaptionTask==nil,
               let ordinal=media.subtitles.firstIndex(where:{$0.key==selectedSubtitle}) else{return}
         let track=media.subtitles[ordinal]
+        if let proof=exactASSDocument,sourceRequests.accepts(proof.source),subtitleChoices.accepts(proof.choice),
+           proof.key==track.key,extractedCaptionKey==track.key,extractedCaptionText != nil {
+            // Keep the exact, completed document from a manual retry on this source and choice.
+            return
+        }
         if startupRetry != nil || startupText != nil {
             extractedCaptionText=nil;extractedCaptionKey="";return
         }
@@ -3455,6 +3625,10 @@ import Network
             }
             try validateSource(token)
             guard !Task.isCancelled,subtitleChoices.accepts(choice),selectedSubtitle==selected else{throw CancellationError()}
+            if CaptionTrack.canonicalCodec(track.codec)=="ass" {
+                guard !(try WebVTTTimeline.phrases(text)).isEmpty else{throw CaptionFailure.document}
+                exactASSDocument=(token,choice,selected)
+            }
             extractedCaptionText=text;extractedCaptionKey=selected;extractedCaptionLanguage=track.language
             subtitlePlaybackWarning=nil
             PlaybackDiagnostics.record(.tracks,["phase":"full_caption_ready","subtitle":selected,"codec":track.codec,"bytes":String(text.utf8.count)])
@@ -3495,6 +3669,7 @@ import Network
         lockScreen.refreshNextUpdate()
         PlaybackDiagnostics.record(.seek,["target":PlaybackDiagnostics.number(value),"position":PlaybackDiagnostics.number(position)])
         guard !backgroundServiceStopped,hasLoaded || loadPending || loading || seekRebuildPending, value.isFinite else { return }
+        if bufferedResume != nil {finishCommand(false,refresh:false,flush:false,restorePump:false)}
         if let handoff {StremioSync.shared.suspendWatchSampling(type:handoff.type,videoID:handoff.id)}
         let localSeek=seekRebuildPending || localProcessing || checkingStream
         let target = min(duration > 0 ? max(0,duration-(localSeek ? 1 : 0)) : value,max(0,value))
@@ -3596,6 +3771,7 @@ import Network
         message="Premi Riproduci per riprendere dal punto conservato."
     }
     private func stopLocalProcessing() {
+        bufferedASSBinding=nil
         nativeEngine?.stop(); nativeEngine = nil; nativeEngineGeneration=nil; nativeSelection = nil
         localProcessing = false; CastActivityCommands.usesLocalStream = false
     }
@@ -3686,7 +3862,20 @@ import Network
             } else { applySubtitleTiming() }
             return
         }
-        if request == commandRequest { finishCommand(true); return }
+        if request == commandRequest {
+            // Wait for this exact PLAY to be accepted and for two real clock samples.
+            if var resume=bufferedResume {
+                guard let client,bufferedResumeScope(client)==resume.scope,controlRequests.accepts(resume.control) else {
+                    finishCommand(false,refresh:false);return
+                }
+                resume.accepted=true
+                bufferedResume=resume
+                if client.mediaStatus?.playerState == .playing,resume.witness.recentMovement(at:ProcessInfo.processInfo.systemUptime) {
+                    finishCommand(true)
+                }
+            } else {finishCommand(true)}
+            return
+        }
         if request == loadRequest { standardCaptions.acknowledge();loadAccepted = true; message = "Attendo l’avvio sulla TV…"; loadRequest = nil }
     }
     func request(_ request: GCKRequest, didFailWithError error: GCKError) {
@@ -3765,10 +3954,13 @@ import Network
         }
         var action = command
         if ["play","pause","toggle"].contains(command) {
+            let wantsPlay=command == "toggle" ? !playWhenReady : command == "play"
+            if wantsPlay,bufferedResume != nil {return false}
             intentCorrectionRequest?.cancel();intentCorrectionRequest=nil;intentCorrection=nil
-            playWhenReady = command == "toggle" ? !playWhenReady : command == "play"
+            playWhenReady=wantsPlay
             playbackIntent.request(playWhenReady); controlRequests.invalidate()
             action = playWhenReady ? "play" : "pause"
+            if !wantsPlay,bufferedResume != nil {finishCommand(false,refresh:false,flush:false,newPause:true)}
         }
         if loading || loadPending || checkingStream {
             switch command {
@@ -3781,6 +3973,12 @@ import Network
         let controlToken = controlRequests.generation
         let isTransport = action == "play" || action == "pause"
         let canUseDirect = !localProcessing || ["toggle","play","pause","stop"].contains(command)
+        if action=="play",UIApplication.shared.applicationState == .active,let client,
+           let state=client.mediaStatus?.playerState,state == .paused || state == .buffering,
+           let scope=bufferedResumeScope(client) {
+            // A dispatched scoped PLAY is never retried over the direct socket.
+            return await performActivityCommand(action,localResume:scope)
+        }
         if canUseDirect && (UIApplication.shared.applicationState != .active || !connected) {
             if await directCommand(action) { return true }
         }
@@ -3815,7 +4013,18 @@ import Network
         }
         return success
     }
-    private func performActivityCommand(_ command: String) async -> Bool {
+    private func bufferedResumeScope(_ client:GCKRemoteMediaClient)->BufferedResumeScope? {
+        guard connected,!rejoinStatus.pending,!backgroundServiceStopped,hasLoaded,!loadPending,!checkingStream,
+              GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession(),
+              localProcessing,let session=castSession,client===self.client,ownsCurrentMedia,
+              let engine=nativeEngine,engine.running,!engine.failed,engine.diagnosticMode == .copy,
+              engine.progressiveCaptions == nil,let stream=nativeEngineGeneration,
+              loadedStreamGeneration==stream,streamRequests.accepts(stream),let id=loadedMediaSessionID,id>0,
+              client.mediaStatus?.mediaSessionID==id else{return nil}
+        return .init(session:ObjectIdentifier(session),client:ObjectIdentifier(client),engine:ObjectIdentifier(engine),
+                     source:sourceRequests.generation,stream:stream,mediaID:id)
+    }
+    private func performActivityCommand(_ command: String,localResume:BufferedResumeScope?=nil) async -> Bool {
         let sourceToken = sourceRequests.generation
         let controlToken=controlRequests.generation
         let transport = command == "play" || command == "pause" || command == "toggle"
@@ -3839,7 +4048,19 @@ import Network
         }
         let request: GCKRequest
         switch command {
-        case "play": request = client.play()
+        case "play":
+            if let localResume {
+                guard UIApplication.shared.applicationState == .active,
+                      bufferedResumeScope(client)==localResume,playWhenReady,
+                      let status=client.mediaStatus,status.playerState == .paused || status.playerState == .buffering,
+                      status.streamPosition.isFinite,status.streamPosition>=0,
+                      let engine=nativeEngine else{return false}
+                bufferedResume=(localResume,controlToken,false,BufferedResumeWitness(start:status.streamPosition,now:ProcessInfo.processInfo.systemUptime))
+                // The receiver cannot transition from BUFFERING until we give it bytes.
+                // This opens only the producer of the already-dispatched delivery.
+                engine.setReceiverPaused(false)
+            }
+            request = client.play()
         case "pause": request = client.pause()
         case "stop": endPlayback(); return true
         case "toggle": request = playWhenReady ? client.play() : client.pause()
@@ -3865,22 +4086,44 @@ import Network
             commandAction=command;commandGeneration=controlRequests.generation
             commandContinuation = continuation; commandRequest = request; request.delegate = self
             PlaybackDiagnostics.record(.command,requestFields(request,phase:"send"))
+            if let localResume {
+                bufferedResumeProbe=Task { [weak self] in
+                    for _ in 0..<2 {
+                        do {try await Task.sleep(nanoseconds:750_000_000)} catch {return}
+                        guard !Task.isCancelled,let self,self.bufferedResume?.scope==localResume,
+                              self.controlRequests.accepts(controlToken),self.bufferedResumeScope(client)==localResume else{return}
+                        client.requestStatus()
+                    }
+                }
+            }
             commandTimeout = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                try? await Task.sleep(nanoseconds: localResume == nil ? 8_000_000_000 : 5_000_000_000)
                 guard !Task.isCancelled else { return }
                 self?.finishCommand(false)
             }
         }
     }
-    private func finishCommand(_ success: Bool) {
+    private func finishCommand(_ success: Bool,refresh:Bool=true,flush:Bool=true,restorePump:Bool=true,newPause:Bool=false) {
         guard let continuation = commandContinuation else { return }
+        let resume=bufferedResume
+        bufferedResume=nil
+        bufferedResumeProbe?.cancel();bufferedResumeProbe=nil
+        if let resume,!success,restorePump,let client,bufferedResumeScope(client)==resume.scope,
+           newPause || controlRequests.accepts(resume.control),
+           let state=client.mediaStatus?.playerState {
+            if newPause || state == .paused || state == .buffering {
+                nativeEngine?.setReceiverPaused(true)
+                if !newPause {playWhenReady=false}
+            }
+            if !newPause {message="Ripresa non confermata dalla TV. La posizione è conservata."}
+        }
         if !success,let generation=commandGeneration,controlRequests.accepts(generation) { playbackIntent.reset();intentCorrection=nil }
         commandGeneration=nil;commandAction="none"
         commandContinuation = nil; commandRequest = nil
         commandTimeout?.cancel(); commandTimeout = nil
         continuation.resume(returning: success)
-        if success { updateStatus() }
-        flushQueuedSeek()
+        if success && refresh { updateStatus() }
+        if flush {flushQueuedSeek()}
     }
     private func resetPlayback(preserveAutoplay:Bool=false) {
         fastTextDisabled=false;triedPreferredRemote=false
