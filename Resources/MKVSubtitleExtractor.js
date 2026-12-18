@@ -887,7 +887,7 @@ exports.parseCues=parseCues;
 },
 "src/mkv/clusters.ts":function(require,exports){
 const { RangeReader }=require("src/io/range-reader.ts");
-const { parseElementHeader, iterateChildren, readUint }=require("src/ebml/parser.ts");
+const { parseElementHeader, iterateChildren, readUint, readSint }=require("src/ebml/parser.ts");
 const { readTrackNumber }=require("src/ebml/vint.ts");
 const IDs=require("src/ebml/ids.ts");
 
@@ -897,6 +897,13 @@ const HEADER_READ_SIZE = 16; // enough for element ID (up to 4 bytes) + data siz
 const MAX_BATCH_GAP = 2 * 1024 * 1024; // 2MB — absolute cap for gap between batched blocks
 const BLOCK_SIZE_ESTIMATE = 4096; // generous estimate for a subtitle block element
 const READ_AHEAD = 32 * 1024; // matches RangeReader.READ_AHEAD_SIZE
+
+
+
+
+
+
+
 
 
 
@@ -1200,7 +1207,7 @@ async function readTargetedBlocks(
   timestampScale        ,
   concurrency         ,
   log                        ,
-  clusterHeaderSizes                      ,
+  verifiedClusters                               ,
 )                           {
   const blocks                  = [];
   const tsMultiplier = timestampScale / 1_000_000;
@@ -1220,8 +1227,8 @@ async function readTargetedBlocks(
   // Probe one cluster header to learn the header size.
   // Cast Bridge supplies verified sizes per cluster: VINT widths may differ.
   const firstClusterPos = cueEntries[0].clusterPosition;
-  const sparse = clusterHeaderSizes !== undefined;
-  const clusterHeaderSize = clusterHeaderSizes?.get(firstClusterPos) ??
+  const sparse = verifiedClusters !== undefined;
+  const clusterHeaderSize = verifiedClusters?.get(firstClusterPos)?.headerSize ??
     parseElementHeader(await reader.read(segmentDataOffset + firstClusterPos, HEADER_READ_SIZE), 0).dataOffset;
 
   // Compute absolute file positions for all blocks with CueRelativePosition.
@@ -1232,10 +1239,11 @@ async function readTargetedBlocks(
   for (const [clusterPos, entries] of clusterGroups) {
     if (entries.every(e => e.relativePosition !== undefined)) {
       for (const entry of entries) {
-        directTargets.push({
-          absPos: segmentDataOffset + clusterPos + (clusterHeaderSizes?.get(clusterPos) ?? clusterHeaderSize) + entry.relativePosition ,
-          entry,
-        });
+        const cluster=verifiedClusters?.get(clusterPos);
+        const absPos=segmentDataOffset + clusterPos + (cluster?.headerSize ?? clusterHeaderSize) + entry.relativePosition ;
+        if(sparse&&(!cluster||!Number.isSafeInteger(absPos)||!Number.isSafeInteger(entry.relativePosition)||
+           entry.relativePosition <0||absPos>=cluster.end))throw Error('cluster');
+        directTargets.push({absPos,entry,cluster});
       }
     } else {
       fallbackClusters.push([clusterPos, entries]);
@@ -1276,6 +1284,7 @@ async function readTargetedBlocks(
         try {
           const headerEl = parseElementHeader(batchData, localOffset);
           const elementEnd = headerEl.dataOffset + headerEl.dataSize;
+          if (target.cluster && (headerEl.unknownSize || target.absPos+(elementEnd-localOffset)>target.cluster.end)) continue;
 
           if (elementEnd <= batchData.length) {
             // Block fits within batch buffer — zero-copy subarray
@@ -1285,6 +1294,7 @@ async function readTargetedBlocks(
             // Block extends beyond batch — individual read fallback
             const elementSize = headerEl.dataOffset - localOffset + headerEl.dataSize;
             elementData = await reader.read(target.absPos, elementSize, sparse);
+            if(target.cluster&&elementData.length!==elementSize)continue;
             el = parseElementHeader(elementData, 0);
           }
         } catch {
@@ -1294,6 +1304,7 @@ async function readTargetedBlocks(
         const block = parseBlockElement(
           elementData, el, target.entry.time * tsMultiplier,
           subtitleTrackNumbers, tsMultiplier,
+          target.cluster ? {ticks:target.cluster.ticks,cue:target.entry.time} : undefined,
         );
         if (block) {
           if (target.entry.duration !== undefined) {
@@ -1439,7 +1450,18 @@ function parseBlockElement(
   cueTimeMs        ,
   subtitleTrackNumbers             ,
   tsMultiplier        ,
+  clock                               ,
 )                       {
+  function blockTime(raw            ,length        )         {
+    if(!clock)return cueTimeMs;
+    if(raw.length<length+3)throw Error('coverage');
+    // Indexed text must carry one payload, not a lacing table or multiple frames.
+    if(raw[length+2]&0x06)throw Error('lacing');
+    const ticks=clock.ticks+readSint(raw,length,2);
+    // Compare segment ticks before ASS/VTT rounding. The index is not a clock.
+    if(!Number.isSafeInteger(ticks)||ticks<0||ticks!==clock.cue)throw Error('timestamp');
+    return ticks*tsMultiplier;
+  }
   if (el.id === IDs.SIMPLE_BLOCK) {
     const blockData = elementData.subarray(el.dataOffset, el.dataOffset + el.dataSize);
     const trackVint = readTrackNumber(blockData, 0);
@@ -1448,7 +1470,7 @@ function parseBlockElement(
     const payloadStart = trackVint.length + 3;
     return {
       trackNumber: trackVint.value,
-      timestampMs: cueTimeMs,
+      timestampMs: blockTime(blockData,trackVint.length),
       durationMs: undefined,
       data: blockData.slice(payloadStart),
       additions: null,
@@ -1457,6 +1479,7 @@ function parseBlockElement(
 
   if (el.id === IDs.BLOCK_GROUP) {
     let blockPayload                    = null;
+    let time=cueTimeMs;
     let trackNum = 0;
     let blockDuration                    ;
     let additions                    = null;
@@ -1466,6 +1489,8 @@ function parseBlockElement(
         const raw = elementData.subarray(child.dataOffset, child.dataOffset + child.dataSize);
         const tv = readTrackNumber(raw, 0);
         trackNum = tv.value;
+        if(clock&&blockPayload!==null)throw Error('coverage');
+        if(subtitleTrackNumbers.has(trackNum))time=blockTime(raw,tv.length);
         const payloadStart = tv.length + 3;
         blockPayload = raw.slice(payloadStart);
       } else if (child.id === IDs.BLOCK_DURATION) {
@@ -1479,7 +1504,7 @@ function parseBlockElement(
 
     return {
       trackNumber: trackNum,
-      timestampMs: cueTimeMs,
+      timestampMs: time,
       durationMs: blockDuration !== undefined ? blockDuration * tsMultiplier : undefined,
       data: blockPayload,
       additions,
@@ -1824,14 +1849,20 @@ async function indexedText(url       ,ordinal       ,language       ,format     
   await element(seek(0x1C53BB6B));
   const cues=(await parseCues(reader,seg.segmentDataOffset,seek(0x1C53BB6B)-seg.segmentDataOffset)).filter(c=>c.track===chosen.trackNumber);
   if(cues.length!==expected||cues.some(c=>c.relativePosition===undefined)||new Set(cues.map(c=>c.clusterPosition+':'+c.relativePosition)).size!==expected)throw Error('frames_'+expected+'_'+cues.length);
-  // Upstream targeted reads assume equal cluster header lengths. Verify it.
-  const headerSizes=new Map               ();let next=0;
+  // Read only a fixed-size cluster prefix to attest the clock and bounds.
+  // Nonstandard placement outside that prefix uses the existing native fallback.
+  const verifiedClusters=new Map                                                    ();let next=0;
   const positions=Array.from(new Set(cues.map(c=>c.clusterPosition)));
+  if(!Number.isSafeInteger(seg.info.timestampScale)||seg.info.timestampScale<=0)throw Error('timestamp');
+  const prefixBytes                      = at=>Math.min(64,reader.size-at);
   // Native reads stop at 2,048 requests. Abort before the first cluster
   // when even an optimistic cache-aware request count cannot fit. A cluster
   // header spans 5...12 bytes, so a nominal gap >4096+7 is never merged.
   if(reader.requestCount+positions.length+cues.length>2048){
-    const headers=positions.filter(p=>!reader.intersectsCache(seg.segmentDataOffset+p,12)).length;
+    const headers=positions.filter(p=>{
+      const at=seg.segmentDataOffset+p;
+      return !reader.intersectsCache(at,prefixBytes(at));
+    }).length;
     const targets=cues.map(c=>seg.segmentDataOffset+c.clusterPosition+c.relativePosition ).sort((a,b)=>a-b);
     let groups=0,charged=false;
     for(let i=0;i<targets.length;i++){
@@ -1841,13 +1872,28 @@ async function indexedText(url       ,ordinal       ,language       ,format     
     if(reader.requestCount+headers+groups>2048)throw Error('limit');
   }
   async function verifyHeaders(){while(next<positions.length){
-    const pos=positions[next++];
-    const h=parseElementHeader(await reader.read(seg.segmentDataOffset+pos,12,true),0);
-    if(h.id!==0x1F43B675||h.unknownSize)throw Error('cluster');
-    headerSizes.set(pos,h.dataOffset);
+    const pos=positions[next++],at=seg.segmentDataOffset+pos;
+    if(!Number.isSafeInteger(at)||at<seg.segmentDataOffset||at>=reader.size)throw Error('cluster');
+    const wanted=prefixBytes(at),prefix=await reader.read(at,wanted,true);
+    if(prefix.length!==wanted)throw Error('truncated');
+    const h=parseElementHeader(prefix,0),end=at+h.dataOffset+h.dataSize;
+    if(h.id!==0x1F43B675||h.unknownSize||!Number.isSafeInteger(end)||end>reader.size)throw Error('cluster');
+    let ticks;
+    for(const child of iterateChildren(prefix,h.dataOffset,Math.min(h.dataSize,prefix.length-h.dataOffset))){
+      const childEnd=child.dataOffset+child.dataSize;
+      if(child.unknownSize||childEnd>prefix.length||at+childEnd>end)break;
+      if(child.id===0xE7){
+        if(child.dataSize<1||child.dataSize>8)break;
+        const t=readUint(prefix,child.dataOffset,child.dataSize);
+        if(Number.isSafeInteger(t)&&t>=0)ticks=t;
+        break;
+      }
+    }
+    if(ticks===undefined)throw Error('timestamp');
+    verifiedClusters.set(pos,{headerSize:h.dataOffset,ticks,end});
   }}
   await Promise.all(Array.from({length:Math.min(4,positions.length)},verifyHeaders));
-  const blocks=await readTargetedBlocks(reader,seg.segmentDataOffset,cues,new Set([chosen.trackNumber]),seg.info.timestampScale,4,undefined,headerSizes);
+  const blocks=await readTargetedBlocks(reader,seg.segmentDataOffset,cues,new Set([chosen.trackNumber]),seg.info.timestampScale,4,undefined,verifiedClusters);
   if(blocks.length!==expected||blocks.some(b=>!Number.isFinite(b.timestampMs)||b.timestampMs<0))throw Error('blocks_'+expected+'_'+blocks.length);
   // An unspecified end still requires FFmpeg. An explicit zero duration is
   // an empty interval and can be discarded after every indexed block is verified.

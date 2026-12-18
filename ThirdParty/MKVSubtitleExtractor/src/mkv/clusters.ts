@@ -1,5 +1,5 @@
 import { RangeReader } from '../io/range-reader.js';
-import { parseElementHeader, iterateChildren, readUint } from '../ebml/parser.js';
+import { parseElementHeader, iterateChildren, readUint, readSint } from '../ebml/parser.js';
 import { readTrackNumber } from '../ebml/vint.js';
 import * as IDs from '../ebml/ids.js';
 import type { SubtitleBlock, EbmlElement } from '../types.js';
@@ -10,9 +10,16 @@ const MAX_BATCH_GAP = 2 * 1024 * 1024; // 2MB — absolute cap for gap between b
 const BLOCK_SIZE_ESTIMATE = 4096; // generous estimate for a subtitle block element
 const READ_AHEAD = 32 * 1024; // matches RangeReader.READ_AHEAD_SIZE
 
+interface VerifiedCluster {
+  headerSize: number;
+  ticks: number;
+  end: number;
+}
+
 interface BlockTarget {
   absPos: number;
   entry: CueEntry;
+  cluster?: VerifiedCluster;
 }
 
 /**
@@ -312,7 +319,7 @@ export async function readTargetedBlocks(
   timestampScale: number,
   concurrency?: number,
   log?: (msg: string) => void,
-  clusterHeaderSizes?: Map<number, number>,
+  verifiedClusters?: Map<number, VerifiedCluster>,
 ): Promise<SubtitleBlock[]> {
   const blocks: SubtitleBlock[] = [];
   const tsMultiplier = timestampScale / 1_000_000;
@@ -332,8 +339,8 @@ export async function readTargetedBlocks(
   // Probe one cluster header to learn the header size.
   // Cast Bridge supplies verified sizes per cluster: VINT widths may differ.
   const firstClusterPos = cueEntries[0].clusterPosition;
-  const sparse = clusterHeaderSizes !== undefined;
-  const clusterHeaderSize = clusterHeaderSizes?.get(firstClusterPos) ??
+  const sparse = verifiedClusters !== undefined;
+  const clusterHeaderSize = verifiedClusters?.get(firstClusterPos)?.headerSize ??
     parseElementHeader(await reader.read(segmentDataOffset + firstClusterPos, HEADER_READ_SIZE), 0).dataOffset;
 
   // Compute absolute file positions for all blocks with CueRelativePosition.
@@ -344,10 +351,11 @@ export async function readTargetedBlocks(
   for (const [clusterPos, entries] of clusterGroups) {
     if (entries.every(e => e.relativePosition !== undefined)) {
       for (const entry of entries) {
-        directTargets.push({
-          absPos: segmentDataOffset + clusterPos + (clusterHeaderSizes?.get(clusterPos) ?? clusterHeaderSize) + entry.relativePosition!,
-          entry,
-        });
+        const cluster=verifiedClusters?.get(clusterPos);
+        const absPos=segmentDataOffset + clusterPos + (cluster?.headerSize ?? clusterHeaderSize) + entry.relativePosition!;
+        if(sparse&&(!cluster||!Number.isSafeInteger(absPos)||!Number.isSafeInteger(entry.relativePosition)||
+           entry.relativePosition!<0||absPos>=cluster.end))throw Error('cluster');
+        directTargets.push({absPos,entry,cluster});
       }
     } else {
       fallbackClusters.push([clusterPos, entries]);
@@ -388,6 +396,7 @@ export async function readTargetedBlocks(
         try {
           const headerEl = parseElementHeader(batchData, localOffset);
           const elementEnd = headerEl.dataOffset + headerEl.dataSize;
+          if (target.cluster && (headerEl.unknownSize || target.absPos+(elementEnd-localOffset)>target.cluster.end)) continue;
 
           if (elementEnd <= batchData.length) {
             // Block fits within batch buffer — zero-copy subarray
@@ -397,6 +406,7 @@ export async function readTargetedBlocks(
             // Block extends beyond batch — individual read fallback
             const elementSize = headerEl.dataOffset - localOffset + headerEl.dataSize;
             elementData = await reader.read(target.absPos, elementSize, sparse);
+            if(target.cluster&&elementData.length!==elementSize)continue;
             el = parseElementHeader(elementData, 0);
           }
         } catch {
@@ -406,6 +416,7 @@ export async function readTargetedBlocks(
         const block = parseBlockElement(
           elementData, el, target.entry.time * tsMultiplier,
           subtitleTrackNumbers, tsMultiplier,
+          target.cluster ? {ticks:target.cluster.ticks,cue:target.entry.time} : undefined,
         );
         if (block) {
           if (target.entry.duration !== undefined) {
@@ -551,7 +562,18 @@ function parseBlockElement(
   cueTimeMs: number,
   subtitleTrackNumbers: Set<number>,
   tsMultiplier: number,
+  clock?: {ticks: number; cue: number},
 ): SubtitleBlock | null {
+  function blockTime(raw: Uint8Array,length: number): number {
+    if(!clock)return cueTimeMs;
+    if(raw.length<length+3)throw Error('coverage');
+    // Indexed text must carry one payload, not a lacing table or multiple frames.
+    if(raw[length+2]&0x06)throw Error('lacing');
+    const ticks=clock.ticks+readSint(raw,length,2);
+    // Compare segment ticks before ASS/VTT rounding. The index is not a clock.
+    if(!Number.isSafeInteger(ticks)||ticks<0||ticks!==clock.cue)throw Error('timestamp');
+    return ticks*tsMultiplier;
+  }
   if (el.id === IDs.SIMPLE_BLOCK) {
     const blockData = elementData.subarray(el.dataOffset, el.dataOffset + el.dataSize);
     const trackVint = readTrackNumber(blockData, 0);
@@ -560,7 +582,7 @@ function parseBlockElement(
     const payloadStart = trackVint.length + 3;
     return {
       trackNumber: trackVint.value,
-      timestampMs: cueTimeMs,
+      timestampMs: blockTime(blockData,trackVint.length),
       durationMs: undefined,
       data: blockData.slice(payloadStart),
       additions: null,
@@ -569,6 +591,7 @@ function parseBlockElement(
 
   if (el.id === IDs.BLOCK_GROUP) {
     let blockPayload: Uint8Array | null = null;
+    let time=cueTimeMs;
     let trackNum = 0;
     let blockDuration: number | undefined;
     let additions: Uint8Array | null = null;
@@ -578,6 +601,8 @@ function parseBlockElement(
         const raw = elementData.subarray(child.dataOffset, child.dataOffset + child.dataSize);
         const tv = readTrackNumber(raw, 0);
         trackNum = tv.value;
+        if(clock&&blockPayload!==null)throw Error('coverage');
+        if(subtitleTrackNumbers.has(trackNum))time=blockTime(raw,tv.length);
         const payloadStart = tv.length + 3;
         blockPayload = raw.slice(payloadStart);
       } else if (child.id === IDs.BLOCK_DURATION) {
@@ -591,7 +616,7 @@ function parseBlockElement(
 
     return {
       trackNumber: trackNum,
-      timestampMs: cueTimeMs,
+      timestampMs: time,
       durationMs: blockDuration !== undefined ? blockDuration * tsMultiplier : undefined,
       data: blockPayload,
       additions,

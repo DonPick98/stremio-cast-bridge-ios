@@ -19,7 +19,7 @@ final class CaptionDocumentCache {
     // Older, manually selected documents may have matched by VLC id alone.
     // Only the indexed reader can populate this source/track-specific namespace.
     static func startupKey(input:URL,downloadID:String?,ordinal:Int,track:RDTrack)->String {
-        let fields=["indexed4",downloadID ?? "",String(ordinal),track.key,track.language.lowercased(),
+        let fields=["indexed5",downloadID ?? "",String(ordinal),track.key,track.language.lowercased(),
                     CaptionTrack.canonicalCodec(track.codec),track.label]
         return key(input:input,track:fields.joined(separator:"\n"))
     }

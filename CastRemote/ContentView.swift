@@ -273,6 +273,9 @@ struct ContentView: View {
             if cast.episodeIssue==nil,cast.fallbackEpisode != nil,cast.playbackIssue != nil {Button("Continua da Stremio"){cast.openEpisodeInStremio()}}
             if let issue=cast.episodeIssue {
                 Text(issue).font(.footnote).foregroundStyle(.orange)
+                if cast.episodeAudioSelectionPending,let media=cast.prepared,!cast.selectableEpisodeAudio(in:media).isEmpty {
+                    Button {trackPicker=TrackPickerSnapshot(cast:cast,media:media,audio:true)} label:{Label("Scegli traccia audio",systemImage:"waveform")}
+                }
                 if cast.fallbackEpisode != nil {Button("Continua da Stremio"){cast.openEpisodeInStremio()}}
                 else {Button("Ricarica episodi"){cast.refreshEpisodes()}}
             }
@@ -914,7 +917,10 @@ private struct TrackPickerSnapshot:Identifiable {
         self.sourceRevision=cast.sourceRevision;self.audio=audio
         self.selected=audio ? cast.selectedAudio:cast.selectedSubtitle
         self.actions=actions
-        if audio { choices=media.audio.map{Choice(id:$0.key,title:trackLabel($0,in:media.audio))} }
+        if audio {
+            let available=cast.selectableEpisodeAudio(in:media)
+            choices=available.map{Choice(id:$0.key,title:trackLabel($0,in:available))}
+        }
         else {
             var rows=[Choice(id:"none",title:"Disattivati")]
             if cast.externalSubtitleURL != nil { rows.append(Choice(id:"external",title:cast.externalSubtitleLabel+" · esterni")) }

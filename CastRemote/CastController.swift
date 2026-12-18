@@ -72,6 +72,15 @@ import Network
     private var episodeTask:Task<Void,Never>?
     private var episodeRequest=UUID()
     private var requireEpisodeLanguage=false
+    private struct EpisodeAudioChoice {
+        let source:UUID
+        let revision:UUID
+        let input:URL
+        var selected=false
+    }
+    private var episodeAudioChoice:EpisodeAudioChoice?
+    var episodeAudioSelectionPending:Bool {episodeAudioChoice?.selected == false}
+
     private struct EpisodeAutoplay {
         let content:String
         let target:SeriesEpisode
@@ -428,7 +437,7 @@ import Network
 
     private func failSubtitleSwitch(_ request:GCKRequest) {
         let automatic = finishAutomaticSwitch(request,failed:true)
-        let superseded = trackChangePending || pendingSubtitle != selectedSubtitle || pendingSubtitleDelay != subtitleDelay
+        let superseded = trackChangePending || pendingSubtitle != selectedSubtitle || pendingSubtitleDelay != subtitleDelay || pendingSubtitleScale != subtitleTimeScale
         subtitleRequest = nil; pendingSubtitle = nil; pendingSubtitleDelay = nil
         let reserved=pendingTextID.map{RemoteCaptionKey.reserved.contains($0)} ?? false
         pendingTextID=nil
@@ -1067,7 +1076,8 @@ import Network
         persistPosition(value, now:Date())
     }
     private func persistPosition(_ value: Double, now: Date) {
-        guard let positionKey, lastPersistedPosition.map({abs(value - $0) >= 0.1}) ?? true else { return }
+        guard episodeAudioChoice==nil,let positionKey,
+              lastPersistedPosition.map({abs(value - $0) >= 0.1}) ?? true else {return}
         UserDefaults.standard.set(value,forKey:positionKey)
         UserDefaults.standard.set(now,forKey:positionKey+".updated")
         lastPersistedPosition = value; lastPositionSave = now
@@ -1080,7 +1090,8 @@ import Network
         updateStatusTimer()
     }
     private func syncStremioProgress(completed:Bool=false,force:Bool=false) {
-        guard let handoff,let confirmed=lastConfirmedPosition,confirmed.isFinite,confirmed>=0,duration.isFinite,duration>0 else{return}
+        guard episodeAudioChoice==nil,let handoff,let confirmed=lastConfirmedPosition,
+              confirmed.isFinite,confirmed>=0,duration.isFinite,duration>0 else{return}
         let ended=completed && confirmed>=duration-max(2,min(30,duration*0.02))
         StremioSync.shared.observe(type:handoff.type,videoID:handoff.id,
             title:handoff.type=="series" ? displayTitle.components(separatedBy:" · S").first ?? displayTitle:displayTitle,
@@ -1467,6 +1478,12 @@ import Network
                 hasLoaded = true; wantsPlayback = true
                 episodeAutoplay=nil;requireEpisodeLanguage=false
                 loadedMediaSessionID=status.mediaSessionID
+                if let choice=episodeAudioChoice,choice.selected,sourceRequests.accepts(choice.source),
+                   sourceRevision==choice.revision,prepared?.directURL==choice.input,
+                   loadedAudioKey==selectedAudio,let actual=lastConfirmedPosition,actual>0 {
+                    episodeAudioChoice=nil
+                    persistPosition(actual,now:Date())
+                }
                 syncStremioProgress(force:wasPlaying && !playing)
                 if loadedAudioKey==selectedAudio,loadedSubtitle==selectedSubtitle {
                     confirmedChoice=(selectedAudio,selectedSubtitle,selectedOnlineSubtitle,subtitleDelay,subtitleSourceFrameRate,subtitleMeasuredScale)
@@ -1698,7 +1715,7 @@ import Network
         lastGoodPosition = max(0,resume?.position ?? stored)
         duration = resume?.duration ?? 0
         playWhenReady = resume?.playing ?? true
-        UserDefaults.standard.set(lastGoodPosition,forKey:content.positionKey)
+        if !automaticEpisode {UserDefaults.standard.set(lastGoodPosition,forKey:content.positionKey)}
         position = lastGoodPosition
         let sourceToken = sourceRequests.generation
         PlaybackDiagnostics.record(.source,["phase":"choose","generation":String(sourceToken.uuidString.prefix(8)),"position":PlaybackDiagnostics.number(lastGoodPosition)])
@@ -1753,14 +1770,36 @@ import Network
                     let updated=UserDefaults.standard.object(forKey:content.positionKey+".updated") as? Date ?? (stored>0 ? Date.distantFuture:Date.distantPast)
                     let remote=await StremioSync.shared.resume(type:handoff.type,videoID:handoff.id,localUpdated:updated)
                     try validateSource(sourceToken)
-                    if let remote {lastGoodPosition=remote;position=remote;UserDefaults.standard.set(remote,forKey:content.positionKey)}
+                    if let remote {
+                        lastGoodPosition=remote;position=remote
+                        if !automaticEpisode {UserDefaults.standard.set(remote,forKey:content.positionKey)}
+                    }
                 }
-                if requireEpisodeLanguage,let language=UserDefaults.standard.string(forKey:"cast.preferred.audio"),language != "auto",
-                   !result.audio.contains(where:{PlaybackPreferences.language($0.language)==language}) {
+                let audioLanguage=UserDefaults.standard.string(forKey:"cast.preferred.audio")
+                let matches:[RDTrack]? = requireEpisodeLanguage && audioLanguage != "auto" ? audioLanguage.map { language in
+                    result.audio.filter {PlaybackPreferences.language($0.language)==language}
+                } : nil
+                // A source label or list position cannot distinguish program audio
+                // from commentary. Also reject an ID reused by any other track.
+                let needsEpisodeAudioChoice=matches.map { candidates in
+                    guard let first=candidates.first else{return false}
+                    return candidates.count != 1 || Self.distinctAudioChoices(result.audio).allSatisfy {$0.key != first.key}
+                } ?? false
+                if automaticEpisode && !needsEpisodeAudioChoice {
+                    UserDefaults.standard.set(lastGoodPosition,forKey:content.positionKey)
+                }
+                if matches?.isEmpty == true {
                     busy=false;if advanceAutoplaySource(){return};episodeIssue="La sorgente della prossima puntata non contiene l’audio preferito. Continua da Stremio o scegli un’altra sorgente."
                     message="Scegli una sorgente con la lingua desiderata.";return
                 }
-                prepared = result; selectedAudio = PlaybackPreferences.audio(result.audio,fallback:result.defaultAudioKey)
+                if needsEpisodeAudioChoice {
+                    episodeAudioChoice=EpisodeAudioChoice(source:sourceToken,revision:sourceRevision,input:result.directURL)
+                    wantsPlayback=false;episodeAutoplay=nil
+                    selectedAudio=""
+                } else {
+                    selectedAudio=PlaybackPreferences.audio(result.audio,fallback:result.defaultAudioKey)
+                }
+                prepared = result
                 PlaybackDiagnostics.record(.metadata,["codec":result.video?.codec ?? "unknown","width":String(result.video?.width ?? 0),"height":String(result.video?.height ?? 0),"fps":PlaybackDiagnostics.number(result.video?.frameRate ?? 0),"duration":PlaybackDiagnostics.number(result.duration),"tracks":String(result.audio.count),"subtitle":String(result.subtitles.count)])
                 for track in result.audio { PlaybackDiagnostics.record(.metadata,["kind":"audio","audio":track.key,"codec":track.codec,"tracks":String(track.channels ?? 0)]) }
                 for track in result.subtitles { PlaybackDiagnostics.record(.metadata,["kind":"subtitle","subtitle":track.key,"codec":track.codec]) }
@@ -1776,8 +1815,15 @@ import Network
                     let restored = PlaybackResume.validated(lastGoodPosition,duration:duration)
                     if restored != lastGoodPosition { PlaybackDiagnostics.record(.recovery,["phase":"resume_reset","position":PlaybackDiagnostics.number(lastGoodPosition),"duration":PlaybackDiagnostics.number(duration)]) }
                     lastGoodPosition = restored
-                    if let positionKey { UserDefaults.standard.set(restored,forKey:positionKey) }
+                    if !needsEpisodeAudioChoice,let positionKey {UserDefaults.standard.set(restored,forKey:positionKey)}
                     position = lastGoodPosition
+                }
+                if needsEpisodeAudioChoice {
+                    let hasChoice = !Self.distinctAudioChoices(result.audio).isEmpty
+                    episodeIssue=hasChoice ? "Più tracce possono corrispondere alla lingua preferita. Scegli l’audio di questa puntata." :
+                        "Non riesco a distinguere le tracce di questa sorgente. Puoi scegliere un altro file o continuare da Stremio."
+                    message=hasChoice ? "Scegli l’audio, poi premi Riproduci sulla TV." : "La sorgente non è stata cambiata."
+                    return
                 }
                 if requireEpisodeLanguage,selectedSubtitle=="none",PlaybackPreferences.subtitlesRequested(handoff:handoff.subtitleLanguage) {
                     if advanceAutoplaySource(){return}
@@ -1811,6 +1857,8 @@ import Network
         guard sourceRequests.accepts(token) else { throw CancellationError() }
     }
     private func captureSourceResume() {
+        // A preview of an unplayed, shorter cut is not a position handoff.
+        if episodeAudioChoice != nil {sourceResume=nil;return}
         guard let handoff else { return }
         capturePosition()
         sourceResume = (PlaybackContent(type:handoff.type,id:handoff.id),lastGoodPosition,duration,playWhenReady)
@@ -1829,7 +1877,7 @@ import Network
         }
     }
     func load(preservePosition: Bool = false) {
-        guard !episodeBusy else{return}
+        guard !episodeBusy,!episodeAudioSelectionPending else{return}
         backgroundServiceStopped=false
         wantsPlayback = true
         transportRetries = 0; recovery.reset()
@@ -1837,6 +1885,7 @@ import Network
     }
     private func startPlayback(requestedPosition: Double?, autoplay: Bool, explicitSeek:Bool = false,
                                rejectedHLSAnchor:PacketCopyResume? = nil) {
+        guard !episodeAudioSelectionPending else{return}
         clearUpcomingEpisode()
         guard let prepared, client != nil else { message = "Collega prima il Chromecast e scegli un file."; return }
         guard !loading, !loadPending, !remotePreparing, subtitleRequest == nil else { return }
@@ -2359,6 +2408,7 @@ import Network
         return .init(id:id,url:url,track:track)
     }
     private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true, remoteManifest:URL? = nil, deferredText:Bool = false,retainingVideoOnly:Bool = false,bufferedASS:PreparedBufferedASSTrack? = nil) {
+        guard !episodeAudioSelectionPending else{return}
         PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay),"mode":remoteManifest != nil ? "remote":urlOverride == nil ? "direct":nativeEngine?.progressiveCaptions != nil ? "hls":"buffered"])
         guard let prepared else { return }
         guard let client, GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
@@ -3410,7 +3460,34 @@ import Network
         attemptedEmbeddedCaptions.remove(key)
         tracksChanged(audio:false)
     }
+    private static func distinctAudioChoices(_ tracks:[RDTrack])->[RDTrack] {
+        let byKey=Dictionary(grouping:tracks,by: {$0.key})
+        return tracks.filter {!$0.key.isEmpty && byKey[$0.key]?.count==1}
+    }
+    func selectableEpisodeAudio(in media:RDPreparedMedia)->[RDTrack] {
+        guard let choice=episodeAudioChoice else{return media.audio}
+        guard sourceRequests.accepts(choice.source),sourceRevision==choice.revision,
+              prepared?.directURL==choice.input,media.directURL==choice.input else{return []}
+        return Self.distinctAudioChoices(media.audio)
+    }
     func selectAudio(_ key:String) {
+        if let choice=episodeAudioChoice {
+            guard let prepared,sourceRequests.accepts(choice.source),sourceRevision==choice.revision,
+                  prepared.directURL==choice.input,
+                  Self.distinctAudioChoices(prepared.audio).contains(where:{$0.key==key}) else{return}
+            // This resolves a question about this file, not a global preference
+            // or another automatic Play (including after a disconnect).
+            episodeAudioChoice?.selected=true
+            selectedAudio=key
+            if selectedSubtitle=="none",PlaybackPreferences.subtitlesRequested(handoff:handoff?.subtitleLanguage) {
+                episodeIssue="La prossima puntata non offre i sottotitoli preferiti. Scegli una traccia o continua da Stremio."
+                message="Traccia audio scelta. Controlla i sottotitoli prima di riprodurre."
+            } else {
+                episodeIssue=nil
+                message="Traccia audio scelta. Premi Riproduci sulla TV."
+            }
+            return
+        }
         guard key != selectedAudio else { return }
         selectedAudio = key
         tracksChanged(audio:true)
@@ -3850,7 +3927,9 @@ import Network
         savePlaybackPosition(phase:"background_expired")
         if let confirmed=lastConfirmedPosition {
             lastGoodPosition=confirmed;position=confirmed
-            if let positionKey {UserDefaults.standard.set(confirmed,forKey:positionKey);UserDefaults.standard.set(Date(),forKey:positionKey+".updated")}
+            if episodeAudioChoice==nil,let positionKey {
+                UserDefaults.standard.set(confirmed,forKey:positionKey);UserDefaults.standard.set(Date(),forKey:positionKey+".updated")
+            }
         }
         controlRequests.invalidate();finishCommand(false)
         intentCorrectionRequest?.cancel();intentCorrectionRequest=nil;intentCorrection=nil;playbackIntent.reset()
@@ -4256,7 +4335,10 @@ import Network
         stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0; progressiveCaptionFailed=false;streamingOverlayFailures.removeAll()
         normalizedOverlayTracks.removeAll();overlayOriginalResult=nil;overlayNormalizedResult=nil
         captionCache.removeAll(); captionFailures.removeAll()
-        if let positionKey, lastGoodPosition > 0 { UserDefaults.standard.set(lastGoodPosition, forKey: positionKey) }
+        if episodeAudioChoice==nil,let positionKey,lastGoodPosition>0 {
+            UserDefaults.standard.set(lastGoodPosition,forKey:positionKey)
+        }
+        episodeAudioChoice=nil
         positionKey = nil; lastPersistedPosition = nil; lastPositionSave = .distantPast
         finishCommand(false)
         loadTimeout?.cancel(); loadPending = false; loading = false; loadAccepted = false; loadRequest = nil; bufferingSince = nil; clearBufferingConnectionNotice()

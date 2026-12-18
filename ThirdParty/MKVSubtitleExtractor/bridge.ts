@@ -69,14 +69,20 @@ export async function indexedText(url:string,ordinal:number,language:string,form
   await element(seek(0x1C53BB6B));
   const cues=(await parseCues(reader,seg.segmentDataOffset,seek(0x1C53BB6B)-seg.segmentDataOffset)).filter(c=>c.track===chosen.trackNumber);
   if(cues.length!==expected||cues.some(c=>c.relativePosition===undefined)||new Set(cues.map(c=>c.clusterPosition+':'+c.relativePosition)).size!==expected)throw Error('frames_'+expected+'_'+cues.length);
-  // Upstream targeted reads assume equal cluster header lengths. Verify it.
-  const headerSizes=new Map<number,number>();let next=0;
+  // Read only a fixed-size cluster prefix to attest the clock and bounds.
+  // Nonstandard placement outside that prefix uses the existing native fallback.
+  const verifiedClusters=new Map<number,{headerSize:number;ticks:number;end:number}>();let next=0;
   const positions=Array.from(new Set(cues.map(c=>c.clusterPosition)));
+  if(!Number.isSafeInteger(seg.info.timestampScale)||seg.info.timestampScale<=0)throw Error('timestamp');
+  const prefixBytes: (at:number)=>number = at=>Math.min(64,reader.size-at);
   // Native reads stop at 2,048 requests. Abort before the first cluster
   // when even an optimistic cache-aware request count cannot fit. A cluster
   // header spans 5...12 bytes, so a nominal gap >4096+7 is never merged.
   if(reader.requestCount+positions.length+cues.length>2048){
-    const headers=positions.filter(p=>!reader.intersectsCache(seg.segmentDataOffset+p,12)).length;
+    const headers=positions.filter(p=>{
+      const at=seg.segmentDataOffset+p;
+      return !reader.intersectsCache(at,prefixBytes(at));
+    }).length;
     const targets=cues.map(c=>seg.segmentDataOffset+c.clusterPosition+c.relativePosition!).sort((a,b)=>a-b);
     let groups=0,charged=false;
     for(let i=0;i<targets.length;i++){
@@ -86,13 +92,28 @@ export async function indexedText(url:string,ordinal:number,language:string,form
     if(reader.requestCount+headers+groups>2048)throw Error('limit');
   }
   async function verifyHeaders(){while(next<positions.length){
-    const pos=positions[next++];
-    const h=parseElementHeader(await reader.read(seg.segmentDataOffset+pos,12,true),0);
-    if(h.id!==0x1F43B675||h.unknownSize)throw Error('cluster');
-    headerSizes.set(pos,h.dataOffset);
+    const pos=positions[next++],at=seg.segmentDataOffset+pos;
+    if(!Number.isSafeInteger(at)||at<seg.segmentDataOffset||at>=reader.size)throw Error('cluster');
+    const wanted=prefixBytes(at),prefix=await reader.read(at,wanted,true);
+    if(prefix.length!==wanted)throw Error('truncated');
+    const h=parseElementHeader(prefix,0),end=at+h.dataOffset+h.dataSize;
+    if(h.id!==0x1F43B675||h.unknownSize||!Number.isSafeInteger(end)||end>reader.size)throw Error('cluster');
+    let ticks;
+    for(const child of iterateChildren(prefix,h.dataOffset,Math.min(h.dataSize,prefix.length-h.dataOffset))){
+      const childEnd=child.dataOffset+child.dataSize;
+      if(child.unknownSize||childEnd>prefix.length||at+childEnd>end)break;
+      if(child.id===0xE7){
+        if(child.dataSize<1||child.dataSize>8)break;
+        const t=readUint(prefix,child.dataOffset,child.dataSize);
+        if(Number.isSafeInteger(t)&&t>=0)ticks=t;
+        break;
+      }
+    }
+    if(ticks===undefined)throw Error('timestamp');
+    verifiedClusters.set(pos,{headerSize:h.dataOffset,ticks,end});
   }}
   await Promise.all(Array.from({length:Math.min(4,positions.length)},verifyHeaders));
-  const blocks=await readTargetedBlocks(reader,seg.segmentDataOffset,cues,new Set([chosen.trackNumber]),seg.info.timestampScale,4,undefined,headerSizes);
+  const blocks=await readTargetedBlocks(reader,seg.segmentDataOffset,cues,new Set([chosen.trackNumber]),seg.info.timestampScale,4,undefined,verifiedClusters);
   if(blocks.length!==expected||blocks.some(b=>!Number.isFinite(b.timestampMs)||b.timestampMs<0))throw Error('blocks_'+expected+'_'+blocks.length);
   // An unspecified end still requires FFmpeg. An explicit zero duration is
   // an empty interval and can be discarded after every indexed block is verified.
