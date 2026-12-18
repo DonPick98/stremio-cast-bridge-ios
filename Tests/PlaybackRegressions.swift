@@ -456,6 +456,22 @@ import Foundation
         trackIntent = .none
         precondition(!trackIntent.canStart(wantsPlayback:true,retryingFailure:false))
 
+        // Tap tracks, lock during the debounce, then receive several statuses.
+        trackIntent.enqueue()
+        for _ in 0..<4 {
+            precondition(!trackIntent.canApplyToLoadedDelivery(foreground:false,mediaServedByPhone:false),
+                         "A delayed change must not interrupt a receiver-fed film while the iPhone is locked")
+            precondition(trackIntent == .change,"Deferral retains the latest pending intent")
+        }
+        trackIntent.enqueue()
+        precondition(trackIntent.canApplyToLoadedDelivery(foreground:true,mediaServedByPhone:false),
+                     "The same owned delivery can apply the pending change on wake")
+        precondition(trackIntent.canApplyToLoadedDelivery(foreground:false,mediaServedByPhone:true),
+                     "Keep the existing phone-fed path behavior")
+        trackIntent = .none
+        precondition(!trackIntent.canApplyToLoadedDelivery(foreground:true,mediaServedByPhone:false),
+                     "One consumed edit cannot be dispatched twice")
+
         var wake = PlaybackTimeline()
         wake.begin(at:120); wake.dispatchedLoad(now:100)
         precondition(!wake.shouldProbeLoad(now:100.9))

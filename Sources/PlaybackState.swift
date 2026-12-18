@@ -98,6 +98,12 @@ enum PlaybackTrackIntent {
     func canStart(wantsPlayback: Bool, retryingFailure: Bool) -> Bool {
         wantsPlayback && (self == .resumeStartup || (self == .change && retryingFailure))
     }
+
+    /// Keep a TV-fed delivery running instead of replacing it from the
+    /// background. This does not claim that a phone-fed stream is autonomous.
+    func canApplyToLoadedDelivery(foreground: Bool, mediaServedByPhone: Bool) -> Bool {
+        self != .none && (foreground || mediaServedByPhone)
+    }
 }
 
 /// A trailing-edge debounce. A newer tap invalidates both the old timer and

@@ -3204,6 +3204,12 @@ import Network
             trackIntent = .none;load(preservePosition:true);return
         }
         guard ownsCurrentMedia else { return }
+        // A queued track edit can wake after the iPhone locks. Keep the
+        // receiver-fed video and the latest pending choice until foreground;
+        // the next owned status will apply it without racing the lock.
+        guard trackIntent.canApplyToLoadedDelivery(
+            foreground:UIApplication.shared.applicationState == .active,
+            mediaServedByPhone:localProcessing) else { return }
         trackIntent = .none
         if loadedAudioKey != selectedAudio {
             if remoteConverted && !canOfferRemote {
