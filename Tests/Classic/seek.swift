@@ -93,3 +93,13 @@ for offset in [0.327,0.381,0.399] {
     precondition(!tick(25,true,false))
     precondition(!tick(26,true))
 }
+
+func precise(_ w:Int=1920,_ h:Int=1080,_ fps:Double=24000.0/1001.0,
+             fixed:Bool=true,hevc:Bool=true,at:Double=3.25,text:Bool=true,retry:Bool=false)->Bool {
+    OverlaySeekPolicy.eligible(width:w,height:h,fps:fps,fixed:fixed,hevc:hevc,position:at,text:text,normalizedRetry:retry)
+}
+precondition(precise() && precise(1280,720,24))
+precondition(!precise(3840,1604) && !precise(1920,1080,60) && !precise(1919))
+precondition(!precise(0) && !precise(1920,1080,.nan) && !precise(fixed:false))
+precondition(!precise(hevc:false) && !precise(at:0) && !precise(at:.infinity))
+precondition(!precise(text:false) && !precise(retry:true))

@@ -17,9 +17,20 @@ enum EmbeddedMediaError: LocalizedError {
     }
 }
 
+enum OverlaySeekPolicy {
+    // I420 is transferred only over loopback. Bound both the frame size and
+    // throughput, and leave variable cadence and unverified dimensions alone.
+    static func eligible(width:Int,height:Int,fps:Double,fixed:Bool,hevc:Bool,position:Double,
+                         text:Bool,normalizedRetry:Bool) -> Bool {
+        hevc && text && !normalizedRetry && position.isFinite && position>0 && fixed &&
+        (2...1920).contains(width) && (2...1080).contains(height) &&
+        width.isMultiple(of:2) && height.isMultiple(of:2) && (1.0...24.01).contains(fps)
+    }
+}
+
 @MainActor final class EmbeddedMediaEngine: NSObject, VLCMediaPlayerDelegate {
 #if CAST_ENGINE_TESTING
-    var testingIntra:String?
+    var testingFFV1=false
     var testingSoftwareDecoder=false
     var testingFineEncoderClock=false
 #endif
@@ -70,6 +81,7 @@ enum EmbeddedMediaError: LocalizedError {
     private(set) var usesBitmapOverlay = false
     private(set) var usesNormalizedOverlayInput = false
     private(set) var startupFailureCode:String?
+    private(set) var usesPreciseOverlay=false
     private var usesTextOverlay=false
     var requiresOverlayRestart:Bool {usesBitmapOverlay || usesTextOverlay}
     private(set) var diagnosticMode = VideoMode.copy
@@ -272,15 +284,18 @@ enum EmbeddedMediaError: LocalizedError {
         // Cast-incompatible audio (e.g. EAC3) still needs output conversion, but
         // does not itself require packet-copy normalization before decoding.
         // Codecs that explicitly require repair (e.g. TrueHD) retain that path.
-        var originalOverlay = subtitleID != nil && !normalizeOverlayInput && !plainTextSubtitle && !repairAudio && (copyAudio || ["eac3","ec-3"].contains(audioCodec.lowercased()))
-        var exactOverlay=false
-#if CAST_ENGINE_TESTING
-        exactOverlay=testingIntra != nil && selfTest && input.isFileURL && subtitleID != nil && offset>0
-        if exactOverlay {originalOverlay=false}
-#endif
+        let exactOverlay = video.map {
+            OverlaySeekPolicy.eligible(width:$0.width,height:$0.height,fps:$0.frameRate,fixed:$0.fixedCadence,
+                hevc:$0.isHEVC,position:offset,
+                text:videoMode == .hardwareH264 && subtitleID != nil && subtitleIndex != nil &&
+                     !bitmapSubtitle && captions.isEmpty && (resolvedCaption?.isText ?? CaptionTrack.isTextCodec(codec)),
+                normalizedRetry:normalizeOverlayInput)
+        } ?? false
+        usesPreciseOverlay=exactOverlay
+        let originalOverlay = !exactOverlay && subtitleID != nil && !normalizeOverlayInput && !plainTextSubtitle && !repairAudio && (copyAudio || ["eac3","ec-3"].contains(audioCodec.lowercased()))
         let repairInput = !originalOverlay && (repairAudio || offset > 0 || subtitleID != nil)
-        usesNormalizedOverlayInput = repairInput && subtitleID != nil
-        PlaybackDiagnostics.record(.producer,["phase":"input","kind":repairInput ? "normalized" : "original","audio":String(audioIndex),"subtitle":subtitleIndex.map{String($0)} ?? "none"])
+        usesNormalizedOverlayInput = repairInput && subtitleID != nil && !exactOverlay
+        PlaybackDiagnostics.record(.producer,["phase":"input","kind":exactOverlay ? "precise" : (repairInput ? "normalized" : "original"),"audio":String(audioIndex),"subtitle":subtitleIndex.map{String($0)} ?? "none"])
         if repairInput {
             let requested=offset
             let anchorSeek = !exactOverlay && usesNormalizedOverlayInput && !bitmapSubtitle && captions.isEmpty && requested>0
@@ -291,9 +306,10 @@ enum EmbeddedMediaError: LocalizedError {
                 PlaybackDiagnostics.record(.seek,["phase":"caption_keyframe","target":PlaybackDiagnostics.number(requested),"offset":PlaybackDiagnostics.number(offset)])
             }
             let repair = AudioRepairPipe(); audioRepair = repair
- #if CAST_ENGINE_TESTING
-            if exactOverlay {repair.testingIntra=testingIntra}
- #endif
+            repair.preciseOverlay=exactOverlay
+#if CAST_ENGINE_TESTING
+            repair.testingFFV1=testingFFV1 && selfTest && input.isFileURL
+#endif
             producerInput = try await repair.start(input:input,position:requested,audioIndex:audioIndex,subtitleIndex:resolvedCaption?.ordinal ?? subtitleIndex,plainTextSubtitle:plainTextSubtitle,preserveSeekPreroll:anchorSeek)
         }
         let media:VLCMedia
@@ -318,7 +334,7 @@ enum EmbeddedMediaError: LocalizedError {
         if let video { outputVideo = video }
         else { outputVideo = try await Self.inspect(input).video }
         try Task.checkCancellation()
-        var fineEncoderClock=false
+        var fineEncoderClock=exactOverlay
 #if CAST_ENGINE_TESTING
         fineEncoderClock=testingFineEncoderClock
         if testingSoftwareDecoder {media.addOption(":avcodec-hw=none")}

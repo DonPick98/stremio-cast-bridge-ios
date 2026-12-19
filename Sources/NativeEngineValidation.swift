@@ -339,20 +339,21 @@ import ObjectiveC
         for (variant,software,clock) in [("baseline",false,false),("software",true,false),("clock",false,true),("software-clock",true,true)] {
             let engine=EmbeddedMediaEngine()
             let name=encoder+"-"+variant
-            engine.testingIntra=encoder
+            engine.testingFFV1=encoder=="ffv1"
             engine.testingSoftwareDecoder=software;engine.testingFineEncoderClock=clock
             var row:[String:Any]=["name":name,"softwareDecoder":software,"fineClock":clock]
             do {
                 let source=try await EmbeddedMediaEngine.inspect(input)
                 guard source.audio.count>1,let subtitle=source.subtitles.first else {throw EmbeddedMediaError.metadata}
                 let audio=source.audio[1]
-                let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:3.25,videoMode:.hardwareH264,audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),style:SubtitleAppearance(),copyAudio:false,audioIndex:1,subtitleIndex:0,video:source.video,selfTest:true,audioCodec:audio.codec)
+                let url=try await engine.start(input:input,deviceIP:"127.0.0.1",start:3.25,videoMode:.hardwareH264,audioID:Int(audio.key.dropFirst(4)),subtitleID:Int(subtitle.key.dropFirst(4)),style:SubtitleAppearance(),copyAudio:false,audioIndex:1,subtitleIndex:0,video:source.video,selfTest:true,audioCodec:audio.codec,subtitleTrack:subtitle)
+                guard engine.usesPreciseOverlay else {throw EmbeddedMediaError.metadata}
                 let (body,_,eof)=try await NativeStreamCapture().read(url)
                 try body.write(to:documents.appendingPathComponent("seek-trial-"+name+".mp4"))
                 row["captured"]=eof;row["bytes"]=body.count
             } catch {row["captured"]=false;row["code"]="conversion"}
             engine.stop();rows.append(row)
-            let report:[String:Any]=["productionUnchanged":true,"position":3.25,"trials":rows]
+            let report:[String:Any]=["preciseOverlay":true,"position":3.25,"trials":rows]
             if let data=try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) {
                 try? data.write(to:documents.appendingPathComponent("seek-trials.json"),options:.atomic)
             }
@@ -373,7 +374,7 @@ import ObjectiveC
             row["exitCode"]=pipe.exitCode ?? -1
         } catch {row["captured"]=false;row["code"]="conversion"}
         pipe.stop();rows.append(row)
-        let report:[String:Any]=["productionUnchanged":true,"position":3.25,"trials":rows]
+        let report:[String:Any]=["preciseOverlay":true,"position":3.25,"trials":rows]
         if let data=try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) {
             try? data.write(to:documents.appendingPathComponent("seek-trials.json"),options:.atomic)
         }
