@@ -1,0 +1,39 @@
+name: Classic iOS candidate
+on:
+  push:
+    branches: [test/classic-1-0]
+    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', '.github/workflows/classic-candidate.yml']
+permissions:
+  contents: read
+concurrency:
+  group: classic-candidate
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          if test -f Tests/Classic/seek.swift; then
+            sed -n '/^struct PlaybackSeekIntent {/,/^}/p' Sources/PlaybackState.swift > "$RUNNER_TEMP/main.swift"
+            cat Tests/Classic/seek.swift >> "$RUNNER_TEMP/main.swift"
+            swift "$RUNNER_TEMP/main.swift"
+          fi
+          pod install --silent
+          xcodebuild -quiet -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/out" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build
+          mkdir Payload
+          ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
+          for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 107
+          done
+          zip -qry CastBridge-107-unsigned.ipa Payload
+          unzip -tq CastBridge-107-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Classic-107
+          path: CastBridge-107-unsigned.ipa
+          retention-days: 7
