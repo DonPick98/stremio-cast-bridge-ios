@@ -151,7 +151,7 @@ final class CastCommandSocket: @unchecked Sendable {
             else { return false }
             guard !Task.isCancelled,currentContext()?.storedAt==ctx.storedAt else{return false}
             let result = try await socket.request(body,namespace:CastWire.media,destination:transport)
-            guard currentContext()?.storedAt==ctx.storedAt,result["type"] as? String=="MEDIA_STATUS",
+            guard !Task.isCancelled,currentContext()?.storedAt==ctx.storedAt,result["type"] as? String=="MEDIA_STATUS",
                   let statuses=result["status"] as? [[String:Any]] else{return false}
             if command=="stop" {
                 guard SystemCastControl.stopped(statuses,session:session) else{return false}
@@ -171,16 +171,31 @@ final class CastCommandSocket: @unchecked Sendable {
             guard let actual=statuses.first(where:{($0["mediaSessionId"] as? Int)==session}) else{return false}
             let actualPosition = ((actual["currentTime"] as? NSNumber)?.doubleValue ?? current) + offset
             let actualDuration = originalDuration ?? (((actual["media"] as? [String:Any])?["duration"] as? NSNumber)?.doubleValue ?? duration)
-            let playing = actual["playerState"] as? String == "PLAYING"
+            guard actualPosition.isFinite,actualPosition>=0,actualDuration.isFinite,actualDuration>=0 else{return false}
+            // A seek or PLAY can acknowledge while the receiver refills its buffer.
+            // Treating that status as PAUSED would stall a local producer.
+            let buffering = actual["playerState"] as? String == "BUFFERING"
+            let playing:Bool
+            switch actual["playerState"] as? String {
+            case "PLAYING": playing=true
+            case "PAUSED": playing=false
+            case "BUFFERING":
+                switch body["type"] as? String {
+                case "PLAY": playing=true
+                case "PAUSE": playing=false
+                default: playing = (mediaStatus["playerState"] as? String) != "PAUSED"
+                }
+            default:return false
+            }
             onStatus?(actualPosition,actualDuration,playing)
             for activity in Activity<CastActivityAttributes>.activities where onStatus == nil {
                 var state=activity.contentState
-                state.status=playing ? "In riproduzione":"In pausa"
+                state.status=buffering && playing ? "Caricamento" : (playing ? "In riproduzione":"In pausa")
                 state.playing=playing;state.position=actualPosition;state.duration=actualDuration;state.updatedAt=Date()
                 if #available(iOS 16.2, *) { await activity.update(ActivityContent(state:state,staleDate:Date().addingTimeInterval(60))) }
                 else { await activity.update(using:state) }
             }
-            if let positionKey = UserDefaults.standard.string(forKey:"cast.session.positionKey") { UserDefaults.standard.set(actualPosition,forKey:positionKey) }
+            if !Task.isCancelled,currentContext()?.storedAt==ctx.storedAt,let positionKey = UserDefaults.standard.string(forKey:"cast.session.positionKey") { UserDefaults.standard.set(actualPosition,forKey:positionKey) }
             return true
         } catch { return false }
     }
