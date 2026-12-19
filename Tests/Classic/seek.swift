@@ -67,3 +67,11 @@ for i in 0..<8 {
 }
 precondition(slots.next==nil)
 precondition(LiveTextSlots().lookup(.init(key:"vlc_2",delay:0,scale:1))==nil)
+var retrySlots=LiveTextSlots()
+retrySlots.reserve()
+let failedTrack=LiveTextSlots.Identity(key:"vlc_2",delay:0,scale:1)
+retrySlots.commit(failedTrack,id:82001)
+retrySlots.retire(82001)
+precondition(retrySlots.next==82002 && retrySlots.lookup(failedTrack)==nil)
+retrySlots.commit(failedTrack,id:82002)
+precondition(retrySlots.lookup(failedTrack)==82002)

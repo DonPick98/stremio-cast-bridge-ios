@@ -395,6 +395,8 @@ enum EmbeddedMediaError: LocalizedError {
         stop(); throw EmbeddedMediaError.timeout
     }
     private var liveText = LiveTextSlots()
+    func retireLiveText(_ id:Int) { liveText.retire(id) }
+    func deliveredCaption(_ id:Int) -> Bool { proxy?.deliveredCaption(id) == true }
     func reserveLiveText() {
         guard running,!failed,let url=streamURL,liveText.ids.isEmpty,
               proxy?.reserveCaptions(LiveTextSlots.pool) == true else{return}

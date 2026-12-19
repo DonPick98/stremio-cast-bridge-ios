@@ -653,7 +653,13 @@ struct LiveTextSlots {
     private(set) var ids=Set<Int>()
     private var bindings=[Identity:Int]()
     mutating func reserve(){ids=Self.pool}
-    var next:Int? {ids.subtracting(bindings.values).min()}
+    private var retired=Set<Int>()
+    var next:Int? {ids.subtracting(bindings.values).subtracting(retired).min()}
+    mutating func retire(_ id:Int) {
+        guard let key=bindings.first(where:{$0.value==id})?.key else{return}
+        bindings[key]=nil
+        retired.insert(id)
+    }
     func lookup(_ key:Identity)->Int? {bindings[key]}
     mutating func commit(_ key:Identity,id:Int) {
         guard next==id,bindings[key]==nil else{return}

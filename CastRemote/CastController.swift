@@ -516,6 +516,27 @@ import Network
     private var remoteTextCheck:Task<Void,Never>?
     private func verifyRemoteText() {
         remoteTextCheck?.cancel();remoteTextCheck=nil
+        if localProcessing,let engine=nativeEngine,let id=activeTextID,
+           engine.captionURLs[id] != nil,selectedSubtitle=="embedded" {
+            let identity=subtitleIdentity, generation=streamRequests.generation
+            remoteTextCheck=Task { [weak self,weak engine] in
+                do {try await Task.sleep(nanoseconds:5_000_000_000)} catch {return}
+                guard let self,let engine,self.nativeEngine===engine,self.streamRequests.accepts(generation),
+                      self.hasLoaded,self.ownsCurrentMedia,self.subtitleIdentity==identity,
+                      self.activeTextID==id,self.subtitleRequest==nil,!self.loadPending,
+                      !self.trackChangePending,!self.checkingStream,!self.rejoinStatus.pending else{return}
+                let sent=engine.deliveredCaption(id)
+                let active=self.client?.mediaStatus?.activeTrackIDs?.contains(where:{$0.intValue==id})
+                PlaybackDiagnostics.record(.tracks,["phase":"local_caption_get","code":String(id),
+                    "result":sent ? "sent":"missing","kind":active.map{$0 ? "active":"inactive"} ?? "unknown"])
+                if !sent || active == false {
+                    self.subtitleIssue="La TV non ha confermato i sottotitoli. Tocca di nuovo la traccia per riprovare."
+                    self.subtitlePlaybackWarning=self.subtitleIssue
+                    self.subtitleSwitchFailed=true
+                }
+            }
+            return
+        }
         guard remoteConverted,!captionIsIndependent,let loaded=loadedSubtitle,loaded==selectedSubtitle,
               let id=activeTextID,
               let url=loadedDirectCaptionURLs[id] else{return}
@@ -3342,6 +3363,11 @@ import Network
             if directCaptionReady || prepared.map({mediaCORS[$0.directURL] == false}) == true{load(preservePosition:true)}
             return
         }
+        if selectedSubtitle=="embedded",nativeEngine?.acceptsLiveText==true,
+           let id=activeTextID,LiveTextSlots.pool.contains(id),loadedSubtitle==selectedSubtitle {
+            if lastAppliedSubtitleDelay==subtitleDelay && lastAppliedSubtitleScale==subtitleTimeScale {return}
+            if applyLoadedSubtitleTrack(){return}
+        }
         if let nativeSelection, nativeSelection.external != externalSubtitleURL || nativeSelection.captionIdentity != subtitleIdentity {
             if rebuildWindow { load(preservePosition:true) }
             else { scheduleSubtitleWindowUpdate() }
@@ -3498,7 +3524,7 @@ import Network
         let ids:[NSNumber]
         if selectedSubtitle == "none" { ids = [] }
         else if selectedSubtitle == "embedded",engine.acceptsLiveText,
-                selection.captionIdentity != subtitleIdentity,
+                (selection.captionIdentity != subtitleIdentity || (activeTextID == nil && loadedSubtitle=="embedded")),
                 let text=extractedCaptionText,!extractedCaptionKey.isEmpty,
                 let id=engine.liveTextID(key:extractedCaptionKey,text:text,delay:delay,scale:subtitleTimeScale) {
             ids=[NSNumber(value:id)]
@@ -3526,6 +3552,15 @@ import Network
     func selectSubtitle(_ key:String) {
         let selected = key == extractedCaptionKey && extractedCaptionText != nil ? "embedded" : key
         if selected == selectedSubtitle {
+            if selected=="embedded",subtitleSwitchFailed,hasLoaded,ownsCurrentMedia,
+               let engine=nativeEngine,engine.acceptsLiveText,subtitleRequest==nil,
+               !loading,!checkingStream,!trackChangePending {
+                if let id=activeTextID {engine.retireLiveText(id)}
+                activeTextID=nil
+                subtitleSwitchFailed=false
+                if !applyLoadedSubtitleTrack(){load(preservePosition:true)}
+                return
+            }
             // A failed automatic selection can remain highlighted without a
             // registered receiver track. An explicit tap retries that choice.
             guard selectedEmbeddedText, nativeEngine?.acceptsLiveText==true,

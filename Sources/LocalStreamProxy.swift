@@ -205,6 +205,8 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var captions: [Int:Data]
     private var captionRenderers: [Int:@Sendable () throws -> Data] = [:]
     private var reservedCaptions = Set<Int>()
+    private var deliveredText = Set<Int>()
+    func deliveredCaption(_ key:Int) -> Bool { queue.sync { deliveredText.contains(key) } }
     private var mediaRequested = false
     private var listener: NWListener?
     private var opening: CheckedContinuation<URL,Error>?
@@ -500,14 +502,14 @@ final class LocalStreamProxy: @unchecked Sendable {
                         let requested = parts.count > 1 ? String(parts[1]) : ""
                         if let key = captionKeys.first(where:{requested == "/\(self.token)/subtitle-\($0).vtt"}) {
                             if let caption = self.captions[key] {
-                                self.sendCaption(caption,head:method == "HEAD",id:id)
+                                self.sendCaption(caption,head:method == "HEAD",id:id,key:key)
                             } else if let render = self.captionRenderers[key] {
                                 DispatchQueue.global(qos:.utility).async {
                                     let caption = try? render()
-                                    self.queue.async { self.sendCaption(caption,head:method == "HEAD",id:id) }
+                                    self.queue.async { self.sendCaption(caption,head:method == "HEAD",id:id,key:key) }
                                 }
                             } else {
-                                self.sendCaption(nil,head:method == "HEAD",id:id)
+                                self.sendCaption(nil,head:method == "HEAD",id:id,key:key)
                             }
                         } else {
                             if method=="GET" { self.countMediaGET(received) }
@@ -519,12 +521,15 @@ final class LocalStreamProxy: @unchecked Sendable {
             } catch { self.close(id) }
         }
     }
-    private func sendCaption(_ caption:Data?,head:Bool,id:UUID) {
+    private func sendCaption(_ caption:Data?,head:Bool,id:UUID,key:Int) {
         guard let pair = pairs[id] else { return }
         let status = caption == nil ? "503 Service Unavailable" : "200 OK"
         let header = "HTTP/1.1 \(status)\r\n\(CastWire.localMediaCORS)Content-Type: text/vtt; charset=utf-8\r\nContent-Length: \(caption?.count ?? 0)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         let body = head ? Data() : (caption ?? Data())
-        pair.client.send(content:Data(header.utf8)+body,isComplete:true,completion:.contentProcessed { _ in self.close(id) })
+        pair.client.send(content:Data(header.utf8)+body,isComplete:true,completion:.contentProcessed { error in
+            if error == nil && !head && !body.isEmpty { self.deliveredText.insert(key) }
+            self.close(id)
+        })
     }
     static func responseHeader(_ data: Data, contentType: String = "video/mp4") throws -> (Data,Data)? {
         guard data.count <= 81_920 else { throw LocalStreamError.upstream }

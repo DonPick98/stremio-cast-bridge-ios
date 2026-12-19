@@ -47,6 +47,7 @@ import Foundation
         let reserved=stream.deletingLastPathComponent().appendingPathComponent("subtitle-7.vtt")
         let (_,pending)=try await URLSession.shared.data(from:reserved)
         precondition((pending as? HTTPURLResponse)?.statusCode == 503)
+        precondition(!proxy.deliveredCaption(7))
         var request=URLRequest(url:stream);request.httpMethod="HEAD"
         _ = try await URLSession.shared.data(for:request)
         precondition(proxy.installCaptionsBeforePlayback([3:document]),"HEAD must not consume the producer")
@@ -58,8 +59,13 @@ import Foundation
         precondition(!proxy.installCaptionRenderers([8:{ document }],reservedOnly:true))
         precondition(proxy.installCaptionRenderers([7:{ document }],reservedOnly:true))
         precondition(!proxy.installCaptionRenderers([7:{ Data() }],reservedOnly:true))
+        var head=URLRequest(url:reserved);head.httpMethod="HEAD"
+        _ = try await URLSession.shared.data(for:head)
+        precondition(!proxy.deliveredCaption(7))
         let (late,lateResponse)=try await URLSession.shared.data(from:reserved)
         precondition(late==document && (lateResponse as? HTTPURLResponse)?.statusCode==200)
+        for _ in 0..<20 where !proxy.deliveredCaption(7) {try await Task.sleep(nanoseconds:10_000_000)}
+        precondition(proxy.deliveredCaption(7) && !proxy.deliveredCaption(3))
         proxy.stop()
         precondition(!proxy.installCaptionsBeforePlayback([5:document]))
         print("Local stream tests passed: exact routing, CORS, prepared captions, HEAD, consumed/stopped manifest rejection")
