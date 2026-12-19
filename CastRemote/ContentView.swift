@@ -731,7 +731,7 @@ private struct PlaybackDock: View {
     @EnvironmentObject private var cast: CastController
     @Environment(\.scenePhase) private var phase
     @Environment(\.verticalSizeClass) private var heightClass
-    @State private var scrub = CastControlDrag()
+    @GestureState private var previewFraction: Double? = nil
     let revision: UUID
     let seekStep: Double
     let audio: String?
@@ -770,20 +770,22 @@ private struct PlaybackDock: View {
         .frame(maxWidth: 600).frame(maxWidth: .infinity)
         .background(.regularMaterial)
         .overlay(alignment: .top) { Divider() }
-        .onDisappear { cancelScrub() }
-        .onChange(of: phase) { if $0 != .active { cancelScrub() } }
-        .onChange(of: cast.dashboard.duration > 0) { if !$0 { cancelScrub() } }
+        .onChange(of: previewFraction != nil) { active in
+            if cast.sourceRevision == revision { cast.userSeeking = active && phase == .active }
+        }
+        .onDisappear { if cast.sourceRevision == revision { cast.userSeeking = false } }
+        .onChange(of: phase) { if $0 != .active { cast.userSeeking = false } }
     }
 
     @ViewBuilder private var timeline: some View {
         let state = cast.dashboard
         if state.duration > 0 {
-            let time = min(scrub.value ?? state.position, state.duration)
+            let time = min(max(0,previewFraction.map { $0 * state.duration } ?? state.position),state.duration)
             HStack(spacing: 10) {
                 Text(playbackTime(time)).accessibilityHidden(true)
-                Slider(value: Binding(get: { time }, set: { scrub.change($0, limit: state.duration) }),
-                       in: 0...state.duration, onEditingChanged: editTime)
-                    .frame(minHeight: 44)
+                seekBar(time: time, duration: state.duration)
+                    .frame(height: 44)
+                    .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Posizione di riproduzione")
                     .accessibilityValue("\(playbackTime(time)) di \(playbackTime(state.duration))")
                     .accessibilityIdentifier("playback-timeline")
@@ -801,21 +803,31 @@ private struct PlaybackDock: View {
         }
     }
 
-    private func editTime(_ editing: Bool) {
-        guard current, phase == .active else { cancelScrub(); return }
-        if editing {
-            scrub.begin(revision: revision)
-            cast.userSeeking = true
-        } else if scrub.active {
-            let target = scrub.finish(revision: cast.sourceRevision, limit: cast.dashboard.duration)
-            cast.userSeeking = false
-            if let target { cast.seek(to: target) }
+    private func seekBar(time:Double,duration:Double) -> some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let travel = max(0,width-24)
+            let filled = travel * CGFloat(time/duration)
+            ZStack(alignment:.leading) {
+                Capsule().fill(Color.secondary.opacity(0.35)).frame(width:travel,height:6).offset(x:12)
+                Capsule().fill(CastPalette.accent).frame(width:filled,height:6).offset(x:12)
+                Circle().fill(Color.white).frame(width:24,height:24).shadow(radius:2).offset(x:filled)
+            }
+            .frame(width:width,height:44,alignment:.leading)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance:0,coordinateSpace:.local)
+                .updating($previewFraction) { sample,preview,_ in
+                    preview = PlaybackSeekIntent.fraction(x:Double(sample.location.x),width:Double(width))
+                }
+                .onEnded { sample in
+                    guard current,phase == .active,
+                          let ratio=PlaybackSeekIntent.fraction(x:Double(sample.location.x),width:Double(width)) else{return}
+                    cast.userSeeking=false
+                    let length=cast.dashboard.duration
+                    guard length.isFinite,length>0 else{return}
+                    cast.seek(to:ratio*length)
+                })
         }
-    }
-    private func cancelScrub() {
-        guard scrub.active else { return }
-        scrub = CastControlDrag()
-        cast.userSeeking = false
     }
 
     private func skip(forward: Bool) {

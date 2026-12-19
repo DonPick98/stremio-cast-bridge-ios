@@ -211,7 +211,7 @@ import Network
                 }
                 self.capturePosition();self.resetPlayback();self.clearSubtitleChoices()
                 self.sourceResume=nil;self.handoff=next;self.providerSources=found;self.sources=ranked;self.selectedSource=nil;self.prepared=nil
-                self.sourceRevision=UUID();self.position=0;self.duration=0;self.hasLoaded=false;self.busy=false
+                self.userSeeking=false;self.sourceRevision=UUID();self.position=0;self.duration=0;self.hasLoaded=false;self.busy=false
                 if useMatch,let matching {
                     if automatic {
                         let candidates=self.sources.filter{$0.behaviorHints?.bingeGroup==family}
@@ -1452,7 +1452,7 @@ import Network
                 if observed > 0, now.timeIntervalSince(lastPositionSave) >= 10 {
                     persistPosition(observed,now:now)
                 }
-                if !userSeeking { position = observed }
+                position = observed
             }
             let reported = status.mediaInformation?.streamDuration ?? 0
             let known = prepared?.duration ?? UserDefaults.standard.double(forKey:"cast.session.duration")
@@ -3881,6 +3881,7 @@ import Network
         }
     }
     func seek(to value: Double) {
+        userSeeking=false
         lockScreen.refreshNextUpdate()
         PlaybackDiagnostics.record(.seek,["target":PlaybackDiagnostics.number(value),"position":PlaybackDiagnostics.number(position)])
         guard !backgroundServiceStopped,hasLoaded || loadPending || loading || seekRebuildPending, value.isFinite else { return }
@@ -4372,6 +4373,7 @@ import Network
         if !preserveAutoplay{episodeAutoplay=nil}
         work?.cancel();work=nil;busy=false
         episodeRequest=UUID();episodeBusy=false
+        userSeeking=false
         sourceRevision = UUID()
         stopCaptionDelivery()
         independentCaptions.clearSource();loadedAudioKey="";loadedSourceInput=nil

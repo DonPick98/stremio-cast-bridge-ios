@@ -40,3 +40,10 @@ precondition(!sample(17,611.360,true))
 precondition(!sample(20,614.360,true))
 precondition(!sample(40,614.360,true,false))
 precondition(!sample(41,614.360,true))
+
+for (x,expected) in [(-10.0,0.0),(12,0),(62,0.25),(112,0.5),(212,1),(250,1)] {
+    precondition(PlaybackSeekIntent.fraction(x:x,width:224)==expected)
+}
+precondition(PlaybackSeekIntent.fraction(x:.nan,width:224)==nil)
+precondition(PlaybackSeekIntent.fraction(x:10,width:24)==nil)
+precondition(PlaybackSeekIntent.fraction(x:112,width:224)! * 5908.792 == 2954.396)
