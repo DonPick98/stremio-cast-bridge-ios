@@ -196,6 +196,10 @@ struct CaptionBurnDocument {
         if softwareVideo {
             if softwareAudioEncoder=="vorbis" {args += ["-strict","-2"]}
             args += ["-c:a",softwareAudioEncoder ?? "vorbis","-b:a","192k","-ac","2"]
+        } else if let anchor = packetResume, let filter = anchor.resumeAudioFilter {
+            // Discard preroll while preserving the same demuxer shift as video.
+            args += ["-af",filter,"-c:a","aac","-b:a","192k","-ac","2"]
+            PlaybackDiagnostics.record(.seek,["phase":"audio_trim","offset":PlaybackDiagnostics.number(anchor.offset)])
         } else if copyAudio {args += ["-c:a","copy"]}
         else {args += ["-c:a","aac","-b:a","192k","-ac","2"]}
         args += ["-max_muxing_queue_size","2048","-avoid_negative_ts","make_zero"]

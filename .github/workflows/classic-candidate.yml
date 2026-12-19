@@ -23,17 +23,21 @@ jobs:
             cat Tests/Classic/seek.swift >> "$RUNNER_TEMP/main.swift"
             swift "$RUNNER_TEMP/main.swift"
           fi
+          echo 'import Foundation' > "$RUNNER_TEMP/audio.swift"
+          sed -n '/^struct PacketCopyResume {/,/^}/p' Sources/CaptionModel.swift >> "$RUNNER_TEMP/audio.swift"
+          cat Tests/Classic/resumeAudio.swift >> "$RUNNER_TEMP/audio.swift"
+          swift "$RUNNER_TEMP/audio.swift"
           pod install --silent
           xcodebuild -quiet -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/out" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build
           mkdir Payload
           ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
           for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
-            test "$(plutil -extract CFBundleVersion raw "$p")" = 110
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 111
           done
-          zip -qry CastBridge-110-unsigned.ipa Payload
-          unzip -tq CastBridge-110-unsigned.ipa
+          zip -qry CastBridge-111-unsigned.ipa Payload
+          unzip -tq CastBridge-111-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Classic-110
-          path: CastBridge-110-unsigned.ipa
+          name: Classic-111
+          path: CastBridge-111-unsigned.ipa
           retention-days: 7

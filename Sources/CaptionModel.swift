@@ -265,6 +265,12 @@ struct CaptionCatalog {
 /// A packet-copy stream must begin on a decodable source frame. Its timeline
 /// and text tracks belong to that frame, not to the requested point in a GOP.
 struct PacketCopyResume {
+    var resumeAudioFilter:String? {
+        guard offset > 0 else {return nil}
+        // Input -ss subtracts absoluteSeek from both tracks. Keep their shared clock.
+        let boundary = String(format:"%.6f",locale:Locale(identifier:"en_US_POSIX"),-timestampCorrection)
+        return "atrim=start=\(boundary)"
+    }
     let offset:Double
     let origin:Double
     let absoluteSeek:Double
