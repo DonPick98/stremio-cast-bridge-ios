@@ -19,6 +19,7 @@ enum EmbeddedMediaError: LocalizedError {
 
 @MainActor final class EmbeddedMediaEngine: NSObject, VLCMediaPlayerDelegate {
 #if CAST_ENGINE_TESTING
+    var testingIntra:String?
     var testingSoftwareDecoder=false
     var testingFineEncoderClock=false
 #endif
@@ -271,13 +272,18 @@ enum EmbeddedMediaError: LocalizedError {
         // Cast-incompatible audio (e.g. EAC3) still needs output conversion, but
         // does not itself require packet-copy normalization before decoding.
         // Codecs that explicitly require repair (e.g. TrueHD) retain that path.
-        let originalOverlay = subtitleID != nil && !normalizeOverlayInput && !plainTextSubtitle && !repairAudio && (copyAudio || ["eac3","ec-3"].contains(audioCodec.lowercased()))
+        var originalOverlay = subtitleID != nil && !normalizeOverlayInput && !plainTextSubtitle && !repairAudio && (copyAudio || ["eac3","ec-3"].contains(audioCodec.lowercased()))
+        var exactOverlay=false
+#if CAST_ENGINE_TESTING
+        exactOverlay=testingIntra != nil && selfTest && input.isFileURL && subtitleID != nil && offset>0
+        if exactOverlay {originalOverlay=false}
+#endif
         let repairInput = !originalOverlay && (repairAudio || offset > 0 || subtitleID != nil)
         usesNormalizedOverlayInput = repairInput && subtitleID != nil
         PlaybackDiagnostics.record(.producer,["phase":"input","kind":repairInput ? "normalized" : "original","audio":String(audioIndex),"subtitle":subtitleIndex.map{String($0)} ?? "none"])
         if repairInput {
             let requested=offset
-            let anchorSeek=usesNormalizedOverlayInput && !bitmapSubtitle && captions.isEmpty && requested>0
+            let anchorSeek = !exactOverlay && usesNormalizedOverlayInput && !bitmapSubtitle && captions.isEmpty && requested>0
             if anchorSeek {
                 do {offset=try await CaptionExtractor.overlaySeekAnchor(input:input,position:requested,sourceStartTime:resolvedCaption?.sourceStartTime)}
                 catch is CancellationError {throw CancellationError()}
@@ -285,6 +291,9 @@ enum EmbeddedMediaError: LocalizedError {
                 PlaybackDiagnostics.record(.seek,["phase":"caption_keyframe","target":PlaybackDiagnostics.number(requested),"offset":PlaybackDiagnostics.number(offset)])
             }
             let repair = AudioRepairPipe(); audioRepair = repair
+ #if CAST_ENGINE_TESTING
+            if exactOverlay {repair.testingIntra=testingIntra}
+ #endif
             producerInput = try await repair.start(input:input,position:requested,audioIndex:audioIndex,subtitleIndex:resolvedCaption?.ordinal ?? subtitleIndex,plainTextSubtitle:plainTextSubtitle,preserveSeekPreroll:anchorSeek)
         }
         let media:VLCMedia

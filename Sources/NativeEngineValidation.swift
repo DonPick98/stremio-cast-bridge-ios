@@ -335,8 +335,11 @@ import ObjectiveC
     private static func seekTrials(documents:URL) async {
         let input=documents.appendingPathComponent("CodecSamples/caption-hevc-eac3.mkv")
         var rows:[[String:Any]]=[]
-        for (name,software,clock) in [("baseline",false,false),("software",true,false),("clock",false,true),("software-clock",true,true)] {
+        for encoder in ["ffv1","rawvideo"] {
+        for (variant,software,clock) in [("baseline",false,false),("software",true,false),("clock",false,true),("software-clock",true,true)] {
             let engine=EmbeddedMediaEngine()
+            let name=encoder+"-"+variant
+            engine.testingIntra=encoder
             engine.testingSoftwareDecoder=software;engine.testingFineEncoderClock=clock
             var row:[String:Any]=["name":name,"softwareDecoder":software,"fineClock":clock]
             do {
@@ -353,6 +356,7 @@ import ObjectiveC
             if let data=try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) {
                 try? data.write(to:documents.appendingPathComponent("seek-trials.json"),options:.atomic)
             }
+        }
         }
         let pipe=AudioRepairPipe()
         let output=documents.appendingPathComponent("seek-trial-libass.mp4")

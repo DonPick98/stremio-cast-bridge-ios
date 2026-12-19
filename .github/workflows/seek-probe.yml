@@ -20,7 +20,7 @@ jobs:
         env:
           LANG: en_US.UTF-8
           CAST_ENGINE_ASS_TEST: "1"
-        run: pod install --repo-update
+        run: pod install
       - name: Prepare controlled source
         run: |
           command -v ffmpeg || brew install ffmpeg
@@ -41,8 +41,8 @@ jobs:
           collect() { find "$data/Documents" -maxdepth 1 -type f -exec cp '{}' seek-evidence/ \; || true; }
           trap collect EXIT
           SIMCTL_CHILD_CAST_ENGINE_SELFTEST=1 SIMCTL_CHILD_CAST_ENGINE_SEEKTEST=1 xcrun simctl launch --stdout="$data/Documents/stdio.log" --stderr="$data/Documents/stdio-error.log" "$device" app.example.castbridge
-          for i in $(seq 1 300); do
-            if test -f "$data/Documents/seek-trials.json" && node -e 'process.exit(require(process.argv[1]).trials.length===5?0:1)' "$data/Documents/seek-trials.json"; then
+          for i in $(seq 1 480); do
+            if test -f "$data/Documents/seek-trials.json" && node -e 'process.exit(require(process.argv[1]).trials.length===9?0:1)' "$data/Documents/seek-trials.json"; then
               collect
               node Tests/verify-seek-trials.mjs seek-evidence
               exit 0

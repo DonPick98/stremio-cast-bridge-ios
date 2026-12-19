@@ -54,6 +54,7 @@ struct CaptionBurnDocument {
     private(set) var exitCode:Int64?
 #if CAST_ENGINE_TESTING
     private(set) var testingStopCompleted = true
+    var testingIntra:String?
     var testingOutput: URL?
     var testingRenderDirectory:URL? {renderDirectory}
     var testingASSInput:URL?
@@ -198,7 +199,18 @@ struct CaptionBurnDocument {
             if needsScale {args += ["-vf",scale]}
             if let rate=video.conversionFrameRate {args += ["-r",String(rate)]}
         } else {
+#if CAST_ENGINE_TESTING
+            if let encoder=testingIntra {
+                guard input.isFileURL,outputFD==nil,subtitleIndex != nil,
+                      ["ffv1","rawvideo"].contains(encoder) else{throw EmbeddedMediaError.encoder}
+                args += ["-c:v",encoder,"-pix_fmt","yuv420p","-fps_mode","passthrough","-threads","3"]
+                if encoder=="ffv1" {args += ["-level","3","-g","1","-slices","4"]}
+            } else {
+                args += ["-c:v","copy"]
+            }
+#else
             args += ["-c:v","copy"]
+#endif
             if copyHEVC { args += ["-tag:v","hvc1"] }
         }
         if softwareVideo {
