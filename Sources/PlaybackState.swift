@@ -421,7 +421,7 @@ struct PlaybackProgressMonitor {
     private var unanswered=0
     private(set) var shouldProbe=false
     private(set) var stable = false
-    mutating func observe(position:Double, now:Date, expectedToAdvance:Bool, fresh:Bool=true,afterRemoteSeek:Bool=false) -> Bool {
+    mutating func observe(position:Double, now:Date, expectedToAdvance:Bool, fresh:Bool=true,afterRemoteSeek:Bool=false,localStartupBuffer:Bool=false) -> Bool {
         shouldProbe=false
         guard expectedToAdvance, position.isFinite, position >= 0 else { reset(); return false }
         let freshGap=lastFresh.map{now.timeIntervalSince($0)}
@@ -448,8 +448,9 @@ struct PlaybackProgressMonitor {
         // timer reading that same raw timestamp 20 times isn't a stalled TV.
         // Require two recent independent observations. A lone late callback
         // (e.g. on wake) must not reload the movie either.
-        if fresh,elapsed >= (afterRemoteSeek ? 12 : 20),let gap=freshGap,(0.2...8).contains(gap) {return true}
-        if !fresh,elapsed >= (afterRemoteSeek ? 7 : 15),unanswered<2,
+        let threshold:TimeInterval = localStartupBuffer ? 10 : (afterRemoteSeek ? 12 : 20)
+        if fresh,elapsed >= threshold,let gap=freshGap,(0.2...8).contains(gap) {return true}
+        if !fresh,elapsed >= threshold-5,unanswered<2,
            lastFresh.map({now.timeIntervalSince($0)>=4}) ?? true,
            lastProbe.map({now.timeIntervalSince($0)>=5}) ?? true {
             shouldProbe=true;lastProbe=now;unanswered+=1

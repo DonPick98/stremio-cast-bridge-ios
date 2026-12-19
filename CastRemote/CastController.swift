@@ -270,6 +270,46 @@ import Network
     private var subtitleSearchTask:Task<Void,Never>?
     private var subtitlePickTask:Task<Void,Never>?
     private var subtitleChoices = PlaybackRequestState()
+    private var menuCaptionTask:Task<Void,Never>?
+    private var menuCaptionKey:String?
+    private var menuCaptionToken=UUID()
+    private func cancelMenuCaption() {
+        menuCaptionToken=UUID()
+        menuCaptionTask?.cancel()
+        menuCaptionTask=nil
+        menuCaptionKey=nil
+    }
+    // Warm at most one preferred text track. Never select it, start a full
+    // scan, or change transport while the picker is open.
+    func prepareSubtitleMenu() {
+        guard let media=prepared,hasLoaded,ownsCurrentMedia,!loadPending,!checkingStream,
+              nativeEngine?.acceptsLiveText==true,embeddedCaptionTask==nil,
+              !subtitleDownloadBusy,!userSeeking,!trackChangePending else{return}
+        let key=PlaybackPreferences.subtitle(media.subtitles,external:false,handoff:handoff?.subtitleLanguage)
+        guard RemoteTextStartup.indexCandidate(media,key:key),
+              let ordinal=media.subtitles.firstIndex(where:{$0.key==key}),
+              key != extractedCaptionKey else{return}
+        let track=media.subtitles[ordinal]
+        guard SubtitleAutoSync.usableLabel(track.label),CastQualityPolicy.languageID(track.language) != nil else{return}
+        let cache=CaptionDocumentCache.startupKey(input:media.directURL,downloadID:media.downloadID,ordinal:ordinal,track:track)
+        guard menuCaptionKey != cache,completeCaptionCache.get(cache)==nil,
+              completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:key))==nil else{return}
+        cancelMenuCaption()
+        let token=menuCaptionToken,source=sourceRequests.generation,start=Date()
+        menuCaptionKey=cache
+        menuCaptionTask=Task { [weak self] in
+            defer {if let self,self.menuCaptionToken==token {self.menuCaptionKey=nil;self.menuCaptionTask=nil}}
+            do {
+                let text=try await CaptionExtractor.indexedStartupDocument(input:media.directURL,ordinal:ordinal,track:track)
+                guard let self,!Task.isCancelled,self.menuCaptionToken==token,self.sourceRequests.accepts(source),
+                      self.prepared?.directURL==media.directURL else{return}
+                self.completeCaptionCache.put(text,key:cache)
+                PlaybackDiagnostics.record(.tracks,["phase":"menu_caption_ready","subtitle":key,"seconds":PlaybackDiagnostics.number(Date().timeIntervalSince(start))])
+            } catch {
+                if !Task.isCancelled {PlaybackDiagnostics.record(.tracks,["phase":"menu_caption_miss","subtitle":key])}
+            }
+        }
+    }
     private var embeddedCaptionTask:Task<Void,Never>?
     private let independentCaptions=IndependentCaptions()
     private var loadedAudioKey=""
@@ -1500,7 +1540,11 @@ import Network
                 commandContinuation == nil && subtitleRequest == nil && !backgroundServiceStopped
             if (localProcessing || watchRemote),!loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil {
                 let expected=playWhenReady && (status.playerState == .playing || status.playerState == .buffering)
-                if progress.observe(position:reportedTime,now:Date(),expectedToAdvance:expected,fresh:freshClock,afterRemoteSeek:watchRemote) {
+                let localStart = localProcessing && status.playerState == .buffering && (0.0...1.0).contains(status.streamPosition)
+                    && hasLoaded && !rejoinStatus.pending && !trackChangePending && !userSeeking
+                    && commandContinuation == nil && subtitleRequest == nil && !backgroundServiceStopped
+                    && UIApplication.shared.applicationState == .active
+                if progress.observe(position:reportedTime,now:Date(),expectedToAdvance:expected,fresh:freshClock,afterRemoteSeek:watchRemote,localStartupBuffer:localStart) {
                     if watchRemote {
                         remoteSeekWatch=nil
                         lastConfirmedPosition=reportedTime
@@ -1666,6 +1710,7 @@ import Network
         } catch { busy = false; message = (error as? BridgeError)?.localizedDescription ?? "Collegamento non valido." }
     }
     private func beginSources(_ data: BridgeHandoff) {
+        cancelMenuCaption()
         refreshEpisodes()
         work?.cancel()
         sourceRequests.invalidate()
@@ -3899,6 +3944,12 @@ import Network
             let text:String
             let cacheKey=indexOnly ? CaptionDocumentCache.startupKey(input:prepared.directURL,downloadID:prepared.downloadID,ordinal:ordinal,track:track)
                                    : CaptionDocumentCache.key(input:prepared.directURL,track:selected)
+            if indexOnly,menuCaptionKey==cacheKey,let warming=menuCaptionTask {
+                await warming.value
+                try Task.checkCancellation()
+                try validateSource(token)
+                guard subtitleChoices.accepts(choice),selectedSubtitle==selected else{throw CancellationError()}
+            }
             if let cached=completeCaptionCache.get(cacheKey){
                 text=cached
                 PlaybackDiagnostics.record(.tracks,["phase":"full_caption_cache","subtitle":selected])
@@ -4097,6 +4148,7 @@ import Network
         localProcessing = false; CastActivityCommands.usesLocalStream = false
     }
     private func stopCaptionDelivery(){
+        cancelMenuCaption()
         // A delayed RD response, picker download or debounce must not issue
         // another LOAD after Stop, completion or a handoff to other media.
         cancelRemotePreparation()

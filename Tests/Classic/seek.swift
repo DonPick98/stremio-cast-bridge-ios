@@ -75,3 +75,21 @@ retrySlots.retire(82001)
 precondition(retrySlots.next==82002 && retrySlots.lookup(failedTrack)==nil)
 retrySlots.commit(failedTrack,id:82002)
 precondition(retrySlots.lookup(failedTrack)==82002)
+
+for offset in [0.327,0.381,0.399] {
+    var startup=PlaybackProgressMonitor()
+    func tick(_ sec:Double,_ fresh:Bool,_ active:Bool=true,_ delta:Double=0)->Bool {
+        startup.observe(position:2220+offset+delta,now:Date(timeIntervalSince1970:sec),
+                        expectedToAdvance:active,fresh:fresh,localStartupBuffer:true)
+    }
+    precondition(!tick(0,true))
+    precondition(!tick(5,false) && startup.shouldProbe)
+    precondition(!tick(5.1,true))
+    precondition(!tick(10.2,false) && startup.shouldProbe)
+    precondition(tick(10.3,true))
+    startup.reset()
+    precondition(!tick(0,true) && !tick(11,false) && !tick(11.1,true))
+    precondition(!tick(12,true,true,0.5))
+    precondition(!tick(25,true,false))
+    precondition(!tick(26,true))
+}

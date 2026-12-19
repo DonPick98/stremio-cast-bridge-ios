@@ -126,6 +126,7 @@ struct ContentView: View {
                     guard cast.sourceRevision == snapshot.sourceRevision else { return }
                     pendingTrackAction=action
                 }).equatable()
+                .onAppear { if !snapshot.audio && cast.sourceRevision==snapshot.sourceRevision { cast.prepareSubtitleMenu() } }
             }
             .onChange(of:cast.sourceRevision) { _ in
                 sourcePicker = nil; stopRevision = nil
@@ -1107,6 +1108,7 @@ private struct TrackOptionsView: View {
                     guard cast.sourceRevision == snapshot.sourceRevision else { return }
                     if snapshot.audio { cast.selectAudio(key) } else { cast.selectSubtitle(key) }
                 }).equatable()
+                .onAppear { if !snapshot.audio && cast.sourceRevision==snapshot.sourceRevision { cast.prepareSubtitleMenu() } }
             }
             .onChange(of:cast.sourceRevision) { _ in trackPicker=nil;showAppearance = false; showOnline = false; showSync = false; dismiss() }
     }
