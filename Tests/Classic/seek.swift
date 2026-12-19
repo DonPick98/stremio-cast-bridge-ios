@@ -54,3 +54,16 @@ for mask in 0..<128 {
         extracting:mask & 32 != 0,available:mask & 64 != 0)
     precondition(retry == (mask == 7))
 }
+
+var slots=LiveTextSlots()
+precondition(slots.next==nil)
+slots.reserve()
+for i in 0..<8 {
+    let identity=LiveTextSlots.Identity(key:"vlc_2",delay:Double(i),scale:1)
+    let id=slots.next!
+    slots.commit(identity,id:id)
+    precondition(slots.lookup(identity)==82001+i)
+    precondition(slots.lookup(.init(key:"vlc_3",delay:Double(i),scale:1))==nil)
+}
+precondition(slots.next==nil)
+precondition(LiveTextSlots().lookup(.init(key:"vlc_2",delay:0,scale:1))==nil)

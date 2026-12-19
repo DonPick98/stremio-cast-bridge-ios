@@ -646,3 +646,17 @@ enum CaptionHLSRetry {
         failed && sameSource && embedded && !separate && !overlay && !extracting && !available
     }
 }
+
+struct LiveTextSlots {
+    struct Identity:Hashable { let key:String; let delay:Double; let scale:Double }
+    static let pool=Set(82001...82008)
+    private(set) var ids=Set<Int>()
+    private var bindings=[Identity:Int]()
+    mutating func reserve(){ids=Self.pool}
+    var next:Int? {ids.subtracting(bindings.values).min()}
+    func lookup(_ key:Identity)->Int? {bindings[key]}
+    mutating func commit(_ key:Identity,id:Int) {
+        guard next==id,bindings[key]==nil else{return}
+        bindings[key]=id
+    }
+}

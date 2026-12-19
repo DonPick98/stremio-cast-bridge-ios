@@ -394,6 +394,25 @@ enum EmbeddedMediaError: LocalizedError {
         }
         stop(); throw EmbeddedMediaError.timeout
     }
+    private var liveText = LiveTextSlots()
+    func reserveLiveText() {
+        guard running,!failed,let url=streamURL,liveText.ids.isEmpty,
+              proxy?.reserveCaptions(LiveTextSlots.pool) == true else{return}
+        liveText.reserve()
+        publishCaptionURLs(liveText.ids,at:url)
+    }
+    var acceptsLiveText:Bool { !liveText.ids.isEmpty }
+    func liveTextID(key:String,text:String,delay:Double,scale:Double) -> Int? {
+        guard running,!failed,let proxy else{return nil}
+        let base=offset
+        let identity=LiveTextSlots.Identity(key:key,delay:delay,scale:scale)
+        if let existing=liveText.lookup(identity){return existing}
+        guard let id=liveText.next else{return nil}
+        let renderer:@Sendable () throws -> Data = { try WebVTTTimeline.rebased(text,offset:base,delay:delay,timeScale:scale) }
+        guard proxy.installCaptionRenderers([id:renderer],reservedOnly:true) else{return nil}
+        liveText.commit(identity,id:id)
+        return id
+    }
     private var readyCaptions = Set<Int>()
 
     func attachCaptionsBeforeLoad(_ captions:[Int:String],delay:Double,timeScale:Double?=nil) throws -> Bool {

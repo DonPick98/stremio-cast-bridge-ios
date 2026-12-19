@@ -1932,7 +1932,16 @@ import Network
             return
         }
         // Prefer a separate text document or a packet-copy HLS rendition.
-        let hlsTrack = progressiveCaptionTrack(in:prepared)
+        let indexedLocal = forceLocalPlayback && selectedEmbeddedText && !overlayText &&
+            RemoteTextStartup.indexCandidate(prepared,key:selectedSubtitle) &&
+            (prepared.video.map(receiverProfile.canCopy) ?? false) && startupRetry != .manualScan
+        let hlsTrack = indexedLocal ? nil : progressiveCaptionTrack(in:prepared)
+        if indexedLocal,!hasLoaded,!captionIsIndependent,embeddedCaptionTask==nil,
+           startupRetry == nil || startupRetry == .bounded {
+            cancelStartupText()
+            startupIssue=nil
+            attemptedEmbeddedCaptions.remove(selectedSubtitle)
+        }
 
         capturePosition()
         let requested = timeline.consumeQueued() ?? requestedPosition
@@ -2291,6 +2300,10 @@ import Network
                         }
                         self.lastGoodPosition = engine.offset; self.position = engine.offset
                         self.checkingStream = false; self.loading = false
+                        if mode == .copy,!separateCaption,burnedSubtitle=="none",
+                           prepared.subtitles.contains(where:{RemoteTextStartup.indexCandidate(prepared,key:$0.key)}) {
+                            engine.reserveLiveText()
+                        }
                         self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady,bufferedASS:preparedASS)
                         return
                     } catch {
@@ -2495,6 +2508,12 @@ import Network
             for (id,url) in captions.sorted(by:{$0.key < $1.key}) {
                 if let bufferedASS,id==bufferedASS.id,url==bufferedASS.url {
                     textTracks.append(bufferedASS.track);registeredCaptions[id]=bufferedASS.url
+                    continue
+                }
+                if LiveTextSlots.pool.contains(id) {
+                    if let track=GCKMediaTrack(identifier:id,contentIdentifier:url.absoluteString,contentType:"text/vtt",type:.text,textSubtype:.subtitles,name:"Cast Bridge · (id-82000)",languageCode:"und",customData:nil) {
+                        textTracks.append(track);registeredCaptions[id]=url
+                    }
                     continue
                 }
                 let kind = SubtitleWindow.kind(id)
@@ -3478,6 +3497,13 @@ import Network
               let engine = nativeEngine, engine.running else { return false }
         let ids:[NSNumber]
         if selectedSubtitle == "none" { ids = [] }
+        else if selectedSubtitle == "embedded",engine.acceptsLiveText,
+                selection.captionIdentity != subtitleIdentity,
+                let text=extractedCaptionText,!extractedCaptionKey.isEmpty,
+                let id=engine.liveTextID(key:extractedCaptionKey,text:text,delay:delay,scale:subtitleTimeScale) {
+            ids=[NSNumber(value:id)]
+            PlaybackDiagnostics.record(.tracks,["phase":"embedded_live_switch","subtitle":extractedCaptionKey,"code":String(id)])
+        }
         else {
             guard selection.captionIdentity == subtitleIdentity else { return false }
             let kind = selectedSubtitle == "embedded" ? 2 : selectedSubtitle == "external" ? 1 : nil
@@ -3499,7 +3525,16 @@ import Network
     }
     func selectSubtitle(_ key:String) {
         let selected = key == extractedCaptionKey && extractedCaptionText != nil ? "embedded" : key
-        guard selected != selectedSubtitle else { return }
+        if selected == selectedSubtitle {
+            // A failed automatic selection can remain highlighted without a
+            // registered receiver track. An explicit tap retries that choice.
+            guard selectedEmbeddedText, nativeEngine?.acceptsLiveText==true,
+                  hasLoaded,ownsCurrentMedia,embeddedCaptionTask==nil,
+                  !subtitleDownloadBusy,subtitleRequest==nil else{return}
+            attemptedEmbeddedCaptions.remove(key)
+            tracksChanged(audio:false)
+            return
+        }
         selectedSubtitle = selected
         subtitlePlaybackWarning = nil
         attemptedEmbeddedCaptions.remove(key)
@@ -3563,7 +3598,8 @@ import Network
         }
         trackApplyTask?.cancel()
         trackApplyTask = Task {
-            if !remoteConverted {try? await Task.sleep(nanoseconds:400_000_000)}
+            if !audio && nativeEngine?.acceptsLiveText == true && (selectedEmbeddedText || selectedSubtitle=="embedded") { await Task.yield() }
+            else if !remoteConverted {try? await Task.sleep(nanoseconds:400_000_000)}
             else if audio {try? await Task.sleep(nanoseconds:120_000_000)}
             guard !Task.isCancelled else { return }
             trackApplyTask = nil
@@ -3603,6 +3639,12 @@ import Network
             syncIndependentCaptions(); return
         }
         if !captionIsIndependent, selectedEmbeddedText {
+            if let media=prepared,nativeEngine?.acceptsLiveText==true,
+               RemoteTextStartup.indexCandidate(media,key:selectedSubtitle) {
+                let cached=completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:selectedSubtitle)) != nil
+                beginEmbeddedTextPreparation(indexOnly:!cached,manualFallback:!cached)
+                return
+            }
             if usesStreamingTextOverlay || prepared.map({progressiveCaptionTrack(in:$0) != nil}) == true {load(preservePosition:true)}
             else {beginEmbeddedTextPreparation()}
             return
@@ -3777,13 +3819,18 @@ import Network
         }
         beginEmbeddedTextPreparation(indexOnly:firstLoad)
     }
-    private func beginEmbeddedTextPreparation(indexOnly:Bool=false){
+    private func beginEmbeddedTextPreparation(indexOnly:Bool=false,manualFallback:Bool=false){
         guard selectedEmbeddedText else{return}
         embeddedCaptionTask?.cancel();attemptedEmbeddedCaptions.insert(selectedSubtitle)
         let source=sourceRequests.generation,choice=subtitleChoices.generation
         embeddedCaptionTask=Task{
             guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice) else{return}
             await extractSelectedTextTrack(indexOnly:indexOnly)
+            if manualFallback,!Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice),
+               selectedEmbeddedText,extractedCaptionKey != selectedSubtitle,startupRetry == .manualScan {
+                startupIssue=nil
+                await extractSelectedTextTrack(indexOnly:false)
+            }
             guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice) else{return}
             embeddedCaptionTask=nil
             flushQueuedSeek()
@@ -3797,6 +3844,7 @@ import Network
               hasLoaded,!loadPending,!checkingStream,ownsCurrentMedia,
               timeline.target == nil,timeline.queuedTarget == nil,subtitleRequest == nil else { return }
         promoteReadyEmbeddedText()
+        if nativeEngine?.acceptsLiveText==true,applyLoadedSubtitleTrack(){return}
         load(preservePosition:true)
     }
     private func captionCatalog(for input:URL,sourceToken:UUID) async throws -> CaptionCatalog {
