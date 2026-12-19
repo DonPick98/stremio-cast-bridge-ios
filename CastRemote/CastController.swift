@@ -530,6 +530,15 @@ import Network
                   self.hasLoaded,self.ownsCurrentMedia,self.subtitleIdentity==identity,
                   self.loadedDirectCaptionURLs[id]==url,self.activeTextID==id,!self.remotePreparing,!self.trackChangePending else{return}
             PlaybackDiagnostics.record(.tracks,["phase":"remote_caption_get","result":requested ? "yes":"no"])
+            if requested,let status=self.client?.mediaStatus,status.mediaSessionID==self.loadedMediaSessionID,
+               let ids=status.activeTrackIDs,!ids.contains(where:{$0.intValue==id}),
+               self.subtitleRequest==nil,!self.loadPending,!self.checkingStream,!self.rejoinStatus.pending {
+                self.activeTextID=nil
+                self.subtitleSwitchFailed=true
+                self.subtitleIssue="La TV ha ricevuto i sottotitoli ma non ha attivato la traccia. Riprova senza interrompere il video."
+                self.subtitlePlaybackWarning=self.subtitleIssue
+                return
+            }
             if !requested {
                 if fast {self.fastTextDisabled=true}
                 self.remoteCaptionError=true
@@ -3399,6 +3408,11 @@ import Network
     var supportsOriginalSubtitleStyle:Bool{independentCaptions.enabled}
     var preservesOriginalSubtitleStyle:Bool{ReceiverConfiguration.preserveASS}
     func setOriginalSubtitleStyle(_ value:Bool){UserDefaults.standard.set(value,forKey:"cast.subtitle.originalASS");applySubtitleAppearance()}
+    private func receiverAllowsCachedText(_ id:Int?)->Bool {
+        guard let id,let status=client?.mediaStatus,status.mediaSessionID==loadedMediaSessionID,
+              let ids=status.activeTrackIDs else{return true}
+        return ids.contains(where:{$0.intValue==id})
+    }
     /// Only edit registered receiver tracks. Do not pause the producer, replace
     /// its URL, issue LOAD or touch the timeline for a text caption toggle.
     private func applyLoadedSubtitleTrack(delayOverride:Double? = nil) -> Bool {
@@ -3420,7 +3434,7 @@ import Network
                       loadedDirectCaptionURLs[id]==standardCaptions.urls[id] else{return false}
                 ids=[NSNumber(value:id)]
             }
-            if loadedSubtitle==selectedSubtitle && lastAppliedSubtitleDelay==delay && lastAppliedSubtitleScale==subtitleTimeScale && activeTextID==ids.first?.intValue{return true}
+            if loadedSubtitle==selectedSubtitle && lastAppliedSubtitleDelay==delay && lastAppliedSubtitleScale==subtitleTimeScale && activeTextID==ids.first?.intValue,receiverAllowsCachedText(activeTextID){return true}
             pendingTextID=ids.first?.intValue
             let request=client.setActiveTrackIDs(ids);subtitleRequest=request;request.delegate=self
             pendingSubtitle=selectedSubtitle;pendingSubtitleDelay=delay
@@ -3443,7 +3457,7 @@ import Network
         // Auto Sync verifies an override before committing it to the UI.
         // Comparing against the old UI delay would silently skip this edit.
         if loadedSubtitle == selectedSubtitle && lastAppliedSubtitleDelay == delay &&
-           lastAppliedSubtitleScale == subtitleTimeScale && activeTextID == ids.first?.intValue { return true }
+           lastAppliedSubtitleScale == subtitleTimeScale && activeTextID == ids.first?.intValue,receiverAllowsCachedText(activeTextID) { return true }
         pendingTextID=ids.first?.intValue
         let request = client.setActiveTrackIDs(ids)
         subtitleRequest = request; request.delegate = self
@@ -4197,7 +4211,7 @@ import Network
             }
             self.updateActivity(status:playing ? "In riproduzione" : "In pausa",fromDirectControl:true)
         }
-        guard sourceRequests.accepts(sourceToken) else { return false }
+        guard sourceRequests.accepts(sourceToken),streamRequests.accepts(streamToken) else { return false }
         if success && command == "stop" {
             if let positionKey,let saved=UserDefaults.standard.object(forKey:positionKey) as? NSNumber {
                 lastGoodPosition=saved.doubleValue;lastConfirmedPosition=lastGoodPosition
