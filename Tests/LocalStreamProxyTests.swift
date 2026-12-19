@@ -59,8 +59,8 @@ import Foundation
         precondition(!proxy.installCaptionRenderers([8:{ document }],reservedOnly:true))
         precondition(proxy.installCaptionRenderers([7:{ document }],reservedOnly:true))
         precondition(!proxy.installCaptionRenderers([7:{ Data() }],reservedOnly:true))
-        var head=URLRequest(url:reserved);head.httpMethod="HEAD"
-        _ = try await URLSession.shared.data(for:head)
+        var reservedHead=URLRequest(url:reserved);reservedHead.httpMethod="HEAD"
+        _ = try await URLSession.shared.data(for:reservedHead)
         precondition(!proxy.deliveredCaption(7))
         let (late,lateResponse)=try await URLSession.shared.data(from:reserved)
         precondition(late==document && (lateResponse as? HTTPURLResponse)?.statusCode==200)
