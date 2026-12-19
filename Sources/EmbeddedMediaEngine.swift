@@ -145,7 +145,7 @@ enum EmbeddedMediaError: LocalizedError {
         return RDPreparedMedia.native(audio:audio,subtitles:readTracks(VLCMediaTracksInformationTypeText),defaultAudio:selected.key,url:url,contentType:type,direct:direct,videoConversion:format.requiresConversion,description:"\(codec(video).uppercased()) · \(format.label)",duration:duration,video:format)
     }
 
-    static func outputChain(videoMode:VideoMode,copyAudio:Bool = false,burn:Bool = false,video:VideoFormat? = nil,access:String,target:String,fineEncoderClock:Bool=false) -> String {
+    static func outputChain(videoMode:VideoMode,copyAudio:Bool = false,burn:Bool = false,video:VideoFormat? = nil,access:String,target:String,fineEncoderClock:Bool=false,preserveCadence:Bool=false) -> String {
         let webm = videoMode == .softwareVP8
         var conversion = webm ? "acodec=vorb,ab=192,channels=2" : copyAudio ? "" : "acodec=mp4a,ab=192,channels=2"
         func append(_ value: String) { conversion += (conversion.isEmpty ? "" : ",") + value }
@@ -156,7 +156,7 @@ enum EmbeddedMediaError: LocalizedError {
         case .softwareVP8: append("vcodec=VP80,venc=vpx{deadline=1,cpu-used=8,threads=4},vb=\(video?.conversionBitrate ?? 6000),maxwidth=1920,maxheight=1080")
         }
         if videoMode != .copy, let rate = video?.conversionFrameRate { append("fps=\(Int(rate))") }
-        else if !fineEncoderClock,videoMode == .hardwareH264,let rate=video?.vlcFrameRate {append("fps=\(rate)")}
+        else if !preserveCadence,!fineEncoderClock,videoMode == .hardwareH264,let rate=video?.vlcFrameRate {append("fps=\(rate)")}
         if burn { append("soverlay") }
         let mux = webm ? "avformat{mux=webm,options={live=1},reset-ts}" : "avformat{mux=mp4,options={movflags=frag_keyframe+empty_moov+default_base_moof},reset-ts}"
         let processing = conversion.isEmpty ? "" : "transcode{\(conversion)}:"
@@ -323,7 +323,7 @@ enum EmbeddedMediaError: LocalizedError {
         fineEncoderClock=testingFineEncoderClock
         if testingSoftwareDecoder {media.addOption(":avcodec-hw=none")}
 #endif
-        let chain = Self.outputChain(videoMode:videoMode,copyAudio:copyAudio || repairInput,burn:subtitleID != nil,video:outputVideo,access:"fd",target:String(channel.writer),fineEncoderClock:fineEncoderClock)
+        let chain = Self.outputChain(videoMode:videoMode,copyAudio:copyAudio || repairInput,burn:subtitleID != nil,video:outputVideo,access:"fd",target:String(channel.writer),fineEncoderClock:fineEncoderClock,preserveCadence:exactOverlay)
         media.addOption(":sout=\(chain)")
         media.addOption(":no-sout-all")
         media.addOption(":no-sout-keep")
