@@ -829,7 +829,7 @@ import Network
                     && (!retainingVideoOnly || (self.canRetainVideoOnly && self.loadedMediaSessionID==retainedSession))
             }
             guard ownsRequest(),self.subtitleIdentity==picked else {
-                self.remotePreparing=false;self.remoteJob=nil;return
+                self.remotePreparing=false;self.remoteJob=nil;self.flushQueuedSeek();return
             }
             let startupID=self.beginStartupText(media,peer:peer,automatic:automatic)
             @MainActor func current()->Bool {
@@ -840,6 +840,7 @@ import Network
                 if let startupID,self.preparingTextID==startupID,self.startupText==nil {self.cancelStartupText()}
                 if self.remoteGeneration==generation {
                     self.remotePreparing=false;self.remoteJob=nil
+                    self.flushQueuedSeek()
                     if fallbackAllowed,self.connected,self.wantsPlayback,!self.hasLoaded,!self.loading,!self.loadPending {
                         self.playbackIssue=nil
                         self.message="Real-Debrid non disponibile per queste tracce. Provo il file originale."
@@ -3741,6 +3742,7 @@ import Network
             await extractSelectedTextTrack(indexOnly:indexOnly)
             guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice) else{return}
             embeddedCaptionTask=nil
+            flushQueuedSeek()
             if hasLoaded,!loading,!loadPending,!checkingStream,extractedCaptionKey==selectedSubtitle,extractedCaptionText != nil{
                 applyReadyEmbeddedCaption()
             }
@@ -3846,7 +3848,7 @@ import Network
         if bufferedResume != nil {finishCommand(false,refresh:false,flush:false,restorePump:false)}
         if let handoff {StremioSync.shared.suspendWatchSampling(type:handoff.type,videoID:handoff.id)}
         let localSeek=seekRebuildPending || localProcessing || checkingStream
-        let target = min(duration > 0 ? max(0,duration-(localSeek ? 1 : 0)) : value,max(0,value))
+        let target = PlaybackSeekIntent.clamped(value,duration:duration,local:localSeek)
         timeline.queue(at:target); position = target; lastGoodPosition = target
         seekIntent.submit(now:ProcessInfo.processInfo.systemUptime)
         seekDispatchTask?.cancel();seekDispatchTask=nil
@@ -3866,10 +3868,20 @@ import Network
         updateActivity(status:"Caricamento")
         flushQueuedSeek()
     }
+    // A rebuild must be able to enter startPlayback before consuming the destination.
+    private var seekTransportReady:Bool {
+        guard !backgroundServiceStopped,!loading,!loadPending,!checkingStream,
+              commandContinuation == nil,subtitleRequest == nil,!remotePreparing,
+              hasLoaded || seekRebuildPending else{return false}
+        if seekRebuildPending || localProcessing {
+            return connected && !rejoinStatus.pending && client != nil && prepared != nil &&
+                !episodeAudioSelectionPending && (embeddedCaptionTask == nil || selectedEmbeddedText)
+        }
+        return true
+    }
     private func flushQueuedSeek() {
         guard !backgroundServiceStopped,seekIntent.pending,seekDispatchTask == nil,timeline.queuedTarget != nil,
-              !loading,!loadPending,!checkingStream,commandContinuation == nil,subtitleRequest == nil,
-              hasLoaded || seekRebuildPending,connected || !seekRebuildPending else{return}
+              seekTransportReady else{return}
         let sourceToken = sourceRequests.generation
         let seekToken=seekIntent.generation
         seekDispatchTask = Task {
@@ -3877,7 +3889,7 @@ import Network
                 do{try await Task.sleep(nanoseconds:UInt64(delay*1_000_000_000))}catch{return}
             }
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
-            guard !loading, !loadPending, !checkingStream, commandContinuation == nil, subtitleRequest == nil,
+            guard seekTransportReady,
                   let target = timeline.consumeQueued() else { seekDispatchTask = nil; return }
             seekIntent.dispatched(seekToken)
             timeline.begin(at:target)
@@ -3887,11 +3899,12 @@ import Network
                 return
             }
             var success = false
-            if !connected && !localProcessing { success = await directCommand("seek:\(target)") }
+            let directFirst = !connected
+            if directFirst && !localProcessing { success = await directCommand("seek:\(target)") }
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
-            if !success { success = await performActivityCommand("seek:\(target)") }
+            if !success && connected { success = await performActivityCommand("seek:\(target)") }
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
-            if !success && !localProcessing { success = await directCommand("seek:\(target)") }
+            if !success && !directFirst && !localProcessing { success = await directCommand("seek:\(target)") }
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
             if !success { timeline.cancelActive(); message = "La TV non ha confermato lo spostamento. Puoi riprovare." }
             seekDispatchTask = nil
