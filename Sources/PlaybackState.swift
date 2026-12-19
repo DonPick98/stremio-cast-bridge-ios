@@ -639,3 +639,10 @@ struct BufferingConnectionAssessment {
         return now - start >= 8 ? .undetermined : nil
     }
 }
+
+enum CaptionHLSRetry {
+    static func shouldRetry(failed:Bool, sameSource:Bool, embedded:Bool, separate:Bool,
+                            overlay:Bool, extracting:Bool, available:Bool) -> Bool {
+        failed && sameSource && embedded && !separate && !overlay && !extracting && !available
+    }
+}

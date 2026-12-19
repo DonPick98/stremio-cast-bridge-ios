@@ -647,6 +647,7 @@ import Network
     @Published private(set) var subtitleBrowserIssue:String?
     private var startupIssue:(choice:UUID,key:String,reason:CaptionStartupIssue)?
     private func reportStartupIssue(_ reason:CaptionStartupIssue) {
+        PlaybackDiagnostics.record(.tracks,["phase":"caption_startup_issue","kind":reason.rawValue,"subtitle":selectedSubtitle])
         startupIssue=(subtitleChoices.generation,selectedSubtitle,reason)
         subtitleIssue=reason.message
         subtitlePlaybackWarning=subtitleIssue
@@ -2539,6 +2540,10 @@ import Network
             }
             if !hls {
                 info.mediaTracks = textTracks
+                if urlOverride != nil {
+                    PlaybackDiagnostics.record(.tracks,["phase":"caption_local_load","subtitle":selectedSubtitle,
+                        "tracks":String(textTracks.count),"result":registeredActiveID == nil ? "inactive":"requested"])
+                }
                 load.activeTrackIDs = registeredActiveID.map{[NSNumber(value:$0)]} ?? []
             }
             load.mediaInformation = info.build()
@@ -4027,7 +4032,22 @@ import Network
     @discardableResult private func recoverPlayback(allowVideoConversion:Bool = true, forceLocalOnDirectFailure:Bool = true,
                                                     transportOnly:Bool = false,rejectedHLSAnchor:PacketCopyResume? = nil) -> Bool {
         guard prepared != nil,wantsPlayback else { return false }
-        if !transportOnly,nativeEngine?.progressiveCaptions != nil {progressiveCaptionFailed=true}
+        if !transportOnly,nativeEngine?.progressiveCaptions != nil {
+            let firstFailure = !progressiveCaptionFailed
+            progressiveCaptionFailed=true
+            // A remote attempt is not proof of a usable local WebVTT document.
+            // Reopen only this choice, once, before the next bounded startup lookup.
+            if CaptionHLSRetry.shouldRetry(failed:firstFailure,
+                sameSource:nativeSelection?.input == prepared?.directURL && nativeSelection?.captionIdentity == subtitleIdentity,
+                embedded:selectedEmbeddedText,separate:captionIsIndependent,overlay:usesStreamingTextOverlay,
+                extracting:embeddedCaptionTask != nil,
+                available:extractedCaptionKey == selectedSubtitle && extractedCaptionText != nil) {
+                cancelStartupText()
+                startupIssue=nil
+                attemptedEmbeddedCaptions.remove(selectedSubtitle)
+                PlaybackDiagnostics.record(.tracks,["phase":"caption_hls_retry","subtitle":selectedSubtitle])
+            }
+        }
         if selectedEmbeddedText,nativeSelection?.subtitle==selectedSubtitle,let engine=nativeEngine {
             switch CaptionRouteRecovery.forInterruption(transportOnly:transportOnly,normalized:engine.usesNormalizedOverlayInput) {
             case .preserve: break

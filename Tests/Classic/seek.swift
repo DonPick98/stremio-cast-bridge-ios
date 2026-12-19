@@ -47,3 +47,10 @@ for (x,expected) in [(-10.0,0.0),(12,0),(62,0.25),(112,0.5),(212,1),(250,1)] {
 precondition(PlaybackSeekIntent.fraction(x:.nan,width:224)==nil)
 precondition(PlaybackSeekIntent.fraction(x:10,width:24)==nil)
 precondition(PlaybackSeekIntent.fraction(x:112,width:224)! * 5908.792 == 2954.396)
+
+for mask in 0..<128 {
+    let retry = CaptionHLSRetry.shouldRetry(failed:mask & 1 != 0,sameSource:mask & 2 != 0,
+        embedded:mask & 4 != 0,separate:mask & 8 != 0,overlay:mask & 16 != 0,
+        extracting:mask & 32 != 0,available:mask & 64 != 0)
+    precondition(retry == (mask == 7))
+}
