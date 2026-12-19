@@ -15,3 +15,11 @@ precondition(!q.accepts(second))
 for (value,duration,local,expected) in [(-30.0,0.0,true,0.0),(30,.nan,false,30),(110,100,true,99),(110,100,false,100),(30,0.5,true,0),(.infinity,50,true,0)] {
     precondition(PlaybackSeekIntent.clamped(value,duration:duration,local:local)==expected)
 }
+
+for point in [1439.771,1438.385,1430.012] {
+    precondition(PlaybackResume.initial(point,duration:1450.930,liveHandoff:false)==0)
+    precondition(PlaybackResume.initial(point,duration:1450.930,liveHandoff:true)==point)
+}
+for (point,length,expected) in [(1400.0,1450.930,1400.0),(90,100,90),(1470,1500,0),(1469,1500,1469),(450,0,450),(.nan,1500,0),(1510,1500,0)] {
+    precondition(PlaybackResume.initial(point,duration:length,liveHandoff:false)==expected)
+}

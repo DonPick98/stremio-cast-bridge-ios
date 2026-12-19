@@ -1822,10 +1822,10 @@ import Network
                 busy = false
                 if result.duration > 0 {
                     duration = result.duration
-                    let restored = PlaybackResume.validated(lastGoodPosition,duration:duration)
+                    let restored = PlaybackResume.initial(lastGoodPosition,duration:duration,liveHandoff:resume != nil)
                     if restored != lastGoodPosition { PlaybackDiagnostics.record(.recovery,["phase":"resume_reset","position":PlaybackDiagnostics.number(lastGoodPosition),"duration":PlaybackDiagnostics.number(duration)]) }
                     lastGoodPosition = restored
-                    if !needsEpisodeAudioChoice,let positionKey {UserDefaults.standard.set(restored,forKey:positionKey)}
+                    if !needsEpisodeAudioChoice,restored>0,let positionKey {UserDefaults.standard.set(restored,forKey:positionKey)}
                     position = lastGoodPosition
                 }
                 if needsEpisodeAudioChoice {
@@ -2386,6 +2386,7 @@ import Network
                     self.subtitleIssue="Non riesco a leggere la traccia selezionata. Riprova o scegli un’altra traccia."
                     self.subtitlePlaybackWarning=self.subtitleIssue
                     self.playbackIssue=self.subtitleIssue
+                    self.message="Preparazione interrotta. Scegli come continuare."
                     self.processingDetail="Traccia non disponibile"
                     return
                 }
@@ -3337,6 +3338,19 @@ import Network
             applySubtitleTiming(rebuildWindow:true)
         }
     }
+    var canStartWithoutFailedText:Bool {
+        playbackIssue != nil && playbackIssue == subtitlePlaybackWarning && selectedSubtitle != "none" &&
+        connected && prepared != nil && !hasLoaded && !loading && !loadPending && !checkingStream &&
+        !remotePreparing && !episodeAudioSelectionPending && !busy && !rejoinStatus.pending && wantsPlayback
+    }
+    func startWithoutFailedText() {
+        guard canStartWithoutFailedText else{return}
+        playbackIssue=nil;subtitleIssue=nil
+        disableSubtitlesAndResume(automatic:true)
+        if selectedSubtitle=="none" {
+            subtitlePlaybackWarning="Sottotitoli disattivati per questa visione. La preferenza è conservata."
+        }
+    }
     func disableSubtitlesAndResume(automatic:Bool = false) {
         cancelRemotePreparation()
         directCaptionTask?.cancel();directCaptionTask=nil;directCaptionAttempt="";standardCaptions.cancelPreparation()
@@ -4018,7 +4032,7 @@ import Network
             if remoteConverted {
                 activeRemoteURL=nil;remoteConverted=false
                 if selectedSubtitle != "none" {
-                    subtitlePlaybackWarning="La TV non ha avviato il flusso remoto con la traccia scelta. Provo il file originale mantenendo i sottotitoli."
+                    subtitlePlaybackWarning="La TV non ha avviato il video remoto. Provo il file originale con i sottotitoli selezionati."
                 }
             }
         }

@@ -168,7 +168,7 @@ struct ContentView: View {
         else if cast.remotePreparing && !cast.subtitleDownloadBusy {
             HStack { ProgressView(); Text(cast.remoteActionLabel).font(.footnote) }
         }
-        if let issue = cast.playbackIssue {
+        if let issue = cast.playbackIssue, issue != cast.subtitlePlaybackWarning {
             Label(issue, systemImage: "exclamationmark.circle").font(.subheadline)
                 .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).castCard()
         }
@@ -178,6 +178,9 @@ struct ContentView: View {
                     .foregroundStyle(.orange).multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true).castCard()
             }.buttonStyle(.plain)
+        }
+        if cast.canStartWithoutFailedText {
+            Button("Avvia senza sottotitoli questa volta") { cast.startWithoutFailedText() }
         }
         if cast.canRetryEmbeddedText {
             Button("Riprova sottotitoli dal file") { cast.retryEmbeddedText() }

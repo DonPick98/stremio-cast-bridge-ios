@@ -19,7 +19,7 @@ jobs:
       - run: |
           set -euo pipefail
           if test -f Tests/Classic/seek.swift; then
-            sed -n '/^struct PlaybackSeekIntent {/,/^}/p' Sources/PlaybackState.swift > "$RUNNER_TEMP/main.swift"
+            sed -n '/^enum PlaybackResume {/,/^}/p; /^struct PlaybackSeekIntent {/,/^}/p' Sources/PlaybackState.swift > "$RUNNER_TEMP/main.swift"
             cat Tests/Classic/seek.swift >> "$RUNNER_TEMP/main.swift"
             swift "$RUNNER_TEMP/main.swift"
           fi
@@ -28,12 +28,12 @@ jobs:
           mkdir Payload
           ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
           for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
-            test "$(plutil -extract CFBundleVersion raw "$p")" = 107
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 108
           done
-          zip -qry CastBridge-107-unsigned.ipa Payload
-          unzip -tq CastBridge-107-unsigned.ipa
+          zip -qry CastBridge-108-unsigned.ipa Payload
+          unzip -tq CastBridge-108-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Classic-107
-          path: CastBridge-107-unsigned.ipa
+          name: Classic-108
+          path: CastBridge-108-unsigned.ipa
           retention-days: 7

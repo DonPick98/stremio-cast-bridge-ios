@@ -50,6 +50,12 @@ struct RemoteTextStartup {
 }
 
 enum PlaybackResume {
+    // Cold handoffs only. A source change during playback retains its live clock.
+    static func initial(_ value:Double,duration:Double,liveHandoff:Bool)->Double {
+        let point=validated(value,duration:duration)
+        guard !liveHandoff,duration.isFinite,duration>0 else{return point}
+        return duration-point <= min(30,duration*0.02) ? 0 : point
+    }
     static func validated(_ value:Double,duration:Double) -> Double {
         guard value.isFinite, value > 0 else { return 0 }
         guard duration.isFinite, duration > 0 else { return value }
