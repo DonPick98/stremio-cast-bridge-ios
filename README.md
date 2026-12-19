@@ -1,3 +1,9 @@
+# Cast Bridge iOS · Classic 0.8.26 (114)
+
+[Checkpoint e istruzioni di prova](HANDOFF.md) · [Registro del team](https://github.com/DonPick98/stremio-cast-bridge-ios/issues/1)
+
+## Documentazione storica
+
 # Cast Bridge iOS 0.8.1 (24) — episode navigation candidate
 
 Candidate on `fix/playback-recovery-20261103`, based on 0.7.1 (18). See [issue #1](https://github.com/DonPick98/stremio-cast-bridge-ios/issues/1) and [HANDOFF.md](HANDOFF.md) for verification status. Physical background/subtitle/battery acceptance is pending. The candidate includes a direct FFmpeg PGS overlay path. Native CI passed the synthetic startup/seek bitmap checks; the user’s physical source still needs validation.

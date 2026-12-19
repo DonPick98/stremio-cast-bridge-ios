@@ -1,3 +1,14 @@
+## 2026-12-19 · Classic 0.8.26 (114) · test/classic-1-0
+
+- [ ] CB-005 / CB-006 / CB-007 · P1 · IMPLEMENTATO_DA_VERIFICARE · Cambio rapido dei sottotitoli integrati
+- [ ] CB-012 · P2 · IMPLEMENTATO_DA_VERIFICARE · Registrazione e richiesta della traccia
+
+[113, 236cf8e](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50512555911) e [114, 8538e4b](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50513527013) hanno superato test Swift, build iOS e controllo IPA unsigned. Provare direttamente la 114. [Contesto e prove precedenti](https://github.com/DonPick98/stremio-cast-bridge-ios/issues/1#issuecomment-7870836221).
+
+CastController ed EmbeddedMediaEngine registrano otto URL WebVTT per flusso locale in copia con testo MKV compatibile. LiveTextSlots assegna un URL distinto per traccia, ritardo e scala. La selezione manuale prova prima cache e indice. Una volta pronto il documento, embedded_live_switch e text_switch segnalano il percorso senza nuovo LOAD. La prima estrazione può richiedere tempo. Esauriti gli slot resta il percorso precedente. PGS esclusi. La CI verifica la logica di recupero e isolamento degli ID, non la resa sul ricevitore.
+
+Prova fisica ancora necessaria. Riprendere HEVC alla posizione 38:43, scegliere testo integrato, disattivare, riattivare e cambiare lingua. Verificare testo alla prima battuta utile, sessione Cast invariata e assenza di interruzioni. Controllare nuovamente dopo seek e con sottotitoli esterni. Se una traccia evidenziata manca, ritoccarla e raccogliere caption_local_load, full_caption_ready, embedded_live_switch e text_switch. Non dedurre visibilità dal solo ACK.
+
 ## Verifica locale da main b811c0a · 0.8.26 (89) · fix/castbridge-validation
 
 FT-007 / CB-005 / CB-006 / CB-007 restano da collaudare su iPhone e Chromecast con CC1AD845. Nessuna IPA prodotta. Nessun deploy.
