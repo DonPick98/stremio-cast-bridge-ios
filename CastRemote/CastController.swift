@@ -332,6 +332,7 @@ import Network
     private var playWhenReady = true
     private var transportRetries = 0
     private var recovery = PlaybackRecoveryState()
+    private var remoteSeekWatch:(stream:UUID,seek:UUID,session:Int)?
     private var progress = PlaybackProgressMonitor()
     private var lastConfirmedPosition:Double?
     private var confirmedChoice:(audio:String,subtitle:String,online:OnlineSubtitle?,delay:Double,sourceFrameRate:Double?,measuredScale:Double?)?
@@ -1471,9 +1472,18 @@ import Network
                 }
             }
             let currentLoad = !loadPending || loadAccepted
-            if localProcessing,!loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil {
+            let watchRemote = remoteConverted && !localProcessing && remoteSeekWatch?.stream == streamRequests.generation &&
+                remoteSeekWatch?.seek == seekIntent.generation && remoteSeekWatch?.session == status.mediaSessionID &&
+                hasLoaded && !remotePreparing && !rejoinStatus.pending && !trackChangePending && !userSeeking &&
+                commandContinuation == nil && subtitleRequest == nil && !backgroundServiceStopped
+            if (localProcessing || watchRemote),!loadPending,!checkingStream,timeline.target == nil,timeline.queuedTarget == nil {
                 let expected=playWhenReady && (status.playerState == .playing || status.playerState == .buffering)
-                if progress.observe(position:reportedTime,now:Date(),expectedToAdvance:expected,fresh:freshClock) {
+                if progress.observe(position:reportedTime,now:Date(),expectedToAdvance:expected,fresh:freshClock,afterRemoteSeek:watchRemote) {
+                    if watchRemote {
+                        remoteSeekWatch=nil
+                        lastConfirmedPosition=reportedTime
+                        lastGoodPosition=reportedTime
+                    }
                     progress.reset()
                     PlaybackDiagnostics.record(.recovery,["phase":"clock_stalled","position":PlaybackDiagnostics.number(lastConfirmedPosition ?? lastGoodPosition)])
                     if recoverPlayback(allowVideoConversion:false) { return }
@@ -1482,6 +1492,7 @@ import Network
                     client.requestStatus()
                 }
             }
+            if watchRemote && progress.stable {remoteSeekWatch=nil}
             if progress.stable && (!localProcessing || nativeEngine?.failed != true) { recovery.reset() }
             if ready && confirmed && currentLoad && (!localProcessing || nativeEngine?.failed != true) {
                 if loadPending || !hasLoaded { playbackIssue = nil }
@@ -3926,6 +3937,10 @@ import Network
                 startPlayback(requestedPosition:target,autoplay:playWhenReady,explicitSeek:true)
                 return
             }
+            if remoteConverted,let id=loadedMediaSessionID, id>0 {
+                progress.reset()
+                remoteSeekWatch=(streamRequests.generation,seekToken,id)
+            }
             var success = false
             let directFirst = !connected
             if directFirst && !localProcessing { success = await directCommand("seek:\(target)") }
@@ -3934,7 +3949,7 @@ import Network
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
             if !success && !directFirst && !localProcessing { success = await directCommand("seek:\(target)") }
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
-            if !success { timeline.cancelActive(); message = "La TV non ha confermato lo spostamento. Puoi riprovare." }
+            if !success { remoteSeekWatch=nil;timeline.cancelActive(); message = "La TV non ha confermato lo spostamento. Puoi riprovare." }
             seekDispatchTask = nil
             flushQueuedSeek()
         }

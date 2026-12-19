@@ -23,3 +23,20 @@ for point in [1439.771,1438.385,1430.012] {
 for (point,length,expected) in [(1400.0,1450.930,1400.0),(90,100,90),(1470,1500,0),(1469,1500,1469),(450,0,450),(.nan,1500,0),(1510,1500,0)] {
     precondition(PlaybackResume.initial(point,duration:length,liveHandoff:false)==expected)
 }
+
+var monitor=PlaybackProgressMonitor()
+func sample(_ seconds:Double,_ point:Double,_ fresh:Bool,_ expected:Bool=true)->Bool {
+    monitor.observe(position:point,now:Date(timeIntervalSince1970:seconds),expectedToAdvance:expected,fresh:fresh,afterRemoteSeek:true)
+}
+precondition(!sample(0,611.360,true))
+precondition(!sample(7,611.360,false) && monitor.shouldProbe)
+precondition(!sample(7.1,611.360,true))
+precondition(!sample(12.2,611.360,false) && monitor.shouldProbe)
+precondition(sample(12.3,611.360,true))
+monitor.reset()
+precondition(!sample(0,611.360,true))
+precondition(!sample(16,611.360,false))
+precondition(!sample(17,611.360,true))
+precondition(!sample(20,614.360,true))
+precondition(!sample(40,614.360,true,false))
+precondition(!sample(41,614.360,true))

@@ -417,7 +417,7 @@ struct PlaybackProgressMonitor {
     private var unanswered=0
     private(set) var shouldProbe=false
     private(set) var stable = false
-    mutating func observe(position:Double, now:Date, expectedToAdvance:Bool, fresh:Bool=true) -> Bool {
+    mutating func observe(position:Double, now:Date, expectedToAdvance:Bool, fresh:Bool=true,afterRemoteSeek:Bool=false) -> Bool {
         shouldProbe=false
         guard expectedToAdvance, position.isFinite, position >= 0 else { reset(); return false }
         let freshGap=lastFresh.map{now.timeIntervalSince($0)}
@@ -432,20 +432,20 @@ struct PlaybackProgressMonitor {
             reset(); return observe(position:position,now:now,expectedToAdvance:true,fresh:fresh)
         }
         if position >= previous + 0.25 {
-            if now.timeIntervalSince(progress) > 5 { healthySince = now }
+            if healthySince == nil || now.timeIntervalSince(progress) > (afterRemoteSeek ? 10 : 5) { healthySince = now }
             lastPosition = position; lastProgress = now
             lastProbe=nil;unanswered=0
             stable = now.timeIntervalSince(healthySince ?? now) >= 15
             return false
         }
         let elapsed=now.timeIntervalSince(progress)
-        if elapsed > 5 { healthySince = nil; stable = false }
+        if elapsed > (afterRemoteSeek ? 10 : 5) { healthySince = nil; stable = false }
         // The SDK exposes its LAST status between receiver callbacks. A local
         // timer reading that same raw timestamp 20 times isn't a stalled TV.
         // Require two recent independent observations. A lone late callback
         // (e.g. on wake) must not reload the movie either.
-        if fresh,elapsed>=20,let gap=freshGap,(0.2...8).contains(gap) {return true}
-        if !fresh,elapsed>=15,unanswered<2,
+        if fresh,elapsed >= (afterRemoteSeek ? 12 : 20),let gap=freshGap,(0.2...8).contains(gap) {return true}
+        if !fresh,elapsed >= (afterRemoteSeek ? 7 : 15),unanswered<2,
            lastFresh.map({now.timeIntervalSince($0)>=4}) ?? true,
            lastProbe.map({now.timeIntervalSince($0)>=5}) ?? true {
             shouldProbe=true;lastProbe=now;unanswered+=1
