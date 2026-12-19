@@ -2,13 +2,22 @@ name: Classic iOS candidate
 on:
   push:
     branches: [test/classic-1-0]
-    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', '.github/workflows/classic-candidate.yml']
+    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
 permissions:
   contents: read
 concurrency:
   group: classic-candidate
   cancel-in-progress: true
 jobs:
+  media-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg
+      - run: node --test --test-concurrency=1 Tests/IndexedCaptionTests.mjs Tests/ProgressiveHLSCaptionTests.mjs Tests/FrameIdentityTests.mjs Tests/VideoQualityAuditTests.mjs Tests/DecoderTrialVerifierTests.mjs
   build:
     runs-on: macos-26-intel
     timeout-minutes: 35
