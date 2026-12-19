@@ -271,6 +271,7 @@ struct PacketCopyResume {
         let boundary = String(format:"%.6f",locale:Locale(identifier:"en_US_POSIX"),-timestampCorrection)
         return "atrim=start=\(boundary)"
     }
+    let audioPTS:[Double?]
     let offset:Double
     let origin:Double
     let absoluteSeek:Double
@@ -281,18 +282,25 @@ struct PacketCopyResume {
     static let fragmentArguments=["-movflags","frag_keyframe+delay_moov+default_base_moof","-frag_duration","1000000"]
     init?(_ data:Data) {
         struct Probe:Decodable {
-            struct Packet:Decodable {let pts_time:String?;let flags:String?}
+            struct Packet:Decodable {let stream_index:Int?;let pts_time:String?;let flags:String?}
             struct Format:Decodable {let start_time:String?;let format_name:String?}
-            struct Stream:Decodable {let has_b_frames:Int?}
+            struct Stream:Decodable {let index:Int?;let codec_type:String?;let has_b_frames:Int?}
             let packets:[Packet],format:Format,streams:[Stream]
         }
         guard let probe=try? JSONDecoder().decode(Probe.self,from:data),
-              let packet=probe.packets.first,packet.flags?.hasPrefix("K")==true,
+              let video=probe.streams.first(where:{$0.codec_type=="video"}) ?? probe.streams.first(where:{$0.codec_type==nil}),
+              let packet=probe.packets.first(where:{$0.stream_index==video.index}),packet.flags?.hasPrefix("K")==true,
               let stamp=packet.pts_time.flatMap(Double.init),stamp.isFinite,
               let start=probe.format.start_time.flatMap(Double.init),start.isFinite,
               let name=probe.format.format_name,!name.isEmpty,
-              let delay=probe.streams.first?.has_b_frames,delay>=0,
+              let delay=video.has_b_frames,delay>=0,
               stamp-start >= -0.25,abs(stamp)<1_000_000_000 else{return nil}
+        audioPTS=probe.streams.filter{$0.codec_type=="audio"}.map { stream -> Double? in
+            guard let index=stream.index,
+                  let point=probe.packets.first(where:{$0.stream_index==index})?.pts_time.flatMap(Double.init),
+                  point.isFinite else{return nil}
+            return point
+        }
         origin=start;offset=max(0,stamp-start)
         // ffmpeg_demux.c subtracts 3*AV_TIME_BASE/23 when B frames are
         // present and the demuxer does not use AVFMT_SEEK_TO_PTS. MOV does

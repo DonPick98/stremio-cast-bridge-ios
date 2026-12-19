@@ -32,12 +32,12 @@ jobs:
           mkdir Payload
           ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
           for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
-            test "$(plutil -extract CFBundleVersion raw "$p")" = 111
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 112
           done
-          zip -qry CastBridge-111-unsigned.ipa Payload
-          unzip -tq CastBridge-111-unsigned.ipa
+          zip -qry CastBridge-112-unsigned.ipa Payload
+          unzip -tq CastBridge-112-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Classic-111
-          path: CastBridge-111-unsigned.ipa
+          name: Classic-112
+          path: CastBridge-112-unsigned.ipa
           retention-days: 7

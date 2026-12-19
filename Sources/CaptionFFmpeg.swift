@@ -102,10 +102,10 @@ import AVFAudio
             try Task.checkCancellation()
             let absolute=point+origin
             guard absolute.isFinite,abs(absolute)<1_000_000_000 else{throw CaptionFailure.probe}
-            let interval=String(format:"%.6f",locale:Locale(identifier:"en_US_POSIX"),absolute)+"%+#1"
-            var args=["-v","error","-probesize","786432","-analyzeduration","800000","-select_streams","v:0",
+            let interval=String(format:"%.6f",locale:Locale(identifier:"en_US_POSIX"),absolute)+"%+#48"
+            var args=["-v","error","-probesize","786432","-analyzeduration","800000",
                       "-read_intervals",interval,"-show_packets","-show_format","-show_streams",
-                      "-show_entries","packet=pts_time,flags:format=start_time,format_name:stream=codec_type,has_b_frames","-of","json"]
+                      "-show_entries","packet=stream_index,pts_time,flags:format=start_time,format_name:stream=index,codec_type,has_b_frames:stream_tags=:format_tags=:stream_disposition=","-of","json"]
             if !input.isFileURL {args += ["-rw_timeout","4000000","-tls_verify","1"]}
             args += [input.isFileURL ? input.path:input.absoluteString]
             let remaining=4-(ProcessInfo.processInfo.systemUptime-began)

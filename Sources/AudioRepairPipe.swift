@@ -126,6 +126,14 @@ struct CaptionBurnDocument {
 #endif
         if let packetResume {
             guard outputFD != nil,transcodeVideo==nil,!softwareVideo,subtitleIndex==nil else{throw EmbeddedMediaError.encoder}
+            let videoPTS=packetResume.origin+packetResume.offset
+            var fields=["phase":"source_av_pts","audio":String(audioIndex),"target":PlaybackDiagnostics.number(videoPTS),"result":"missing"]
+            if packetResume.audioPTS.indices.contains(audioIndex), let pts=packetResume.audioPTS[audioIndex] {
+                fields["position"]=PlaybackDiagnostics.number(pts)
+                fields["offset"]=PlaybackDiagnostics.number(pts-videoPTS)
+                fields["result"]="sampled"
+            }
+            PlaybackDiagnostics.record(.seek,fields)
             args += packetResume.inputArguments
         } else {
             if position > 0 { args += ["-ss",String(position)] }
