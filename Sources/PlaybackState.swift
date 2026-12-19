@@ -109,6 +109,12 @@ enum PlaybackTrackIntent {
 /// A trailing-edge debounce. A newer tap invalidates both the old timer and
 /// its eventual transport/preparation completion, even after dispatch.
 struct PlaybackSeekIntent {
+    static func clamped(_ value:Double,duration:Double,local:Bool)->Double {
+        guard value.isFinite else{return 0}
+        let target=max(0,value)
+        guard duration.isFinite,duration>0 else{return target}
+        return min(target,max(0,duration-(local ? 1 : 0)))
+    }
     private(set) var generation = UUID()
     private var deadline:TimeInterval = 0
     private(set) var pending = false
