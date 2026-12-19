@@ -72,6 +72,11 @@ private final class LibraryProtocol:URLProtocol,@unchecked Sendable {
         queue.acknowledge(firstID,itemID:"tt2934286",state:receipt)
         precondition(queue.entries.count==1 && queue.receipts["tt2934286"]==receipt)
         var uploaded=done;uploaded["_mtime"]=StremioLibraryMerge.stamp(now.addingTimeInterval(60))
+        precondition(StremioLibraryMerge.matches(receipt,remote:uploaded))
+        let typed=try JSONSerialization.data(withJSONObject:["nested":["done":true],"progress":Int64(42)])
+        precondition(StremioLibraryMerge.matches(typed,remote:["state":["nested":["done":true],"progress":42,"extra":"ok"]]))
+        precondition(!StremioLibraryMerge.matches(typed,remote:["state":["nested":["done":1],"progress":42]]))
+        precondition(!StremioLibraryMerge.matches(typed,remote:["state":["progress":42]]))
         let offline=try StremioLibraryMerge.applying(later,to:uploaded,episodes:ids,now:now.addingTimeInterval(61),acceptedState:receipt)
         precondition(((offline["state"] as! [String:Any])["timeOffset"] as? NSNumber)?.int64Value==50_000)
         var changedRemote=uploaded;var changedState=doneState;changedState["timeOffset"]=100_000;changedRemote["state"]=changedState

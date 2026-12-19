@@ -116,7 +116,12 @@ enum StremioLibraryMerge {
         return a.allSatisfy { key,value in
             if key=="lastWatched",let left=date(value),let right=date(b[key]) {return abs(left.timeIntervalSince(right))<0.002}
             guard let other=b[key] else{return false}
-            return NSDictionary(dictionary:["value":value]).isEqual(to:["value":other])
+            // Compare the JSON representation across the in-memory / decoded
+            // boundary. Foundation bridges integer and dictionary types
+            // differently on Darwin and Linux. Preserve boolean vs number.
+            guard let left=try? JSONSerialization.data(withJSONObject:[value],options:.sortedKeys),
+                  let right=try? JSONSerialization.data(withJSONObject:[other],options:.sortedKeys) else{return false}
+            return left==right
         }
     }
     static func applying(_ event:StremioProgressEvent,to remote:[String:Any]?,episodes:[String],now:Date=Date(),acceptedState:Data?=nil,acceptedWatch:StremioWatchReceipt?=nil)throws->[String:Any] {
