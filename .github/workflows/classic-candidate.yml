@@ -2,7 +2,7 @@ name: Classic iOS candidate
 on:
   push:
     branches: [test/classic-1-0]
-    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'Tests/UHDTextCopyTests.mjs', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
+    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'Tests/UHDTextCopyTests.mjs', 'Resources/MKVSubtitleExtractor.js', 'Tests/IndexedCaptionTests.mjs', 'Tests/CaptionModelTests.swift', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
 permissions:
   contents: read
 concurrency:
@@ -40,6 +40,8 @@ jobs:
           swift "$RUNNER_TEMP/audio.swift"
           swiftc -parse-as-library Sources/CastWire.swift Sources/PlayableStreamHeader.swift Sources/PlaybackDiagnostics.swift Sources/LocalStreamProxy.swift Tests/LocalStreamProxyTests.swift -o "$RUNNER_TEMP/local-stream-tests"
           "$RUNNER_TEMP/local-stream-tests"
+          swiftc -parse-as-library Sources/RDNativeResolver.swift Sources/PlaybackPreferences.swift Sources/CaptionModel.swift Sources/PlayableStreamHeader.swift Sources/WebVTTTimeline.swift Sources/SubtitleDocument.swift Tests/CaptionModelTests.swift -o "$RUNNER_TEMP/caption-model-tests"
+          "$RUNNER_TEMP/caption-model-tests"
           pod install --silent
           xcodebuild -quiet -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/out" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build
           mkdir Payload

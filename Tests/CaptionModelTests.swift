@@ -90,6 +90,11 @@ import Foundation
         precondition(WebVTTTimeline.landingCues(early,from:0,to:2.007,delay:-0.6).isEmpty)
     }
     static func main()throws{
+        let atSeek = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nold\n\n00:36:59.000 --> 00:37:02.000\nactive\n\n00:37:03.000 --> 00:37:04.000\nnext\n\n"
+        let shifted = String(decoding:try WebVTTTimeline.rebased(atSeek,offset:2220.083),as:UTF8.self)
+        precondition(!shifted.contains("old"))
+        precondition(shifted.contains("00:00:00.000 --> 00:00:01.917\nactive"))
+        precondition(shifted.contains("00:00:02.917 --> 00:00:03.917\nnext"))
         try checkStartupIdentity()
         checkMetadataGate()
         try checkLandingCues()

@@ -328,7 +328,7 @@ import Network
                 PlaybackDiagnostics.record(.tracks,["phase":"menu_caption_ready","subtitle":key,"seconds":PlaybackDiagnostics.number(Date().timeIntervalSince(start))])
             } catch {
                 if let self,!Task.isCancelled,self.menuCaptionToken==token,self.sourceRequests.accepts(source),
-                   IndexedCaptionExtraction.failureCode(error)=="coverage" {
+                   ["coverage","index"].contains(IndexedCaptionExtraction.failureCode(error)) {
                     self.missingCoverage=(cache,Date())
                 }
                 if !Task.isCancelled {PlaybackDiagnostics.record(.tracks,["phase":"menu_caption_miss","subtitle":key])}

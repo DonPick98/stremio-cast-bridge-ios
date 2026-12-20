@@ -10,7 +10,7 @@ const tag=count=>el(0x1254c367,el(0x7373,concat(el(0x63c0,u(0x63c5,1234)),el(0x6
 const group=(order,time,text,duration,format)=>el(0xa0,concat(el(0xa1,concat(Buffer.from([0x82,time>>8,time&255,0]),Buffer.from(format==='ass'?`${order},0,Default,,0,0,0,,${text}`:text))),...(duration===null?[]:[u(0x9b,duration)])));
 const timestamp=u(0xe7,0),padding=el(0xec,Buffer.alloc(8*1024*1024,0x5a));
 const seek=positions=>el(0x114d9b74,concat(...positions.map(([key,p])=>el(0x4dbb,concat(el(0x53ab,id(key)),u(0x53ac,p))))));
-function fixture(count=2,omit=false,lateDuration=2000,cueDuration=null,format='ass'){
+function fixture(count=2,omit=false,lateDuration=2000,cueDuration=null,format='ass',noHead=false){
 const tracks=track(format);
 const cluster=el(0x1f43b675,concat(timestamp,group(0,1000,'EARLY CAPTION',2000,format),padding));
 const finalCluster=el(0x1f43b675,concat(timestamp,group(1,9000,'LATE CAPTION',lateDuration,format)));
@@ -18,6 +18,7 @@ let head=seek([[0x1549a966,0],[0x1654ae6b,0],[0x1254c367,0],[0x1c53bb6b,0]]);con
 const cue=(time,rel,at=clusterPos)=>el(0xbb,concat(u(0xb3,time),el(0xb7,concat(u(0xf7,2),u(0xf1,at),u(0xf0,rel),...(time===9000&&cueDuration!==null?[u(0xb2,cueDuration)]:[])))));
 const cues=el(0x1c53bb6b,concat(cue(1000,timestamp.length),...(omit?[]:[cue(9000,timestamp.length,clusterPos+cluster.length)])));
 head=seek([[0x1549a966,head.length],[0x1654ae6b,head.length+info.length],[0x1254c367,head.length+info.length+tracks.length],[0x1c53bb6b,clusterPos+cluster.length+finalCluster.length]]);
+if(noHead)head=el(0xec,Buffer.alloc(head.length-2));
 return concat(Buffer.from('1a45dfa3a34286810142f7810142f2810442f381084282886d6174726f736b614287810442858102','hex'),el(0x18538067,concat(head,info,tracks,tags,cluster,finalCluster,cues)));}
 vm.runInThisContext(fs.readFileSync(new URL('../Resources/MKVSubtitleExtractor.js',import.meta.url),'utf8'));
 let bytes=0,requests=0,current=fixture();
@@ -25,6 +26,15 @@ globalThis.fetch=async(_url,options)=>{const m=/bytes=(\d+)-(\d+)/.exec(options.
 const start=performance.now(),result=await CastMKV.indexedASS('native',0,'eng');
 assert.equal(result.frames,2);assert.match(result.text,/EARLY CAPTION/);assert.match(result.text,/LATE CAPTION/);assert.match(result.text,/0:00:09.00,0:00:11.00/);assert(bytes<current.length/8);
 const report={passed:true,fileBytes:current.length,readBytes:bytes,requests,milliseconds:Math.round(performance.now()-start)};
+const original=current, before=bytes
+current=fixture(2,false,2000,null,'ass',true)
+const recovered=await CastMKV.indexedASS('native',0,'eng')
+assert.equal(recovered.text,result.text)
+assert(bytes-before<current.length/8);report.missingHeadBytes=bytes-before
+current=fixture(2,true,2000,null,'ass',true)
+await assert.rejects(()=>CastMKV.indexedASS('native',0,'eng'))
+current=original
+
 if(process.argv[2]){fs.mkdirSync(process.argv[2],{recursive:true});fs.writeFileSync(path.join(process.argv[2],'indexed-caption.mkv'),current);}
 assert.equal((await CastMKV.indexedASS('native',0,'en-US')).frames,2);
 await assert.rejects(()=>CastMKV.indexedASS('native',0,'fr-FR'),/track/);
