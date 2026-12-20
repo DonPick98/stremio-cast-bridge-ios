@@ -1,3 +1,7 @@
+## Classic 0.8.26 (123) · test/classic-1-0 · candidato
+
+CB-004 / CB-019 · patch e1e29c9 · CB-038 · aggiornamento Classic 122 → 123 tramite SideStore. Verificare su dispositivo dopo la pubblicazione.
+
 ## Classic 122 · fix/cast-stall-122 · base e2bd615 · modifica locale
 
 CB-004 / CB-019 · P1 · IMPLEMENTATO_DA_VERIFICARE · Da riportare nella issue #1.
