@@ -16,8 +16,6 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicType
     @State private var sourcePicker: SourcePickerSnapshot?
     @State private var stopRevision: UUID?
-    @AppStorage("cast.controls.lockTransport") private var lockTransport=true
-    @AppStorage("cast.controls.quickStart") private var quickStart=true
     @AppStorage("cast.updates.automatic") private var autoUpdate=true
     private var allowUpdatePrompt:Bool {
         autoUpdate && updatePhase == .active && !cast.blocksAutomaticUpdate &&
@@ -1799,6 +1797,8 @@ private struct AppPreferencesView:View {
     @AppStorage("cast.preferred.audio") private var audio="auto"
     @AppStorage("cast.preferred.subtitle") private var subtitle="auto"
     @AppStorage("cast.preferred.subtitleSource") private var subtitleSource="internal"
+    @AppStorage("cast.controls.lockTransport") private var lockTransport=true
+    @AppStorage("cast.controls.quickStart") private var quickStart=true
     @AppStorage("cast.controls.seekStep") private var seekStep=30.0
     @AppStorage("cast.updates.automatic") private var automaticUpdates=true
     @AppStorage("cast.sources.order") private var sourceOrder="auto"
