@@ -10,9 +10,9 @@ const tag=count=>el(0x1254c367,el(0x7373,concat(el(0x63c0,u(0x63c5,1234)),el(0x6
 const group=(order,time,text,duration,format)=>el(0xa0,concat(el(0xa1,concat(Buffer.from([0x82,time>>8,time&255,0]),Buffer.from(format==='ass'?`${order},0,Default,,0,0,0,,${text}`:text))),...(duration===null?[]:[u(0x9b,duration)])));
 const timestamp=u(0xe7,0),padding=el(0xec,Buffer.alloc(8*1024*1024,0x5a));
 const seek=positions=>el(0x114d9b74,concat(...positions.map(([key,p])=>el(0x4dbb,concat(el(0x53ab,id(key)),u(0x53ac,p))))));
-function fixture(count=2,omit=false,lateDuration=2000,cueDuration=null,format='ass',noHead=false){
+function fixture(count=2,omit=false,lateDuration=2000,cueDuration=null,format='ass',noHead=false,fill=padding){
 const tracks=track(format);
-const cluster=el(0x1f43b675,concat(timestamp,group(0,1000,'EARLY CAPTION',2000,format),padding));
+const cluster=el(0x1f43b675,concat(timestamp,group(0,1000,'EARLY CAPTION',2000,format),fill));
 const finalCluster=el(0x1f43b675,concat(timestamp,group(1,9000,'LATE CAPTION',lateDuration,format)));
 let head=seek([[0x1549a966,0],[0x1654ae6b,0],[0x1254c367,0],[0x1c53bb6b,0]]);const tags=tag(count),clusterPos=head.length+info.length+tracks.length+tags.length;
 const cue=(time,rel,at=clusterPos)=>el(0xbb,concat(u(0xb3,time),el(0xb7,concat(u(0xf7,2),u(0xf1,at),u(0xf0,rel),...(time===9000&&cueDuration!==null?[u(0xb2,cueDuration)]:[])))));
@@ -36,6 +36,12 @@ await assert.rejects(()=>CastMKV.indexedASS('native',0,'eng'))
 current=original
 
 if(process.argv[2]){fs.mkdirSync(process.argv[2],{recursive:true});fs.writeFileSync(path.join(process.argv[2],'indexed-caption.mkv'),current);}
+current=fixture(2,false,2000,null,'vtt',true,el(0xec,Buffer.alloc(128*1024,0x5a)))
+const lab=await CastMKV.indexedText('native',0,'eng','vtt')
+assert.equal(lab.frames,2)
+assert.match(lab.text,/EARLY CAPTION[\s\S]*LATE CAPTION/)
+if(process.argv[2])fs.writeFileSync(path.join(process.argv[2],'CastBridgeCaptionLab.mkv'),current)
+current=original
 assert.equal((await CastMKV.indexedASS('native',0,'en-US')).frames,2);
 await assert.rejects(()=>CastMKV.indexedASS('native',0,'fr-FR'),/track/);
 current=fixture(3);await assert.rejects(()=>CastMKV.indexedASS('native',0,'eng'));

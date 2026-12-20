@@ -29,6 +29,9 @@ private final class RangeFixture:URLProtocol {
         }
         let file=URL(fileURLWithPath:CommandLine.arguments[1])
         let script=URL(fileURLWithPath:CommandLine.arguments[2])
+        let missing=file.deletingLastPathComponent().appendingPathComponent("CastBridgeCaptionLab.mkv")
+        let lab=try await IndexedCaptionExtraction.extract(input:missing,ordinal:0,language:"eng",format:"vtt",script:script,byteLimit:262144,timeLimit:3)
+        precondition(lab.frames==2 && lab.text.contains("EARLY CAPTION") && lab.text.contains("LATE CAPTION"))
         let start=Date()
         let output=try await IndexedCaptionExtraction.extract(input:file,ordinal:0,language:"eng",script:script)
         precondition(output.frames==2 && output.text.contains("EARLY CAPTION") && output.text.contains("LATE CAPTION"))

@@ -2079,6 +2079,10 @@ private struct ClassicOfflineLabView: View {
                     if offlineLab.running || offlineLab.report != nil {
                         ForEach(offlineLab.steps) { step in
                             LabeledContent(step.stage.label, value:step.result.label)
+                            if step.stage == .embedded,let end=step.elapsedMs,
+                               let start=offlineLab.steps.first(where:{$0.stage == .fixture})?.elapsedMs {
+                                Text("Estrazione locale · \(max(0,end-start)) ms").font(.footnote)
+                            }
                         }
                     }
                     if offlineLab.report != nil {

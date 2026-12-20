@@ -2,7 +2,7 @@ name: Classic iOS candidate
 on:
   push:
     branches: [test/classic-1-0]
-    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'ThirdParty/MKVSubtitleExtractor/**', 'Scripts/bundle-mkv-extractor.mjs', 'Resources/CastBridgeOfflineLab.*', 'Tests/IndexedCaptionNativeTests.swift', 'Tests/RemoteCaptionSlotTests.swift', 'Tests/ResolverTests.swift', 'Tests/UHDTextCopyTests.mjs', 'Resources/MKVSubtitleExtractor.js', 'Tests/IndexedCaptionTests.mjs', 'Tests/CaptionModelTests.swift', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
+    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'ThirdParty/MKVSubtitleExtractor/**', 'Scripts/bundle-mkv-extractor.mjs', 'Resources/CastBridgeOfflineLab.*', 'Resources/CastBridgeCaptionLab.mkv', 'Tests/IndexedCaptionNativeTests.swift', 'Tests/RemoteCaptionSlotTests.swift', 'Tests/ResolverTests.swift', 'Tests/UHDTextCopyTests.mjs', 'Resources/MKVSubtitleExtractor.js', 'Tests/IndexedCaptionTests.mjs', 'Tests/CaptionModelTests.swift', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
 permissions:
   contents: read
 concurrency:
@@ -49,6 +49,7 @@ jobs:
           swiftc -parse-as-library Sources/RDNativeResolver.swift Sources/PlaybackPreferences.swift Sources/CaptionModel.swift Sources/PlayableStreamHeader.swift Sources/WebVTTTimeline.swift Sources/SubtitleDocument.swift Tests/CaptionModelTests.swift -o "$RUNNER_TEMP/caption-model-tests"
           "$RUNNER_TEMP/caption-model-tests"
           node Tests/IndexedCaptionTests.mjs "$RUNNER_TEMP/indexed-fixtures"
+          cmp Resources/CastBridgeCaptionLab.mkv "$RUNNER_TEMP/indexed-fixtures/CastBridgeCaptionLab.mkv"
           swiftc -parse-as-library Sources/IndexedCaptionExtraction.swift Tests/IndexedCaptionNativeTests.swift -o "$RUNNER_TEMP/indexed-native-tests"
           "$RUNNER_TEMP/indexed-native-tests" "$RUNNER_TEMP/indexed-fixtures/indexed-caption.mkv" Resources/MKVSubtitleExtractor.js
           swiftc -parse-as-library Sources/RDNativeResolver.swift Sources/PlaybackPreferences.swift Sources/CaptionModel.swift Sources/PlayableStreamHeader.swift Sources/WebVTTTimeline.swift Sources/SubtitleDocument.swift Sources/SubtitleCatalog.swift Sources/PlaybackState.swift Sources/CastWire.swift Sources/CaptionHTTPServer.swift Tests/RemoteCaptionSlotTests.swift -o "$RUNNER_TEMP/remote-caption-tests"
@@ -64,6 +65,7 @@ jobs:
           done
           cmp Resources/CastBridgeOfflineLab.mp4 Payload/CastRemote.app/CastBridgeOfflineLab.mp4
           cmp Resources/CastBridgeOfflineLab.vtt Payload/CastRemote.app/CastBridgeOfflineLab.vtt
+          cmp Resources/CastBridgeCaptionLab.mkv Payload/CastRemote.app/CastBridgeCaptionLab.mkv
           zip -qry CastBridge-121-unsigned.ipa Payload
           unzip -tq CastBridge-121-unsigned.ipa
       - uses: actions/upload-artifact@v4

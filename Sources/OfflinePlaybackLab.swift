@@ -7,11 +7,12 @@ import UIKit
 /// An opt-in local probe of bundled, synthetic media. This is not a player.
 @MainActor final class OfflinePlaybackLab: ObservableObject {
     enum Stage: String, Encodable, CaseIterable {
-        case ui, fixture, metadata, videoDecode, audioDecode, textCues
+        case ui, fixture, embedded, metadata, videoDecode, audioDecode, textCues
         var label: String {
             switch self {
             case .ui: return "Comando nell’app"
             case .fixture: return "Identità del campione locale"
+            case .embedded: return "Estrazione MKV senza SeekHead"
             case .metadata: return "Lettura video e tracce"
             case .videoDecode: return "Due immagini locali decodificate"
             case .audioDecode: return "Campioni audio decodificati dalla traccia attesa"
@@ -38,7 +39,7 @@ import UIKit
         let elapsedMs: Int?
     }
     private struct Report: Encodable {
-        let format = "castbridge-no-tv.1"
+        let format = "castbridge-no-tv.2"
         let build: String
 #if targetEnvironment(simulator)
         let environment = "ios_simulator_lab"
@@ -135,13 +136,24 @@ import UIKit
     private func run(_ id: UUID) async {
         defer { finish(id) }
         guard live(id) else { return }
-        guard let movie = Bundle.main.url(forResource: "CastBridgeOfflineLab", withExtension: "mp4"),
+        guard let mkv=Bundle.main.url(forResource:"CastBridgeCaptionLab",withExtension:"mkv"),
+              Self.pinned(mkv,bytes:131521,hash:"c7677db57f47d84fb4c6eb41281d248867499c629fe371468754cb7b484cf7a0") != nil,
+              let movie = Bundle.main.url(forResource: "CastBridgeOfflineLab", withExtension: "mp4"),
               let sidecar = Bundle.main.url(forResource: "CastBridgeOfflineLab", withExtension: "vtt"),
               Self.pinned(movie, bytes: 309_132, hash: "f53d447495b142eb2c3f8af25a6252a0bb89332af7f205ac89de3195eca2b4be") != nil,
               let vtt = Self.pinned(sidecar, bytes: 100, hash: "679b39720aaec2f25c61bf964742d2cd3c6b641645ba768017f33837525f36ad") else {
             _ = advance(id, stage: .fixture, passed: false); return
         }
         guard advance(id, stage: .fixture, passed: true) else { return }
+
+        activeStep = .embedded
+        let result=try? await IndexedCaptionExtraction.extract(input:mkv,ordinal:0,language:"eng",format:"vtt",byteLimit:262144,timeLimit:3)
+        guard live(id) else {return}
+        let phrases=result.flatMap { try? WebVTTTimeline.segmentCues($0.text,delay:0) } ?? []
+        let complete=result?.frames == 2 && phrases.count == 2 &&
+            phrases[0].block.contains("EARLY CAPTION") && phrases[1].block.contains("LATE CAPTION") &&
+            abs(phrases[0].start-1)<0.002 && abs(phrases[1].start-9)<0.002
+        guard advance(id,stage:.embedded,passed:complete) else{return}
 
         activeStep = .metadata
         let metadata = try? await EmbeddedMediaEngine.inspect(movie)
