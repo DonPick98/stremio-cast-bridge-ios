@@ -72,6 +72,22 @@ import AVFAudio
         guard count<=65_536 else{throw CaptionFailure.limit}
         return Data(bytes:pointer,count:count)
     }
+    // A truncated Matroska stream can finish with exit code zero even with -xerror.
+    // These jobs use -loglevel error. Do not retain or export the raw log.
+    func checkDemux() throws {
+        guard successful,let handle else {throw CaptionFailure.process}
+        guard let pointer=ffmpeg_kit_session_get_output(handle) else{return}
+        defer {ffmpeg_kit_free(pointer)}
+        let count=strnlen(pointer,65537)
+        guard count<=65536 else {throw CaptionFailure.limit}
+        let log=String(decoding:Data(bytes:pointer,count:count),as:UTF8.self).lowercased()
+        let failures=["ended prematurely","partial file","truncat","invalid data found","error during demuxing",
+                      "error reading","input/output error","connection reset","connection timed out","packet corrupt"]
+        if failures.contains(where:{log.contains($0)}) {
+            PlaybackDiagnostics.record(.tracks,["phase":"caption_incomplete","result":"discarded"])
+            throw CaptionFailure.document
+        }
+    }
     func wait(seconds:Double) async throws {
         let deadline = Date().addingTimeInterval(seconds)
         while !finished {
@@ -298,6 +314,7 @@ import AVFAudio
             try await Task.sleep(nanoseconds:elapsed < 2 ? 100_000_000 : 500_000_000)
         }
         try Task.checkCancellation();guard process.successful else{process.recordFailure("caption_extract_exit");throw CaptionFailure.process}
+        try process.checkDemux()
         var results:[Int:String]=[:]
         for (track,file) in zip(tracks,files){
             guard let size=try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=1_048_576 else{

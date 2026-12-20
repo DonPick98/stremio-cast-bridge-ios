@@ -2099,10 +2099,18 @@ import Network
                     copyable:receiverProfile.canCopy($0),indexed:RemoteTextStartup.indexCandidate(prepared,key:preferredKey))
             } ?? false)
         if indexedCopyStart {PlaybackDiagnostics.record(.tracks,["phase":googleTextCopy ? "hevc_text_copy":compatibleAVC ? "avc_index_copy":"uhd_index_copy","subtitle":preferredKey])}
-        let indexedLocal = (forceLocalPlayback || indexedCopyStart) && selectedEmbeddedText && !overlayText &&
+        // For a cold HEVC text choice use one reader for video and captions.
+        // Never replace a playing copy stream or retry a rejected HLS route.
+        let progressiveStart = googleTextCopy && indexedCopyStart && !progressiveCaptionFailed &&
+            !hasLoaded && !forceLocalPlayback && embeddedCaptionTask==nil &&
+            (extractedCaptionKey != selectedSubtitle || extractedCaptionText==nil)
+        let indexedLocal = !progressiveStart && (forceLocalPlayback || indexedCopyStart) && selectedEmbeddedText && !overlayText &&
             RemoteTextStartup.indexCandidate(prepared,key:selectedSubtitle) &&
             (prepared.video.map(receiverProfile.canCopy) ?? false) && startupRetry != .manualScan
         let hlsTrack = indexedLocal ? nil : progressiveCaptionTrack(in:prepared)
+        if progressiveStart,hlsTrack != nil {
+            PlaybackDiagnostics.record(.tracks,["phase":"hevc_progressive_text","subtitle":selectedSubtitle])
+        }
         if indexedLocal,!hasLoaded,!captionIsIndependent,embeddedCaptionTask==nil,
            startupRetry == nil || startupRetry == .bounded {
             cancelStartupText()

@@ -13,17 +13,27 @@ def check(directory):
     run('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=24000/1001:d=6',
         '-f', 'lavfi', '-i', 'anullsrc=cl=5.1:r=48000:d=6', '-i', 'input.srt',
         '-c:v', 'libx265', '-x265-params', 'pools=none:log-level=error:keyint=48',
-        '-c:a', 'ac3', '-c:s', 'srt', 'source.mkv')
+        '-c:a', 'ac3', '-c:s', 'srt', '-live', '1', 'source.mkv')
+    assert bytes.fromhex('1c53bb6b') not in Path(directory, 'source.mkv').read_bytes()
     run('ffmpeg', '-v', 'error', '-i', 'source.mkv', '-map', '0:v:0', '-map', '0:a:0',
         '-map', '0:s:0', '-c:v', 'copy', '-tag:v', 'hvc1', '-c:a', 'aac', '-ac', '2',
         '-b:a', '192k', '-c:s', 'webvtt', '-max_interleave_delta', '250000',
         '-flush_packets', '1', '-f', 'tee',
         "[select='v,a':f=hls:hls_time=1:hls_segment_type=fmp4:hls_list_size=60:"
-        "hls_flags=temp_file+split_by_time]video.m3u8|[select=s:f=webvtt:flush_packets=1]captions.vtt")
+        "master_pl_name=private.m3u8:hls_flags=temp_file]video.m3u8|[select=s:f=webvtt:flush_packets=1]captions.vtt")
+    master = Path(directory, 'private.m3u8').read_text()
+    assert 'CODECS="hvc1.' in master and 'mp4a.40.2' in master
+    assert 'Test' in Path(directory, 'captions.vtt').read_text()
     playlist = Path(directory, 'video.m3u8').read_text()
     assert '#EXT-X-MAP:URI="init.mp4"' in playlist
     segments = [line for line in playlist.splitlines() if line.endswith('.m4s')]
     assert segments[:3] == ['video0.m4s', 'video1.m4s', 'video2.m4s']
+    for name in segments:
+        Path(directory, 'one.mp4').write_bytes(Path(directory, 'init.mp4').read_bytes()
+                                              + Path(directory, name).read_bytes())
+        packets = json.loads(run('ffprobe', '-v', 'error', '-select_streams', 'v',
+                                 '-show_packets', '-of', 'json', 'one.mp4'))['packets']
+        assert 'K' in packets[0]['flags'], name
     Path(directory, 'start.mp4').write_bytes(b''.join(
         Path(directory, name).read_bytes() for name in ['init.mp4', *segments[:3]]))
     info = json.loads(run('ffprobe', '-v', 'error', '-show_streams', '-show_packets',

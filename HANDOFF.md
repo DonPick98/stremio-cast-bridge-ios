@@ -1,3 +1,7 @@
+## Classic 0.8.26 (124) · candidata per aggiornamento dalla 123 · CB-005 / CB-019 / CB-028
+
+HLS progressivo HEVC su Google TV, codec dal master FFmpeg, segmentazione sui fotogrammi chiave, controllo degli errori di lettura e nuova chiave cache. Prove desktop ClassicHEVCStartup, EmbeddedCaptionBatch, IndexedCaptionTests e campione in tempo reale senza indice superate. Verificare su iOS il master privato, la disponibilità dei log di FFmpegKit, la ripresa a 29:35, le battute a cavallo dei segmenti e il ritorno a Copy. Registro remoto da aggiornare.
+
 ## fix/embedded-caption-batch · base Classic 123 (6321802) · patch locale
 
 CB-005 / CB-028 / CB-019 · IMPLEMENTATO_DA_VERIFICARE · Da riportare nella issue #1.

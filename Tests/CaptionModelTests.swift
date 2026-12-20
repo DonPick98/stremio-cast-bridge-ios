@@ -14,6 +14,11 @@ import Foundation
         func match(_ tracks:[CaptionTrack],_ requested:RDTrack=vlc())->CaptionTrack? {
             try? CaptionCatalog(tracks:tracks,fonts:[]).startupTrack(ordinal:0,track:requested)
         }
+        let manifest = #"#EXT-X-STREAM-INF:BANDWIDTH=400000,CODECS="hvc1.1.4.L60.B01,mp4a.40.2""#
+        let codecs=try CaptionPlaylistWindow.codecs(master:manifest,hevc:true)
+        precondition(codecs=="hvc1.1.4.L60.B01,mp4a.40.2")
+        precondition((try? CaptionPlaylistWindow.codecs(master:manifest,hevc:false))==nil)
+        precondition((try? CaptionPlaylistWindow.codecs(master:"#EXTM3U",hevc:true))==nil)
         let items=[track(),track("eng",ordinal:1),track("ita","hdmv_pgs_subtitle",ordinal:2),
                    track(ordinal:3),track(ordinal:4),track(ordinal:5),track(ordinal:6)]
         let choices=items.map { RDTrack(key:"vlc_\($0.index)",language:"ita",label:"Italiano",codec:$0.codec) }

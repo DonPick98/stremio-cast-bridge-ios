@@ -173,14 +173,26 @@ import Foundation
         let masterText=try await read("master.m3u8")
         let earlyVideo=try await read("media.m3u8")
         let earlyCaption=try await read("cue0.vtt")
-        let ready=masterText.contains("TYPE=SUBTITLES") && !earlyVideo.contains("#EXT-X-ENDLIST") && earlyCaption.contains("\nEARLY\n")
+        let ready=masterText.contains("CODECS=") && masterText.contains("TYPE=SUBTITLES") && !earlyVideo.contains("#EXT-X-ENDLIST") && earlyCaption.contains("\nEARLY\n")
         while ProcessInfo.processInfo.systemUptime-start<22 {
             try Task.checkCancellation()
             if engine.failed {throw CaptionFailure.process}
             let text=try await read("text.m3u8")
             if text.contains("#EXT-X-ENDLIST") {
                 let phrases=try engine.progressiveCaptions?.phrases() ?? []
-                let silent=try await read("cue6.vtt")
+                // Keyframe-aligned segments no longer correspond to whole seconds.
+                var elapsed=0.0, index=0
+                var silent:String?
+                for line in text.components(separatedBy:"\n") where line.hasPrefix("#EXTINF:") {
+                    guard let seconds=Double(line.dropFirst(8).prefix(while:{$0 != ","})) else {throw CaptionFailure.document}
+                    if elapsed>=2 && elapsed+seconds<=9 {
+                        silent=try await read("cue\(index).vtt")
+                        break
+                    }
+                    elapsed += seconds
+                    index += 1
+                }
+                guard let silent else {throw CaptionFailure.document}
                 return (ready && !silent.contains("-->") && phrases.contains{$0.text=="LATE" && abs($0.start-9)<0.2},startSeconds)
             }
             try await Task.sleep(nanoseconds:250_000_000)

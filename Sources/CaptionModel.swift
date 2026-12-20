@@ -14,7 +14,7 @@ final class CaptionDocumentCache {
         prune()
     }
     static func key(input:URL,track:String)->String{
-        SHA256.hash(data:Data(("v3\n"+input.absoluteString+"\n"+track).utf8)).map{String(format:"%02x",$0)}.joined()
+        SHA256.hash(data:Data(("v4\n"+input.absoluteString+"\n"+track).utf8)).map{String(format:"%02x",$0)}.joined()
     }
     // Older, manually selected documents may have matched by VLC id alone.
     // Only verified startup tracks can populate this source/track-specific namespace.
@@ -94,6 +94,21 @@ enum DirectCaptionPolicy {
 }
 
 enum CaptionPlaylistWindow {
+    // Only copy the codec identifiers from the private FFmpeg master.
+    static func codecs(master:String,hevc:Bool) throws -> String {
+        guard master.utf8.count<=16384,
+              let variant=master.components(separatedBy:"\n").first(where:{$0.hasPrefix("#EXT-X-STREAM-INF:")}),
+              let field=variant.range(of:#"(?:,|:)CODECS="[^"]+""#,options:.regularExpression)
+        else {throw CaptionFailure.document}
+        let value=String(variant[field].dropFirst(9).dropLast())
+        let parts=value.split(separator:",",omittingEmptySubsequences:false).map(String.init)
+        let video=hevc ? #"^hvc1\.[A-Za-z0-9.]{3,80}$"# : #"^avc1\.[0-9A-Fa-f]{6}$"#
+        guard parts.count==2,parts.contains(where:{$0.range(of:video,options:.regularExpression) != nil}),
+              parts.contains(where:{$0.range(of:#"^mp4a\.40\.[0-9]{1,2}$"#,options:.regularExpression) != nil})
+        else {throw CaptionFailure.document}
+        return value
+    }
+
     // At 70 Mbit/s, thirty seconds of video alone exceed 250 MiB.
     // Shrink only history. Never delete buffered video ahead of the TV.
     static func historySeconds(bytes:Int) -> Double {

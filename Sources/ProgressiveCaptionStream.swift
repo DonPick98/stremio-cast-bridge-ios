@@ -32,6 +32,7 @@ import Foundation
     private var lastPlaylist = ""
     private var retainedBytes = 0
     private var tracksPublished = false
+    private var publishedTarget:Int?
     var onFailure:(() -> Void)?
 
     init(localIP:String,peer:String,track:CaptionTrack,delay:Double,packetResume:PacketCopyResume?) throws {
@@ -53,7 +54,7 @@ import Foundation
         let codec = track.isASS ? "ass":"webvtt"
         let journal = directory.appendingPathComponent("captions." + (track.isASS ? "ass":"vtt"))
         let video = directory.appendingPathComponent("video.m3u8")
-        let outputs = "[select='v,a':f=hls:hls_time=1:hls_segment_type=fmp4:hls_list_size=60:hls_flags=temp_file+split_by_time]"+video.path
+        let outputs = "[select='v,a':f=hls:hls_time=1:hls_segment_type=fmp4:hls_list_size=60:master_pl_name=private.m3u8:hls_flags=temp_file]"+video.path
             + "|[select=s:f=\(codec):flush_packets=1]"+journal.path
         var args=["-hide_banner","-nostdin","-loglevel","error","-y","-re"]
         if let packetResume {args += packetResume.inputArguments}
@@ -76,6 +77,7 @@ import Foundation
             guard ProcessInfo.processInfo.systemUptime-started < 14 else { throw CaptionFailure.timeout }
             let finished=producer.finished
             if finished && !producer.successful {producer.recordFailure("caption_hls_start");throw CaptionFailure.process}
+            if finished {try producer.checkDemux()}
             if try refresh(video:video,journal:journal,finished:finished) {break}
             guard !finished else {throw CaptionFailure.empty}
             try await Task.sleep(nanoseconds:150_000_000)
@@ -87,10 +89,10 @@ import Foundation
         boxes.consume(initialization)
         boxes.consume(try Data(contentsOf:directory.appendingPathComponent(first.segment.name),options:.mappedIfSafe))
         guard boxes.hasInit,!boxes.unknown,boxes.fragments>0 else {throw CaptionFailure.document}
-        if hevc {
-            guard try PlayableStreamHeader.check(initialization,contentType:"video/mp4",expectsHEVC:true)
-            else {throw CaptionFailure.document}
-        }
+        guard try PlayableStreamHeader.check(initialization,contentType:"video/mp4",expectsHEVC:hevc)
+        else {throw CaptionFailure.document}
+        let generated=try String(contentsOf:directory.appendingPathComponent("private.m3u8"),encoding:.utf8)
+        let codecs=try CaptionPlaylistWindow.codecs(master:generated,hevc:hevc)
         PlaybackDiagnostics.record(.prepare,["phase":"hls_start","codec":hevc ? "hevc":"h264",
             "bytes":String(first.bytes),"seconds":PlaybackDiagnostics.number(first.segment.duration),
             "offset":PlaybackDiagnostics.number(offset),"total":String(published.count)])
@@ -99,7 +101,7 @@ import Foundation
         #EXTM3U
         #EXT-X-VERSION:7
         #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",NAME="Sottotitoli integrati",LANGUAGE="\(language.isEmpty ? "und":language)",AUTOSELECT=YES,DEFAULT=YES,URI="text.m3u8"
-        #EXT-X-STREAM-INF:BANDWIDTH=\(max(1_000_000,bandwidth)),SUBTITLES="text"
+        #EXT-X-STREAM-INF:BANDWIDTH=\(max(1_000_000,bandwidth)),CODECS="\(codecs)",SUBTITLES="text"
         media.m3u8
 
         """
@@ -111,6 +113,7 @@ import Foundation
                     guard let self,let process=self.process else {return}
                     let finished=process.finished
                     if finished && !process.successful {process.recordFailure("caption_hls_run");throw CaptionFailure.process}
+                    if finished {try process.checkDemux()}
                     _ = try self.refresh(video:video,journal:journal,finished:finished)
                     if finished {return}
                 }
@@ -163,6 +166,10 @@ import Foundation
         previousManifest=playlist
         let next=firstSequence+published.count
         let (target,segments)=try CaptionPlaylistWindow.parse(playlist,next:next,publishedEnd:publishedEnd,delay:delay,finished:finished)
+        // Long GOPs would exceed the startup deadline at real-time input speed.
+        // Leave those sources on buffered copy. Keep TARGETDURATION stable.
+        let ceiling=publishedTarget ?? target
+        guard target<=3,segments.allSatisfy({$0.duration.rounded()<=Double(ceiling)}) else {throw CaptionFailure.timeout}
         let ready=segments.count
         if ready>0 {
             for relative in 0..<ready {
@@ -191,11 +198,12 @@ import Foundation
         guard retainedBytes <= 256*1024*1024 else {throw CaptionFailure.limit}
         guard !published.isEmpty else {return false}
         let span=(published.last?.segment.end ?? 0)-(published.first?.segment.start ?? 0)
-        tracksPublished = tracksPublished || finished || span >= Double(4*target)-0.02
+        tracksPublished = tracksPublished || finished || span >= Double(3*target)-0.02 && published.count>=3
         guard tracksPublished else {return false}
+        publishedTarget=ceiling
         let key="\(firstSequence):\(published.count):\(target):\(finished)"
         if key != lastPlaylist {
-            let prefix="#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:\(target)\n#EXT-X-MEDIA-SEQUENCE:\(firstSequence)\n"
+            let prefix="#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:\(ceiling)\n#EXT-X-MEDIA-SEQUENCE:\(firstSequence)\n"
             let suffix=finished ? "#EXT-X-ENDLIST\n":""
             let media=published.map {"#EXTINF:\($0.segment.duration),\n\($0.segment.name)\n"}.joined()
             let text=published.enumerated().map {"#EXTINF:\($0.element.segment.duration),\ncue\(firstSequence+$0.offset).vtt\n"}.joined()
