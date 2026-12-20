@@ -1,6 +1,8 @@
-# Cast Bridge iOS · Classic 0.8.26 (117)
+# Cast Bridge iOS · Classic 0.8.26 (118)
 
 [Checkpoint e istruzioni di prova](HANDOFF.md) · [Registro del team](https://github.com/DonPick98/stremio-cast-bridge-ios/issues/1)
+
+La 118 anticipa la preparazione della traccia integrata preferita e ottimizza la copia HEVC 4K. Tempi sullo schermo e consumi restano da misurare su dispositivo.
 
 ## Documentazione storica
 

@@ -1,3 +1,13 @@
+## Classic 0.8.26 (118) · test/classic-1-0 · 9b2dd68
+
+- [ ] CB-005 / CB-007 · P1 · IMPLEMENTATO_DA_VERIFICARE
+  Durante la riproduzione locale stabile con slot WebVTT e senza sottotitoli attivi, la 118 prova una volta per sorgente a preparare la traccia testuale preferita idonea. Conserva un solo documento completo fino a 1 MiB in memoria. Il menu può anticipare il tentativo. La scelta manuale resta disponibile. Tracce grafiche, indice mancante, lingua non riconosciuta e cache fredda possono richiedere altro tempo.
+  Confrontare sulla stessa scena una traccia esterna e una integrata con dialogo attivo. Registrare separatamente selezione, caption_memory_hit, local_caption_get e prima frase visibile. Ripetere dopo salto a 37 minuti, cambio lingua e disattivazione. Controllare che la sessione video resti la stessa e il testo precedente scompaia. Un GET da solo non prova la visualizzazione.
+- [ ] FT-007 / CB-014 · IMPLEMENTATO_DA_VERIFICARE
+  Per HEVC oltre 1080p fino a 3840×2160 compatibile con copia, con testo MKV candidato alla lettura indicizzata e avvio locale idoneo, verificare uhd_index_copy. Il controllo preliminare non garantisce un indice valido. Nessuna estensione della sovrimpressione rawvideo al 4K.
+  Dopo i primi 2 MiB la lettura HEVC ad alta risoluzione può arrivare a 256 KiB. Confrontare con 117 a parità di rete, sorgente e durata, misurando scritture per MiB, buffering, temperatura e batteria scollegata. Il precaricamento richiede primo piano e condizioni energetiche favorevoli. Nessuna stima di autonomia dai test sintetici.
+  Test ripetibile con node Tests/UHDTextCopyTests.mjs e FFmpeg con x265. Verifica 48 fotogrammi decodificati Main10, 3840×1604, AAC 6→2 e due testi distinti su file sintetico. La prova CLI è separata dalla verifica iPhone e TV.
+
 ## Classic 0.8.26 (117) · test/classic-1-0 · 8d31fe3
 
 - [ ] CB-021 · P1 · IMPLEMENTATO_DA_VERIFICARE · Sequenza video dopo il salto con sottotitoli sovrapposti
