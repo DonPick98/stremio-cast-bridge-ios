@@ -30,7 +30,8 @@ jobs:
           if test -f Tests/Classic/seek.swift; then
             sed -n '/^struct PlaybackProgressMonitor {/,/^}/p; /^enum CaptionWarmPolicy {/,/^}/p; /^struct LiveTextSlots {/,/^}/p; /^enum CaptionHLSRetry {/,/^}/p; /^enum PlaybackResume {/,/^}/p; /^struct PlaybackSeekIntent {/,/^}/p' Sources/PlaybackState.swift > "$RUNNER_TEMP/main.swift"
             sed -n '/^enum OverlaySeekPolicy {/,/^}/p' Sources/EmbeddedMediaEngine.swift >> "$RUNNER_TEMP/main.swift"
-            cat Tests/Classic/seek.swift >> "$RUNNER_TEMP/main.swift"
+            sed -n '/^enum BitmapCaptionCodec {/,/^}/p' Sources/RDNativeResolver.swift >> "$RUNNER_TEMP/main.swift"
+          cat Tests/Classic/seek.swift >> "$RUNNER_TEMP/main.swift"
             swift "$RUNNER_TEMP/main.swift"
           fi
           echo 'import Foundation' > "$RUNNER_TEMP/audio.swift"
@@ -44,12 +45,12 @@ jobs:
           mkdir Payload
           ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
           for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
-            test "$(plutil -extract CFBundleVersion raw "$p")" = 118
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 119
           done
-          zip -qry CastBridge-118-unsigned.ipa Payload
-          unzip -tq CastBridge-118-unsigned.ipa
+          zip -qry CastBridge-119-unsigned.ipa Payload
+          unzip -tq CastBridge-119-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Classic-118
-          path: CastBridge-118-unsigned.ipa
+          name: Classic-119
+          path: CastBridge-119-unsigned.ipa
           retention-days: 7

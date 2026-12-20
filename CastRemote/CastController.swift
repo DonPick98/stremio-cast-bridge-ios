@@ -272,6 +272,11 @@ import Network
     private var subtitleChoices = PlaybackRequestState()
     private var warmDocument:(cache:String,text:String)?
     private var automaticWarmSource:UUID?
+    private var missingCoverage:(key:String,time:Date)?
+    private func recentlyUnindexed(_ key:String)->Bool {
+        guard let miss=missingCoverage else{return false}
+        return CaptionWarmPolicy.skipIndex(key:key,miss:miss.key,elapsed:Date().timeIntervalSince(miss.time))
+    }
     private var menuCaptionTask:Task<Void,Never>?
     private var menuCaptionKey:String?
     private var menuCaptionToken=UUID()
@@ -303,7 +308,7 @@ import Network
         let track=media.subtitles[ordinal]
         guard SubtitleAutoSync.usableLabel(track.label),CastQualityPolicy.languageID(track.language) != nil else{return}
         let cache=CaptionDocumentCache.startupKey(input:media.directURL,downloadID:media.downloadID,ordinal:ordinal,track:track)
-        guard menuCaptionKey != cache,warmDocument?.cache != cache else{return}
+        guard menuCaptionKey != cache,warmDocument?.cache != cache,!recentlyUnindexed(cache) else{return}
         cancelMenuCaption()
         if let text=completeCaptionCache.get(cache) {
             warmDocument=(cache,text)
@@ -322,6 +327,10 @@ import Network
                 self.completeCaptionCache.put(text,key:cache)
                 PlaybackDiagnostics.record(.tracks,["phase":"menu_caption_ready","subtitle":key,"seconds":PlaybackDiagnostics.number(Date().timeIntervalSince(start))])
             } catch {
+                if let self,!Task.isCancelled,self.menuCaptionToken==token,self.sourceRequests.accepts(source),
+                   IndexedCaptionExtraction.failureCode(error)=="coverage" {
+                    self.missingCoverage=(cache,Date())
+                }
                 if !Task.isCancelled {PlaybackDiagnostics.record(.tracks,["phase":"menu_caption_miss","subtitle":key])}
             }
         }
@@ -3983,7 +3992,8 @@ import Network
         do{
             try Task.checkCancellation()
             let text:String
-            let cacheKey=indexOnly ? CaptionDocumentCache.startupKey(input:prepared.directURL,downloadID:prepared.downloadID,ordinal:ordinal,track:track)
+            let startupKey=CaptionDocumentCache.startupKey(input:prepared.directURL,downloadID:prepared.downloadID,ordinal:ordinal,track:track)
+            let cacheKey=indexOnly ? startupKey
                                    : CaptionDocumentCache.key(input:prepared.directURL,track:selected)
             if indexOnly,menuCaptionKey==cacheKey,let warming=menuCaptionTask {
                 await warming.value
@@ -3991,15 +4001,16 @@ import Network
                 try validateSource(token)
                 guard subtitleChoices.accepts(choice),selectedSubtitle==selected else{throw CancellationError()}
             }
-            if let warm=warmDocument,warm.cache==cacheKey {
+            if let warm=warmDocument,warm.cache==startupKey {
                 text=warm.text
                 PlaybackDiagnostics.record(.tracks,["phase":"caption_memory_hit","subtitle":selected])
             }
-            else if let cached=completeCaptionCache.get(cacheKey){
+            else if let cached=completeCaptionCache.get(startupKey) ?? (indexOnly ? nil : completeCaptionCache.get(cacheKey)){
                 text=cached
                 PlaybackDiagnostics.record(.tracks,["phase":"full_caption_cache","subtitle":selected])
             }
             else if indexOnly {
+                if recentlyUnindexed(cacheKey) {throw CaptionFailure.document}
                 subtitlePreparation="Cerco i sottotitoli nell’indice del file…"
                 text=try await CaptionExtractor.indexedStartupDocument(input:prepared.directURL,ordinal:ordinal,track:track)
                 try validateSource(token);try Task.checkCancellation()
@@ -4018,7 +4029,18 @@ import Network
                     self.subtitlePreparation=seconds<8 ? "Preparo la traccia selezionata…":"Leggo la traccia selezionata · \(seconds) s. Il video può continuare."
                 }
                 try validateSource(token);try Task.checkCancellation()
-                completeCaptionCache.put(text,key:cacheKey)
+                if let verified=try? catalog.startupTrack(ordinal:ordinal,track:track),
+                   CaptionWarmPolicy.reusable(origin:verified.sourceStartTime,sameTrack:verified==actual,bytes:text.utf8.count),
+                   RemoteTextStartup.indexCandidate(prepared,key:selected) {
+                    let startup=startupKey
+                    completeCaptionCache.put(text,key:startup)
+                    if subtitleChoices.accepts(choice),selectedSubtitle==selected {
+                        warmDocument=(startup,text)
+                        missingCoverage=nil
+                    }
+                } else {
+                    completeCaptionCache.put(text,key:cacheKey)
+                }
                 PlaybackDiagnostics.record(.tracks,["phase":"full_caption_selected","tracks":"1"])
 
             }

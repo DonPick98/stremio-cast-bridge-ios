@@ -119,3 +119,16 @@ func uhd(_ w:Int,_ h:Int,_ hevc:Bool=true,_ allowed:Bool=true,_ indexed:Bool=tru
 precondition(uhd(3840,1604) && uhd(3840,2160) && !uhd(1920,1080))
 precondition(!uhd(3840,1604,false) && !uhd(3840,1604,true,false) && !uhd(3840,1604,true,true,false))
 precondition(!uhd(4096,2160) && !uhd(0,2160))
+
+for codec in ["BDPG", "spu ", "PGS\0", "dvdsub", "S_VOBSUB", "S_HDMV/PGS", "dvbsub"] {
+    precondition(BitmapCaptionCodec.matches(codec))
+}
+for codec in ["subt","ass","unknown","pgs-extra"] {precondition(!BitmapCaptionCodec.matches(codec))}
+precondition(CaptionWarmPolicy.skipIndex(key:"a",miss:"a",elapsed:1))
+precondition(!CaptionWarmPolicy.skipIndex(key:"b",miss:"a",elapsed:1))
+precondition(!CaptionWarmPolicy.skipIndex(key:"a",miss:"a",elapsed:90))
+precondition(CaptionWarmPolicy.reusable(origin:0,sameTrack:true,bytes:1024))
+precondition(!CaptionWarmPolicy.reusable(origin:nil,sameTrack:true,bytes:1024))
+precondition(!CaptionWarmPolicy.reusable(origin:0,sameTrack:false,bytes:1024))
+precondition(!CaptionWarmPolicy.reusable(origin:1,sameTrack:true,bytes:1024))
+precondition(!CaptionWarmPolicy.reusable(origin:0,sameTrack:true,bytes:1048577))

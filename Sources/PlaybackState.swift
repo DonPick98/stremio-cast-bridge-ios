@@ -669,6 +669,13 @@ struct LiveTextSlots {
 }
 
 enum CaptionWarmPolicy {
+    static func reusable(origin:Double?,sameTrack:Bool,bytes:Int)->Bool {
+        guard let origin,sameTrack,abs(origin)<0.05 else{return false}
+        return (1...1_048_576).contains(bytes)
+    }
+    static func skipIndex(key:String,miss:String?,elapsed:Double)->Bool {
+        key == miss && elapsed >= 0 && elapsed < 90
+    }
     static func allowed(menu:Bool,foreground:Bool,stable:Bool,lowPower:Bool,
                         thermal:Int,battery:Float,charging:Bool) -> Bool {
         guard foreground,!lowPower,thermal<2 else{return false}

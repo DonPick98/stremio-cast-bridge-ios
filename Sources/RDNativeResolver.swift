@@ -353,6 +353,14 @@ struct VideoFormat: Equatable {
     }
 }
 
+enum BitmapCaptionCodec {
+    static func matches(_ raw:String)->Bool {
+        let codec=raw.lowercased().trimmingCharacters(in:CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
+        return ["bdpg","pgs","pgssub","hdmv_pgs_subtitle","s_hdmv/pgs",
+                "spu","vobsub","dvdsub","dvd_subtitle","s_vobsub","dvbs","dvbsub","dvb_subtitle"].contains(codec)
+    }
+}
+
 extension RDTrack {
     var canCopyForCast:Bool {
         ["aac","mp3"].contains(codec.lowercased()) && (1...2).contains(channels ?? 0)
@@ -365,7 +373,7 @@ extension RDTrack {
     }
 
     var isBitmapSubtitle:Bool {
-        ["bdpg","pgs","hdmv_pgs_subtitle","spu","vobsub","dvd_subtitle","dvbs","dvb_subtitle"].contains(codec.lowercased())
+        BitmapCaptionCodec.matches(codec)
     }
 }
 

@@ -17,7 +17,7 @@ final class CaptionDocumentCache {
         SHA256.hash(data:Data(("v3\n"+input.absoluteString+"\n"+track).utf8)).map{String(format:"%02x",$0)}.joined()
     }
     // Older, manually selected documents may have matched by VLC id alone.
-    // Only the indexed reader can populate this source/track-specific namespace.
+    // Only verified startup tracks can populate this source/track-specific namespace.
     static func startupKey(input:URL,downloadID:String?,ordinal:Int,track:RDTrack)->String {
         let fields=["indexed5",downloadID ?? "",String(ordinal),track.key,track.language.lowercased(),
                     CaptionTrack.canonicalCodec(track.codec),track.label]

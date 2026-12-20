@@ -24,7 +24,7 @@ import MobileVLCKit
                 let copyAudio = ["aac","mp3"].contains(audio.codec.lowercased()) && (audio.channels ?? 0) > 0 && (audio.channels ?? 0) <= 2
                 let repairAudio = AudioRepairPipe.required(audio.codec)
                 var attempts: [[String:String]] = []
-                let bitmap=subtitle?.codec.lowercased()=="bdpg"
+                let bitmap=subtitle?.isBitmapSubtitle == true
                 for mode in EmbeddedMediaEngine.modes(requiresVideo:original.requiresVideoConversion || burn,video:original.video,burn:burn,bitmap:bitmap) {
                     row["stage"] = "conversion"
                     let ext = mode == .softwareVP8 ? "webm" : "mp4"
