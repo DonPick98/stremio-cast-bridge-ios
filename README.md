@@ -1,6 +1,14 @@
-# Cast Bridge iOS · Classic 0.8.26 (121)
+# Cast Bridge iOS · Classic 0.8.26 (122)
 
 [Checkpoint e istruzioni di prova](HANDOFF.md) · [Registro del team](https://github.com/DonPick98/stremio-cast-bridge-ios/issues/1)
+
+## Aggiornamenti Classic da SideStore
+
+Per passare dalla 121 o da una build precedente, installare una volta la 122 o una Classic successiva usando lo stesso account SideStore, senza cancellare la copia precedente. In Preferenze app → Aggiornamenti verificare il canale «Classic · prova», attivare gli aggiornamenti automatici e selezionare SideStore.
+
+Al ritorno in primo piano Cast Bridge cerca nuove build, con almeno 90 secondi tra controlli riusciti. A riproduzione ferma, dopo il conto alla rovescia di 10 secondi, passa il link della nuova IPA a SideStore. Si può rinviare la singola build di un giorno. Con VoiceOver usare Aggiorna ora. Completare le eventuali conferme nello store. Il rinnovo della firma resta separato.
+
+Le prove pubbliche hanno tag classic-N e restano separate dal canale stabile. Il controllo si basa su versione e build, identità dell’app, versione iOS, URL e digest pubblicato su GitHub. Non inserire mai credenziali o impostazioni personali nelle build distribuite.
 
 La 121 cerca il testo MKV verificato prima di scegliere come riprodurre il video. Nel menu, a riproduzione ferma, **Prova senza Chromecast** misura il tempo di estrazione delle battute integrate da un campione locale.
 

@@ -1,3 +1,10 @@
+## Classic 0.8.26 (122) · test/classic-1-0 · c883625
+
+- [ ] CB-038 · P1 · IMPLEMENTATO_DA_VERIFICARE · Aggiornamenti Classic
+  La 121 interrogava releases/latest, limitato alla stabile 89. La 122 Classic usa le prerelease classic-N tra le ultime 20 pubblicazioni, con controllo di build, versione, manifest, URL, digest e bundle. Rinvio per singola build. Passaggio a SideStore in primo piano a riproduzione ferma. Installare una volta la 122 senza disinstallare la precedente. Per la prossima prova verificare 122 → build superiore, rinvio, ripresa, preferenze conservate e conferma in SideStore.
+  [CI](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50638097253) build e media-tests superati. Job di pubblicazione saltato perché attivato dopo avvio della run. [Prima prerelease](https://github.com/DonPick98/stremio-cast-bridge-ios/releases/tag/classic-122) pubblicata con Scripts/classic-release.py sulla IPA dei test. Verificati GET anonima e SHA256 2a9bfc34c096a7730e81da074272c870dc60a8555b608a561842af3b5b00cfc6. Latest stabile v0.8.26 invariata.
+  CAST_CLASSIC_PRERELEASES=enabled abilita la pubblicazione dopo entrambi i job verdi. Incrementare il numero in progetto e workflow a ogni nuova build. Mai riutilizzare un tag. Il ramo deve restare sulla revisione in prova fino alla pubblicazione. Non includere materiale privato. Verificare il primo job automatico sulla prossima build.
+
 ## Classic 0.8.26 (121) · test/classic-1-0 · 634667f
 
 [CI e IPA non firmata](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50623800751) superate. SHA256 857341CB5AC45665F5860697B0730AF3C374FEA1E8D78D2A580EF6E499DDD7F3. Test MKV superato anche con il JS estratto dal pacchetto. UI del laboratorio e tempi sulla TV da verificare.
