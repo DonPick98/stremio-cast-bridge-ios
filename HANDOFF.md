@@ -1,3 +1,12 @@
+## Classic 0.8.26 (120) · test/classic-1-0
+
+- [ ] CB-004 / CB-019 · P1 · IMPLEMENTATO_DA_VERIFICARE
+  Nei campioni Streamer 111 e 112 il lettore entra in kStarting e aggiorna la durata, senza prova di decodifica prima del recupero. Il rifiuto della sessione HLS locale successiva è un evento separato. Non è dimostrato un guasto Real-Debrid.
+  Con una nuova playlist RD, rd_segment controlla dal telefono fino a 512 byte del segmento alla posizione prevista, con timeout risorsa di 1,5 s. Solo HTTPS sullo stesso host, senza credenziali API o redirect. ts e mp4 identificano firme, non garantiscono la decodifica o l’accesso dalla TV. denied ed error_body interrompono il tentativo automatico. skipped e inconclusive lasciano provare la TV, inclusi master, segmenti cifrati, intervalli di byte e altri host.
+  Timeout nominale di LOAD automatico RD ridotto da 20 a 10 s. load_timeout distingue no_session e no_progress. load_idle_error intercetta un errore senza metadati dopo ACK solo per una sessione già osservata sul contenuto atteso. Verificare anche la ricezione di uno stato tardivo della sessione precedente.
+- [ ] CB-005 · P1 · IMPLEMENTATO_DA_VERIFICARE
+  Chromecast 3 è il riferimento. Su H.264 compatibile fino a 1080p privilegiare copia se serve il percorso locale e verificare avc_index_copy con testo MKV indicizzabile. Confrontare con 119 da zero e in ripresa a 37 minuti, misurando separatamente tempo al primo fotogramma, prima frase visibile e numero di LOAD. Controllare anche audio alternativo, riproduzione diretta e conversione RD esplicita. Lo Streamer è solo un controllo preliminare.
+
 ## Classic 0.8.26 (119) · test/classic-1-0 · ead6fb6
 
 - [ ] CB-005 / CB-007 · P1 · IMPLEMENTATO_DA_VERIFICARE

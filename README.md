@@ -1,6 +1,8 @@
-# Cast Bridge iOS · Classic 0.8.26 (119)
+# Cast Bridge iOS · Classic 0.8.26 (120)
 
 [Checkpoint e istruzioni di prova](HANDOFF.md) · [Registro del team](https://github.com/DonPick98/stremio-cast-bridge-ios/issues/1)
+
+La 120 privilegia la copia H.264 compatibile per Chromecast 3 e verifica i segmenti Real-Debrid idonei prima del caricamento. Le misure sul ricevitore sono ancora aperte.
 
 La 119 recupera alcuni MKV privi di SeekHead, riusa le tracce verificate dopo la lettura completa e riconosce ulteriori codici grafici. La 118 anticipa la preparazione della traccia integrata preferita e ottimizza la copia HEVC 4K. Tempi sullo schermo e consumi restano da misurare su dispositivo.
 
