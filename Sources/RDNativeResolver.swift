@@ -36,7 +36,9 @@ enum ClassicStartup {
         return nil
     }
     static func verdict(status:Int,prefix:[UInt8])->String {
-        if [401,403,404,410].contains(status){return "denied"}
+        // A phone Range request can be refused even when the TV's GET works.
+        if [401,403,416].contains(status){return "inconclusive"}
+        if [404,410].contains(status){return "denied"}
         guard status==200 || status==206 else{return "inconclusive"}
         let start=String(decoding:prefix.prefix(64),as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
         if start.hasPrefix("<html") || start.hasPrefix("<!doctype html") || start.hasPrefix("{"){return "error_body"}

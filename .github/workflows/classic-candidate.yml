@@ -2,7 +2,7 @@ name: Classic iOS candidate
 on:
   push:
     branches: [test/classic-1-0]
-    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'Tests/UHDTextCopyTests.mjs', 'Resources/MKVSubtitleExtractor.js', 'Tests/IndexedCaptionTests.mjs', 'Tests/CaptionModelTests.swift', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
+    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'ThirdParty/MKVSubtitleExtractor/**', 'Scripts/bundle-mkv-extractor.mjs', 'Resources/CastBridgeOfflineLab.*', 'Tests/IndexedCaptionNativeTests.swift', 'Tests/RemoteCaptionSlotTests.swift', 'Tests/ResolverTests.swift', 'Tests/UHDTextCopyTests.mjs', 'Resources/MKVSubtitleExtractor.js', 'Tests/IndexedCaptionTests.mjs', 'Tests/CaptionModelTests.swift', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
 permissions:
   contents: read
 concurrency:
@@ -16,6 +16,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.0'
+      - run: |
+          node Scripts/bundle-mkv-extractor.mjs
+          git diff --exit-code -- Resources/MKVSubtitleExtractor.js
       - run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg
       - run: node --test --test-concurrency=1 Tests/IndexedCaptionTests.mjs Tests/ProgressiveHLSCaptionTests.mjs Tests/FrameIdentityTests.mjs Tests/VideoQualityAuditTests.mjs Tests/DecoderTrialVerifierTests.mjs Tests/UHDTextCopyTests.mjs
   build:
@@ -42,17 +48,26 @@ jobs:
           "$RUNNER_TEMP/local-stream-tests"
           swiftc -parse-as-library Sources/RDNativeResolver.swift Sources/PlaybackPreferences.swift Sources/CaptionModel.swift Sources/PlayableStreamHeader.swift Sources/WebVTTTimeline.swift Sources/SubtitleDocument.swift Tests/CaptionModelTests.swift -o "$RUNNER_TEMP/caption-model-tests"
           "$RUNNER_TEMP/caption-model-tests"
+          node Tests/IndexedCaptionTests.mjs "$RUNNER_TEMP/indexed-fixtures"
+          swiftc -parse-as-library Sources/IndexedCaptionExtraction.swift Tests/IndexedCaptionNativeTests.swift -o "$RUNNER_TEMP/indexed-native-tests"
+          "$RUNNER_TEMP/indexed-native-tests" "$RUNNER_TEMP/indexed-fixtures/indexed-caption.mkv" Resources/MKVSubtitleExtractor.js
+          swiftc -parse-as-library Sources/RDNativeResolver.swift Sources/PlaybackPreferences.swift Sources/CaptionModel.swift Sources/PlayableStreamHeader.swift Sources/WebVTTTimeline.swift Sources/SubtitleDocument.swift Sources/SubtitleCatalog.swift Sources/PlaybackState.swift Sources/CastWire.swift Sources/CaptionHTTPServer.swift Tests/RemoteCaptionSlotTests.swift -o "$RUNNER_TEMP/remote-caption-tests"
+          "$RUNNER_TEMP/remote-caption-tests"
+          swiftc -parse-as-library Sources/RDNativeResolver.swift Tests/ResolverTests.swift -o "$RUNNER_TEMP/resolver-tests"
+          "$RUNNER_TEMP/resolver-tests"
           pod install --silent
           xcodebuild -quiet -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/out" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build
           mkdir Payload
           ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
           for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
-            test "$(plutil -extract CFBundleVersion raw "$p")" = 120
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 121
           done
-          zip -qry CastBridge-120-unsigned.ipa Payload
-          unzip -tq CastBridge-120-unsigned.ipa
+          cmp Resources/CastBridgeOfflineLab.mp4 Payload/CastRemote.app/CastBridgeOfflineLab.mp4
+          cmp Resources/CastBridgeOfflineLab.vtt Payload/CastRemote.app/CastBridgeOfflineLab.vtt
+          zip -qry CastBridge-121-unsigned.ipa Payload
+          unzip -tq CastBridge-121-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Classic-120
-          path: CastBridge-120-unsigned.ipa
+          name: Classic-121
+          path: CastBridge-121-unsigned.ipa
           retention-days: 7

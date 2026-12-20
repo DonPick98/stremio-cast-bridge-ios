@@ -1278,6 +1278,10 @@ import Network
             self.transferCheckpoint=(identity,now,metrics)
         }
     }
+    var canRunOfflineLab:Bool {
+        !busy && !hasLoaded && !loading && !loadPending && !checkingStream && !remotePreparing &&
+        !subtitleDownloadBusy && !playing && nativeEngine == nil
+    }
     func copyDiagnostics() {
         PlaybackDiagnostics.record(.snapshot,["phase":"copy","connected":String(connected),"local":String(localProcessing),"position":PlaybackDiagnostics.number(position),"duration":PlaybackDiagnostics.number(duration),"pending":String(loading || loadPending || checkingStream)])
         samplePlaybackEnergy()
@@ -2044,7 +2048,7 @@ import Network
         if let handoff {StremioSync.shared.suspendWatchSampling(type:handoff.type,videoID:handoff.id)}
         let receiverProfile = CastReceiverVideoProfile(modelName:castSession?.device.modelName)
         let direct = receiverProfile.supportsOriginal(prepared,audioKey:selectedAudio,modelName:castSession?.device.modelName)
-        prepareInitialCaption(in:prepared,direct:direct)
+        prepareInitialCaption(in:prepared)
         let overlayText = usesStreamingTextOverlay
         if !captionIsIndependent && !overlayText {promoteReadyEmbeddedText()}
         if captionIsIndependent, requestedPosition == nil, timeline.target == nil, timeline.queuedTarget == nil,
@@ -3846,7 +3850,7 @@ import Network
     }
     /// Old versions cached by URL and VLC id alone. On the first load neither
     /// that cache nor an unproven in-memory document may preempt verification.
-    private func prepareInitialCaption(in media:RDPreparedMedia,direct:Bool) {
+    private func prepareInitialCaption(in media:RDPreparedMedia) {
         guard !captionIsIndependent,selectedEmbeddedText,embeddedCaptionTask==nil,
               let ordinal=media.subtitles.firstIndex(where:{$0.key==selectedSubtitle}) else{return}
         let track=media.subtitles[ordinal]
@@ -3858,20 +3862,23 @@ import Network
         if startupRetry != nil || startupText != nil {
             extractedCaptionText=nil;extractedCaptionKey="";return
         }
-        let key:String
-        if !hasLoaded {
-            extractedCaptionText=nil;extractedCaptionKey=""
-            // The RD task owns its warm lookup too, under the same session,
-            // source, track, timing and LOAD guards as a fresh document.
-            if !forceLocalPlayback,!conversionApproved,!awaitingQualityChoice,
-               CastQualityPolicy.shouldTryRemote(media:media,audio:selectedAudio,subtitle:selectedSubtitle,
-                                                   direct:direct,alreadyAttempted:triedPreferredRemote) {return}
-            guard RemoteTextStartup.indexCandidate(media,key:track.key),CastQualityPolicy.languageID(track.language) != nil,
-                  SubtitleAutoSync.usableLabel(track.label) else{return}
-            key=CaptionDocumentCache.startupKey(input:media.directURL,downloadID:media.downloadID,ordinal:ordinal,track:track)
-        } else {
-            key=CaptionDocumentCache.key(input:media.directURL,track:track.key)
+        // Consult the verified document before choosing a remote or burn-in
+        // route. A seek must not discard a completed track or repeat demux.
+        let startupKey=CaptionDocumentCache.startupKey(input:media.directURL,downloadID:media.downloadID,ordinal:ordinal,track:track)
+        if RemoteTextStartup.indexCandidate(media,key:track.key),
+           CastQualityPolicy.languageID(track.language) != nil,SubtitleAutoSync.usableLabel(track.label),
+           let ready=(warmDocument?.cache == startupKey ? warmDocument?.text:nil) ?? completeCaptionCache.get(startupKey) {
+            warmDocument=(startupKey,ready)
+            extractedCaptionText=ready;extractedCaptionKey=track.key;extractedCaptionLanguage=track.language
+            if CaptionTrack.canonicalCodec(track.codec)=="ass" {
+                exactASSDocument=(sourceRequests.generation,subtitleChoices.generation,track.key)
+            }
+            PlaybackDiagnostics.record(.tracks,["phase":"caption_ready_before_route","subtitle":track.key])
+            promoteReadyEmbeddedText()
+            return
         }
+        guard hasLoaded else { extractedCaptionText=nil;extractedCaptionKey="";return }
+        let key=CaptionDocumentCache.key(input:media.directURL,track:track.key)
         guard let cached=completeCaptionCache.get(key) else{return}
         extractedCaptionText=cached;extractedCaptionKey=track.key;extractedCaptionLanguage=track.language
         promoteReadyEmbeddedText()

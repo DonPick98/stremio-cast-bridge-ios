@@ -17,6 +17,23 @@ export async function indexedText(url:string,ordinal:number,language:string,form
   const reader=new RangeReader(url);
   await reader.init();
   const seg=await parseSegment(reader);
+  // A missing SeekHead need not mean missing cues. Walk only declared
+  // top-level boundaries, never search inside compressed media for IDs.
+  const needed=new Set([0x1654AE6B,0x1254C367,0x1C53BB6B]);
+  for(const entry of seg.seekEntries)needed.delete(entry.id);
+  if(needed.size){
+    const base=seg.segmentDataOffset,end=base+seg.segmentDataSize;
+    if(!Number.isSafeInteger(end)||end>reader.size)throw Error('index');
+    let at=base;
+    for(let i=0;i<16 && at<end && needed.size;i++){
+      const h=parseElementHeader(await reader.read(at,Math.min(12,end-at),true),0);
+      const next=at+h.dataOffset+h.dataSize;
+      if(h.unknownSize||!Number.isSafeInteger(next)||next<=at||next>end)throw Error('index');
+      if(needed.delete(h.id))seg.seekEntries.push({id:h.id,position:at-base});
+      at=next;
+    }
+    if(needed.size)throw Error('index');
+  }
   const seek=(id:number)=>{const e=seg.seekEntries.find(x=>x.id===id);if(!e)throw Error('index');return e.position+seg.segmentDataOffset;};
   async function element(at:number) {
     const h=parseElementHeader(await reader.read(at,12),0);

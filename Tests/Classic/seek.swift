@@ -143,7 +143,10 @@ for bad in ["https://other.example.test/a","http://stream.example.test/a","//use
 precondition(ClassicStartup.segment("#EXT-X-BYTERANGE:32\n"+rdList,base:rdBase,position:0)==nil)
 precondition(ClassicStartup.verdict(status:206,prefix:[0x47]+Array(repeating:0,count:187)+[0x47])=="ts")
 precondition(ClassicStartup.verdict(status:200,prefix:Array("1234moof".utf8))=="mp4")
-precondition(ClassicStartup.verdict(status:403,prefix:[])=="denied")
+for status in [401,403,416] {
+    precondition(ClassicStartup.verdict(status:status,prefix:Array("<html>".utf8))=="inconclusive")
+}
+for status in [404,410] { precondition(ClassicStartup.verdict(status:status,prefix:[])=="denied") }
 precondition(ClassicStartup.verdict(status:416,prefix:[])=="inconclusive")
 precondition(ClassicStartup.verdict(status:200,prefix:Array("<HTML>".utf8))=="error_body")
 precondition(ClassicStartup.currentError(pending:true,accepted:true,seen:15,session:15,missingInfo:true))

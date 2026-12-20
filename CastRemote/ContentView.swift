@@ -21,13 +21,14 @@ struct ContentView: View {
         autoUpdate && updatePhase == .active && !cast.blocksAutomaticUpdate &&
         !showPreferences && !showEpisodes && !cast.showSetup && !showTrackOptions &&
         !showSubtitleAppearance && !showOnlineSubtitles && !showSubtitleSync &&
-        trackPicker == nil && sourcePicker == nil && stopRevision == nil && !diagnosticsCopied
+        trackPicker == nil && sourcePicker == nil && stopRevision == nil && !diagnosticsCopied && !showOfflineLab
     }
     @State private var showTrackOptions = false
     @State private var showSubtitleAppearance = false
     @State private var showOnlineSubtitles = false
     @State private var autoStartSubtitles = false
     @State private var showSubtitleSync = false
+    @State private var showOfflineLab = false
     @State private var diagnosticsCopied = false
     @State private var showPreferences=false
     @State private var showEpisodes=false
@@ -139,6 +140,7 @@ struct ContentView: View {
             .onChange(of: cast.upcomingEpisode?.id) { next in
                 if next != nil { sourcePicker = nil }
             }
+            .sheet(isPresented:$showOfflineLab) { ClassicOfflineLabView().environmentObject(cast) }
             .alert("Diagnostica copiata",isPresented:$diagnosticsCopied) {
                 Button("OK",role:.cancel) { }
             } message: {
@@ -324,6 +326,7 @@ struct ContentView: View {
             Button("Preferenze app") { showPreferences=true }
             Button { showSubtitleAppearance = true } label: { Label("Aspetto sottotitoli",systemImage:"textformat.size") }
             Button { cast.showSetup = true } label: { Label("Configura sorgenti",systemImage:"link") }
+            Button("Prova senza Chromecast") { showOfflineLab=true }.disabled(!cast.canRunOfflineLab)
             Button { cast.copyDiagnostics(); diagnosticsCopied = true } label: {
                 Label("Copia diagnostica", systemImage: "doc.on.doc")
             }.accessibilityIdentifier("copy-diagnostics")
@@ -2046,3 +2049,53 @@ private struct EpisodePickerView:View {
 }
 
 
+
+private struct ClassicOfflineLabView: View {
+    @EnvironmentObject private var cast: CastController
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var offlineLab = OfflinePlaybackLab()
+
+    @State private var exportLab = false
+    @State private var labExportFailed = false
+
+    private var allowOfflineLab: Bool {
+        scenePhase == .active && cast.canRunOfflineLab
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Prova locale") {
+                    Button("Prova senza Chromecast") {
+                        if allowOfflineLab { offlineLab.begin() }
+                    }.disabled(!allowOfflineLab || offlineLab.running)
+                     .accessibilityIdentifier("offline-lab-start")
+                    Text("Usa solo un campione incluso nell’app. Nessuna TV o rete utilizzata dal test.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if offlineLab.running {
+                        Button("Interrompi prova") { offlineLab.cancel() }
+                    }
+                    if offlineLab.running || offlineLab.report != nil {
+                        ForEach(offlineLab.steps) { step in
+                            LabeledContent(step.stage.label, value:step.result.label)
+                        }
+                    }
+                    if offlineLab.report != nil {
+                        Button("Esporta rapporto LAB") { exportLab=true }
+                    }
+                }
+            }
+            .navigationTitle("Prova locale")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
+        }
+            .fileExporter(isPresented:$exportLab,document:offlineLab.report.map {OfflineLabDocument(data:$0)},
+                          contentType:.json,defaultFilename:"CastBridge-LAB") { result in
+                if case .failure = result { labExportFailed=true }
+            }
+            .alert("Rapporto non esportato",isPresented:$labExportFailed) { Button("OK",role:.cancel){} }
+            .onChange(of: allowOfflineLab) { if !$0 {offlineLab.cancel()} }
+            .onChange(of: cast.sourceRevision) { _ in offlineLab.cancel();dismiss() }
+            .onDisappear { offlineLab.cancel() }
+    }
+}
