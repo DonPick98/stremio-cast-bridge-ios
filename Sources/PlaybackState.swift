@@ -228,20 +228,29 @@ struct PlaybackRecoveryState {
     private(set) var pending = false
     private(set) var attempts = 0
     let limit = 2
+    private var captionFallbackPending = false
+    private var exhaustionReported = false
+    mutating func reportExhaustion() -> Bool {
+        guard attempts >= limit, !pending, !exhaustionReported else { return false }
+        exhaustionReported = true
+        return true
+    }
     func retrySameProducer(mode:String,code:Int64?)->Bool {
         // AVERROR_EXTERNAL identifies a backend failure, not a receiver codec
         // rejection. Allow one fresh H264 producer before changing formats.
         attempts==0 && !pending && mode=="ffmpegH264" && code == -542398533
     }
-    mutating func request() -> Bool {
-        guard attempts < limit else { return false }
+    mutating func request(captionFallback:Bool = false) -> Bool {
+        if pending { return true }
+        captionFallbackPending = captionFallback && attempts == limit
+        guard attempts < limit || captionFallbackPending else { return false }
         pending = true; return true
     }
     mutating func begin(connected:Bool, blocked:Bool) -> Bool {
-        guard pending, connected, !blocked, attempts < limit else { return false }
-        pending = false; attempts += 1; return true
+        guard pending, connected, !blocked, attempts < limit || captionFallbackPending else { return false }
+        captionFallbackPending = false; pending = false; attempts += 1; return true
     }
-    mutating func reset() { pending = false; attempts = 0 }
+    mutating func reset() { self = Self() }
 }
 
 /// Reconnecting without media is not evidence that the caption transport failed.

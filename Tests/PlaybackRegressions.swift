@@ -376,7 +376,12 @@ import Foundation
         precondition(!recovery.begin(connected:true,blocked:false))
         precondition(recovery.request() && recovery.begin(connected:true,blocked:false))
         precondition(!recovery.request(),"A persistent failure must not loop forever")
-        recovery.reset();precondition(recovery.request())
+        precondition(recovery.request(captionFallback:true))
+        precondition(!recovery.begin(connected:false,blocked:false))
+        precondition(recovery.request() && recovery.begin(connected:true,blocked:false))
+        precondition(recovery.attempts == 3 && !recovery.request(captionFallback:true))
+        precondition(recovery.reportExhaustion() && !recovery.reportExhaustion())
+        recovery.reset();precondition(recovery.request() && !recovery.reportExhaustion())
 
         // A reconnect can precede the receiver's first media status. Keep
         // delivery through that gap and never reload over another program.

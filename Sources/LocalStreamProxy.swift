@@ -244,6 +244,9 @@ final class LocalStreamProxy: @unchecked Sendable {
         var sending = false
         var streaming = false
         var lastData = Date()
+        var method:String?
+        var sentBytes=0
+        var replied=false
         var mediaBoxes = LocalMediaCanaryBoxes()
         var observeMediaBoxes = false
         init(_ client: NWConnection) { self.client = client }
@@ -408,11 +411,16 @@ final class LocalStreamProxy: @unchecked Sendable {
         listener?.stateUpdateHandler = nil; listener?.newConnectionHandler = nil
         listener?.cancel(); listener = nil
         let c = opening; opening = nil; c?.resume(throwing:LocalStreamError.listener)
-        for pair in pairs.values { pair.client.stateUpdateHandler = nil; pair.producer?.stateUpdateHandler = nil; pair.client.cancel(); pair.producer?.cancel() }
-        pairs.removeAll()
+        for id in Array(pairs.keys) { close(id,reason:"stop") }
     }
-    private func close(_ id: UUID) {
+    private func close(_ id: UUID,reason:String="interrupted") {
         guard let pair = pairs.removeValue(forKey:id) else { return }
+        if let method=pair.method {
+            let fields=["phase":"proxy_close","kind":method,"request":String(id.uuidString.prefix(8)),
+                        "result":reason,"bytes":String(pair.sentBytes),"status":pair.replied ? "200":"0",
+                        "fragmentsSentMax":String(pair.mediaBoxes.fragments)]
+            Task { @MainActor in PlaybackDiagnostics.record(.load,fields) }
+        }
         pair.client.stateUpdateHandler = nil; pair.producer?.stateUpdateHandler = nil
         pair.client.cancel(); pair.producer?.cancel()
     }
@@ -433,7 +441,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         client.stateUpdateHandler = { [weak self] state in
             guard let self, case let .failed(error) = state else { return }
             if self.pairs[id]?.streaming == true { self.observeReceiverError(error) }
-            self.close(id)
+            self.close(id,reason:"receiver_error")
         }
         client.start(queue:queue)
         request(id,buffer:Data())
@@ -465,6 +473,24 @@ final class LocalStreamProxy: @unchecked Sendable {
         if values.isEmpty {return "none"}
         return values==["bytes=0-"] ? "zero" : "other"
     }
+    // Only numeric bounds from a single byte range may enter diagnostics.
+    static func rangeBounds(_ request:Data) -> [String:String] {
+        let lines=String(decoding:request,as:UTF8.self).components(separatedBy:"\r\n").dropFirst()
+        let ranges=lines.compactMap { line -> String? in
+            guard let colon=line.firstIndex(of:":"),
+                  line[..<colon].trimmingCharacters(in:.whitespaces).lowercased()=="range" else {return nil}
+            return line[line.index(after:colon)...].trimmingCharacters(in:.whitespaces).lowercased()
+        }
+        guard ranges.count==1,ranges[0].hasPrefix("bytes=") else {return [:]}
+        let parts=ranges[0].dropFirst(6).split(separator:"-",omittingEmptySubsequences:false)
+        guard parts.count==2 else {return [:]}
+        var fields=[String:String]()
+        for (key,value) in zip(["rangeStart","rangeEnd"],parts) where !value.isEmpty {
+            guard let number=UInt64(value) else {return [:]}
+            fields[key]=String(number)
+        }
+        return fields
+    }
     private func countMediaGET(_ request:Data) {
         let kind=Self.canaryRangeKind(request)
         guard localMediaCanary.count < 1_000_000 else {return}
@@ -474,8 +500,12 @@ final class LocalStreamProxy: @unchecked Sendable {
         case "zero": localMediaCanary.zero += 1
         default: localMediaCanary.other += 1}
     }
-    private func noteSuccessfulMediaBody(_ body:Data, pair:Pair, header:Data?=nil) {
+    private func noteSuccessfulMediaBody(_ body:Data, id:UUID, pair:Pair, header:Data?=nil) {
+        pair.sentBytes += body.count
         if let header {
+            pair.replied=true
+            let count=body.count
+            Task { @MainActor in PlaybackDiagnostics.record(.load,["phase":"proxy_response","request":String(id.uuidString.prefix(8)),"status":"200","bytes":String(count)]) }
             let utf8=String(data:header,encoding:.utf8)?.lowercased() ?? ""
             pair.observeMediaBoxes=contentType=="video/mp4" && !utf8.isEmpty &&
                 !utf8.contains("\r\ntransfer-encoding:") && !utf8.contains("\r\ncontent-encoding:")
@@ -517,6 +547,11 @@ final class LocalStreamProxy: @unchecked Sendable {
                             }
                         } else {
                             if method=="GET" { self.countMediaGET(received) }
+                            pair.method=method
+                            let range=Self.canaryRangeKind(received)
+                            let fields=Self.rangeBounds(received).merging(["phase":"proxy_request",
+                                "request":String(id.uuidString.prefix(8)),"kind":method,"mode":range]) { _,new in new }
+                            Task { @MainActor in PlaybackDiagnostics.record(.load,fields) }
                             self.connectProducer(id,method:method)
                         }
                     }
@@ -558,7 +593,10 @@ final class LocalStreamProxy: @unchecked Sendable {
         guard let pair = pairs[id], let port = NWEndpoint.Port(rawValue:producerPort) else { close(id); return }
         if method == "HEAD" {
             let header = Data("HTTP/1.1 200 OK\r\n\(CastWire.localMediaCORS)Content-Type: \(contentType)\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
-            pair.client.send(content:header,contentContext:.finalMessage,isComplete:true,completion:.contentProcessed { [weak self] _ in self?.close(id) })
+            pair.client.send(content:header,contentContext:.finalMessage,isComplete:true,completion:.contentProcessed { [weak self] error in
+                pair.replied=error==nil
+                self?.close(id,reason:error==nil ? "complete":"receiver_error")
+            })
             return
         }
         mediaRequested = true
@@ -574,9 +612,9 @@ final class LocalStreamProxy: @unchecked Sendable {
             pair.client.send(content:stream.header+stream.body,contentContext:stream.complete ? .finalMessage : .defaultMessage,isComplete:true,completion:.contentProcessed { [weak self] error in
                 guard let self else { return }
                 self.observeReceiverError(error)
-                if error==nil,self.pairs[id] === pair {self.noteSuccessfulMediaBody(stream.body,pair:pair,header:stream.header)}
+                if error==nil,self.pairs[id] === pair {self.noteSuccessfulMediaBody(stream.body,id:id,pair:pair,header:stream.header)}
                 self.trace("warm send done error=\(String(describing:error))")
-                if error != nil || stream.complete { self.close(id) } else { self.pipe(id) }
+                if error != nil || stream.complete { self.close(id,reason:error==nil ? "complete":"receiver_error") } else { self.pipe(id) }
             })
             return
         }
@@ -603,9 +641,9 @@ final class LocalStreamProxy: @unchecked Sendable {
             do {
                 if let (header,body) = try Self.responseHeader(received,contentType:self.contentType) {
                     pair.client.send(content:header+body,contentContext:complete ? .finalMessage : .defaultMessage,isComplete:complete,completion:.contentProcessed { error in
-                        if error==nil,self.pairs[id] === pair {self.noteSuccessfulMediaBody(body,pair:pair,header:header)}
-                        if error != nil { self.close(id) }
-                        else if complete { self.close(id) }
+                        if error==nil,self.pairs[id] === pair {self.noteSuccessfulMediaBody(body,id:id,pair:pair,header:header)}
+                        if error != nil { self.close(id,reason:"receiver_error") }
+                        else if complete { self.close(id,reason:"complete") }
                         else { self.pipe(id) }
                     })
                 } else if error != nil || complete { self.close(id) }
@@ -635,9 +673,9 @@ final class LocalStreamProxy: @unchecked Sendable {
                 if error == nil {
                     if let data,!data.isEmpty {self.mediaWrites += 1}
                     self.deliveredBytes += data?.count ?? 0
-                    if let data,self.pairs[id] === pair {self.noteSuccessfulMediaBody(data,pair:pair)}
+                    if let data,self.pairs[id] === pair {self.noteSuccessfulMediaBody(data,id:id,pair:pair)}
                 }
-                if error != nil || complete { self.close(id) } else { self.pipe(id) }
+                if error != nil || complete { self.close(id,reason:error==nil ? "complete":"receiver_error") } else { self.pipe(id) }
             })
         }
     }

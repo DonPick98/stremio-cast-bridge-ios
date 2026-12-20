@@ -16,6 +16,13 @@ import Foundation
         for raw in ["GET /wrong HTTP/1.1\r\n\r\n", "POST \(path) HTTP/1.1\r\n\r\n", "GET \(path) HTTP/1.1\r\n\r\nsecond request",String(repeating:"X",count:8193)] {
             do { _ = try LocalStreamProxy.method(Data(raw.utf8),path:path); fatalError("Unexpected request accepted") } catch LocalStreamError.request {}
         }
+        func bounds(_ value:String) -> [String:String] {
+            LocalStreamProxy.rangeBounds(Data("GET /private HTTP/1.1\r\nRange: \(value)\r\n\r\n".utf8))
+        }
+        precondition(bounds("bytes=7-12")==["rangeStart":"7","rangeEnd":"12"])
+        precondition(bounds("bytes=0-")==["rangeStart":"0"])
+        precondition(bounds("bytes=-32")==["rangeEnd":"32"])
+        precondition(bounds("bytes=0-12,14-15").isEmpty && bounds("bytes=private-").isEmpty)
         let media = Data([0,0,0,24,102,116,121,112])
         let upstream = Data("HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nSet-Cookie: private\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)+media
         let (header,body) = try LocalStreamProxy.responseHeader(upstream)!

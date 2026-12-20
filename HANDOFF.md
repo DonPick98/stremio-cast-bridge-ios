@@ -1,3 +1,24 @@
+## Classic 122 · fix/cast-stall-122 · base e2bd615 · modifica locale
+
+CB-004 / CB-019 · P1 · IMPLEMENTATO_DA_VERIFICARE · Da riportare nella issue #1.
+Sessione 20 dicembre, 16:29:43–16:30:26 UTC. Timeout RD, copy fermo per 11,95 s,
+LOAD HLS codice 30, doppio esaurimento. La causa dello stallo copy resta incerta.
+CastController ripete una sola volta la verifica RD automatica scaduta, poi usa
+il percorso originale al secondo timeout. PlaybackRecoveryState ammette un solo
+tentativo aggiuntivo senza testo per il primo errore HLS idoneo e deduplica
+l'esaurimento. ProgressiveCaptionStream verifica init e primo frammento.
+LocalStreamProxy registra Range numerico e byte accettati dallo stack di rete,
+che non provano la decodifica sulla TV.
+
+Superati Tests/ClassicHEVCStartup.py, Tests/ProgressiveHLSCaptionTests.mjs
+senza browser e git diff --check. Nessun nuovo errore nel confronto sintattico
+Swift con tree-sitter. Mancano compilazione Xcode, test Swift e prova fisica.
+Ripetere da 29:36 con seconda traccia AC3 e testo integrato su Google TV.
+Verificare avanzamento oltre 60 s anche a schermo bloccato, audio e posizione,
+un solo recupero aggiuntivo senza testo e al massimo un exhausted per ciclo.
+Controllare proxy_request, proxy_response, proxy_close e hls_start.
+Nessuna nuova build distribuita.
+
 ## Classic 0.8.26 (122) · test/classic-1-0 · c883625
 
 - [ ] CB-038 · P1 · IMPLEMENTATO_DA_VERIFICARE · Aggiornamenti Classic

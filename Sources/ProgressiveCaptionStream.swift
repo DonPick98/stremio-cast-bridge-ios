@@ -80,6 +80,20 @@ import Foundation
             guard !finished else {throw CaptionFailure.empty}
             try await Task.sleep(nanoseconds:150_000_000)
         }
+        // Inspect only the first published fragment, before advertising the master.
+        guard let first=published.first else {throw CaptionFailure.empty}
+        let initialization=try Data(contentsOf:directory.appendingPathComponent("init.mp4"),options:.mappedIfSafe)
+        var boxes=LocalMediaCanaryBoxes()
+        boxes.consume(initialization)
+        boxes.consume(try Data(contentsOf:directory.appendingPathComponent(first.segment.name),options:.mappedIfSafe))
+        guard boxes.hasInit,!boxes.unknown,boxes.fragments>0 else {throw CaptionFailure.document}
+        if hevc {
+            guard try PlayableStreamHeader.check(initialization,contentType:"video/mp4",expectsHEVC:true)
+            else {throw CaptionFailure.document}
+        }
+        PlaybackDiagnostics.record(.prepare,["phase":"hls_start","codec":hevc ? "hevc":"h264",
+            "bytes":String(first.bytes),"seconds":PlaybackDiagnostics.number(first.segment.duration),
+            "offset":PlaybackDiagnostics.number(offset),"total":String(published.count)])
         let language=SubtitleLanguage.code(track.language).filter {$0.isASCII && ($0.isLetter || $0 == "-")}
         let master="""
         #EXTM3U
