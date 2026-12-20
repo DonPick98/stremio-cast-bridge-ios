@@ -1,4 +1,4 @@
-# Cast Bridge iOS · Classic 0.8.26 (116)
+# Cast Bridge iOS · Classic 0.8.26 (117)
 
 [Checkpoint e istruzioni di prova](HANDOFF.md) · [Registro del team](https://github.com/DonPick98/stremio-cast-bridge-ios/issues/1)
 

@@ -1,3 +1,26 @@
+## Classic 0.8.26 (117) · test/classic-1-0 · 8d31fe3
+
+- [ ] CB-021 · P1 · IMPLEMENTATO_DA_VERIFICARE · Sequenza video dopo il salto con sottotitoli sovrapposti
+- [ ] CB-005 · P1 · IMPLEMENTATO_DA_VERIFICARE · Testo visibile nel campione sintetico. Resta il collaudo del cambio rapido sul ricevitore reale.
+
+[IPA unsigned e test Classic](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50556609721) · [simulatore finale](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50556593148) · [riferimento 116](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50549735650).
+
+Filmato sintetico HEVC 1920×1080 a 24000/1001 fps, seconda traccia EAC3 a 440 Hz, testo ASS tra 6 e 9 s. Salto a 3,25 s. I numeri indicano il primo fotogramma e il totale decodificato.
+
+| Configurazione | 116 | 117 con I420 locale | Esito 117 |
+|---|---|---|---|
+| baseline | 73 / 213 | 79 / 210 | Superato |
+| software | 73 / 212 | 79 / 210 | Superato |
+| clock | 73 / 213 | 79 / 210 | Superato |
+| software-clock | 73 / 213 | 79 / 210 | Superato |
+| libass, controllo | 79 / 210 | 79 / 210 | Superato |
+
+EmbeddedMediaEngine e AudioRepairPipe spostano la decodifica HEVC prima di VLC per questa classe di salti. FFmpeg elimina il preroll e passa fotogrammi I420 su loopback. VLC non forza più una seconda frequenza. La distinzione software/default riguarda le opzioni VLC a valle, non due diversi decoder HEVC. Il percorso dell’app usa il clock fine. Restano esclusi 4K, formati a cadenza variabile, oltre 24,01 fps, PGS, copia diretta, WebVTT e il secondo tentativo normalizzato. L’ingresso grezzo richiede circa 75 MB/s interni nel caso 1080p24. Verificare su dispositivo consumo, temperatura, fluidità prolungata, resa colore e salti ripetuti. Nessun test TV effettuato per la 117.
+
+[Prima prova](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50553679423) e [correzione della cadenza](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50555115168). Il verificatore richiede tutte le nove uscite, sequenza, tono e pixel prima, durante e dopo il testo. Per I420 richiede anche il conteggio esatto. FFV1, sperimentale, conserva 209 fotogrammi consecutivi entro la tolleranza preesistente. Non è attivo nella release.
+
+IPA SHA256 581D98477999E4E82F342FA6D24F1545A50FD9BD4F58CF8A5ADC830DB0561042. Restano aperti i controlli fisici del checkpoint 116. Nessuna release stabile.
+
 ## Classic 0.8.26 (116) · test/classic-1-0 · 0c0e451
 
 Priorità al cambio dei sottotitoli integrati con video in riproduzione. [Build 115](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50548984509) e [116](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50549681642) superate. IPA 116 unsigned, SHA256 BA457914B70CF5C24BDD9A038BA30D2B9D597F0624621CCA032CBFD279B2BC98.
