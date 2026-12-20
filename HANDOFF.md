@@ -1,3 +1,9 @@
+## fix/embedded-caption-batch · base Classic 123 (6321802) · patch locale
+
+CB-005 / CB-028 / CB-019 · IMPLEMENTATO_DA_VERIFICARE · Da riportare nella issue #1.
+20 dicembre, 16:56:10 UTC. HLS rifiutato, Copy avanza, testo non attivo dopo errore indice alle 16:56:24.
+Preferire Copy su Google TV con HEVC copiabile e testo integrato quando serve adattare il file. Verificare hevc_text_copy, caption_index_failed e il codice specifico, poi Riprova sottotitoli dal file, caption_scan_ready e cambio traccia senza nuovo LOAD. Controllare le battute sulla TV, anche dopo seek. In caso di errore di gruppo, il successivo tentativo manuale usa solo la traccia richiesta.
+Test locale python3 Tests/EmbeddedCaptionBatch.py con FFmpeg desktop su MKV senza Cues, MP4 e WebM. Quattro tracce per file. Test indicizzati Node e git diff --check. Verificare test Swift, FFmpeg iOS e dispositivo. Nessuna IPA pubblicata.
 ## Classic 0.8.26 (123) · test/classic-1-0 · candidato
 
 CB-004 / CB-019 · patch e1e29c9 · CB-038 · aggiornamento Classic 122 → 123 tramite SideStore. Verificare su dispositivo dopo la pubblicazione.

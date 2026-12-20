@@ -23,6 +23,10 @@ final class CaptionDocumentCache {
                     CaptionTrack.canonicalCodec(track.codec),track.label]
         return key(input:input,track:fields.joined(separator:"\n"))
     }
+    // A header-only catalog cannot prove the time origin for automatic reuse.
+    static func scanKey(_ startupKey:String)->String {
+        SHA256.hash(data:Data(("manual-scan-v1:"+startupKey).utf8)).map{String(format:"%02x",$0)}.joined()
+    }
     private func file(_ key:String)->URL?{
         guard key.count==64,key.allSatisfy({$0.isHexDigit}) else{return nil}
         return directory.appendingPathComponent(key+".vtt")
@@ -165,8 +169,8 @@ enum CaptionStartupIssue:String {
         case .interrupted:return "Preparazione dei sottotitoli interrotta. Riprova: controllerò solo i metadati e l’indice."
         case .track:return "Non posso confermare la lingua o la traccia completa. Scegli un altro sottotitolo."
         case .timing:return "Non posso verificare i tempi di questa traccia. Scegli un altro sottotitolo."
-        case .index:return "L’indice non basta per i sottotitoli. Riprova può leggere il file intero e consumare più dati. In alternativa scegli una traccia esterna."
-        case .format:return "Questa traccia non supporta la lettura rapida. Riprova può leggere il file intero e consumare più dati. In alternativa scegli una traccia esterna."
+        case .index:return "L’indice non basta per i sottotitoli. Con Riprova posso leggere il file intero e preparare fino a quattro tracce. Il consumo di dati può aumentare."
+        case .format:return "Questa traccia non supporta la lettura rapida. Con Riprova posso leggere il file intero e preparare fino a quattro tracce. Il consumo di dati può aumentare."
         case .receiver:return "Il cambio rapido sulla TV non è disponibile. Scegli un’altra traccia."
         }
     }
@@ -240,6 +244,21 @@ struct CaptionCatalog {
               !SubtitleAutoSync.usableLabel(track.label) || (!actual.isForced && SubtitleAutoSync.usableLabel(actual.title))
         else {throw CaptionFailure.track}
         return actual
+    }
+    // A user-requested demux may also prepare strictly matched alternatives.
+    // Keep the requested track first: fullDocuments treats only it as mandatory.
+    func scanGroup(selected:CaptionTrack,choices:[RDTrack]) -> [CaptionTrack] {
+        var group=[selected]
+        for (ordinal,choice) in choices.enumerated() {
+            if group.count==4 {break}
+            guard choice.key.hasPrefix("vlc_"),
+                  let candidate=try? startupTrack(ordinal:ordinal,track:choice),
+                  !group.contains(where:{$0.index==candidate.index}),
+                  ["subrip","ass","webvtt","mov_text"].contains(CaptionTrack.canonicalCodec(candidate.codec))
+            else {continue}
+            group.append(candidate)
+        }
+        return group
     }
     func selected(ordinal:Int,vlcID:Int?,language:String,codec:String) throws -> CaptionTrack {
         // A VLC ID can collide with an unrelated FFmpeg stream index.

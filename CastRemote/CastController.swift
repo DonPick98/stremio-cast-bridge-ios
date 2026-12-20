@@ -2091,12 +2091,14 @@ import Network
         let compatibleAVC = prepared.video.map {
             ClassicStartup.preferCopy(h264:$0.isH264,copyable:receiverProfile.canCopy($0),width:$0.width,height:$0.height)
         } ?? false
+        let googleTextCopy = receiverProfile == .googleTV && selectedEmbeddedText &&
+            prepared.video.map { $0.isHEVC && receiverProfile.canCopy($0) } == true
         let indexedCopyStart = !direct && !hasLoaded && !remoteConverted && !captionIsIndependent && !overlayText &&
             startupRetry != .manualScan && startupRetry != .unavailable && (prepared.video.map {
-                compatibleAVC || CaptionWarmPolicy.preferIndexedCopy(width:$0.width,height:$0.height,hevc:$0.isHEVC,
+                googleTextCopy || compatibleAVC || CaptionWarmPolicy.preferIndexedCopy(width:$0.width,height:$0.height,hevc:$0.isHEVC,
                     copyable:receiverProfile.canCopy($0),indexed:RemoteTextStartup.indexCandidate(prepared,key:preferredKey))
             } ?? false)
-        if indexedCopyStart {PlaybackDiagnostics.record(.tracks,["phase":compatibleAVC ? "avc_index_copy":"uhd_index_copy","subtitle":preferredKey])}
+        if indexedCopyStart {PlaybackDiagnostics.record(.tracks,["phase":googleTextCopy ? "hevc_text_copy":compatibleAVC ? "avc_index_copy":"uhd_index_copy","subtitle":preferredKey])}
         let indexedLocal = (forceLocalPlayback || indexedCopyStart) && selectedEmbeddedText && !overlayText &&
             RemoteTextStartup.indexCandidate(prepared,key:selectedSubtitle) &&
             (prepared.video.map(receiverProfile.canCopy) ?? false) && startupRetry != .manualScan
@@ -2160,7 +2162,7 @@ import Network
         let previousFallback=localFallbackLevel
         if selection != nativeSelection { localFallbackLevel = 0 }
         let requiredCaption = separateCaption ? nil:subtitle == "external" ? 1 : subtitle == "embedded" ? 2 : nil
-        let bufferedASSKey = skipText || separateCaption || overlayText || burnedSubtitle != "none" ? nil : selectedASSKey(in:prepared,selection:subtitle)
+        let bufferedASSKey = (googleTextCopy && indexedCopyStart) || skipText || separateCaption || overlayText || burnedSubtitle != "none" ? nil : selectedASSKey(in:prepared,selection:subtitle)
         let assChoice = subtitleChoices.generation
         let assClient = self.client, assSession = self.castSession
         let assInitialStatus=assClient?.mediaStatus
@@ -2466,7 +2468,7 @@ import Network
                         self.lastGoodPosition = engine.offset; self.position = engine.offset
                         self.checkingStream = false; self.loading = false
                         if !skipText,mode == .copy,!separateCaption,burnedSubtitle=="none",
-                           prepared.subtitles.contains(where:{RemoteTextStartup.indexCandidate(prepared,key:$0.key)}) {
+                           prepared.subtitles.contains(where:{CaptionTrack.isTextCodec($0.codec)}) {
                             engine.reserveLiveText()
                         }
                         self.sendLoad(preservePosition:false,urlOverride:url,contentTypeOverride:engine.contentType,autoplay:self.playWhenReady,bufferedASS:preparedASS,videoOnlyRetry:skipText)
@@ -3826,13 +3828,15 @@ import Network
         }
         if !captionIsIndependent, selectedEmbeddedText {
             if let media=prepared,nativeEngine?.acceptsLiveText==true,
-               RemoteTextStartup.indexCandidate(media,key:selectedSubtitle) {
+               let choice=media.subtitles.first(where:{$0.key==selectedSubtitle}),CaptionTrack.isTextCodec(choice.codec) {
                 let primed=media.subtitles.firstIndex(where:{$0.key==selectedSubtitle}).map {
                     CaptionDocumentCache.startupKey(input:media.directURL,downloadID:media.downloadID,ordinal:$0,track:media.subtitles[$0])
                 }
-                let cached=primed != warmDocument?.cache && primed != menuCaptionKey &&
-                    completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:selectedSubtitle)) != nil
-                beginEmbeddedTextPreparation(indexOnly:!cached,manualFallback:!cached)
+                let scanned=primed.flatMap { completeCaptionCache.get(CaptionDocumentCache.scanKey($0)) }
+                let cached=scanned != nil || (primed != warmDocument?.cache && primed != menuCaptionKey &&
+                    completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:selectedSubtitle)) != nil)
+                let indexed = !cached && RemoteTextStartup.indexCandidate(media,key:selectedSubtitle)
+                beginEmbeddedTextPreparation(indexOnly:indexed,manualFallback:indexed)
                 return
             }
             if usesStreamingTextOverlay || prepared.map({progressiveCaptionTrack(in:$0) != nil}) == true {load(preservePosition:true)}
@@ -3993,11 +3997,12 @@ import Network
     func retryEmbeddedText() {
         guard canRetryEmbeddedText else{return}
         let bounded=startupRetry == .bounded
+        let scanGroup=startupRetry == .manualScan
         cancelStartupText()
         if startupRetry==nil,remoteCaptionError {retryIndependentCaptions();return}
         subtitleChoices.invalidate();embeddedCaptionTask?.cancel();embeddedCaptionTask=nil
         cachedCaptionCatalog=nil;attemptedEmbeddedCaptions.remove(selectedSubtitle)
-        beginEmbeddedTextPreparation(indexOnly:bounded)
+        beginEmbeddedTextPreparation(indexOnly:bounded,scanGroup:scanGroup)
     }
     private func beginAutomaticTextPreparation(in media:RDPreparedMedia,firstLoad:Bool) {
         guard selectedEmbeddedText,startupRetry==nil,let track=media.subtitles.first(where:{$0.key==selectedSubtitle}) else{return}
@@ -4012,13 +4017,13 @@ import Network
         }
         beginEmbeddedTextPreparation(indexOnly:firstLoad)
     }
-    private func beginEmbeddedTextPreparation(indexOnly:Bool=false,manualFallback:Bool=false){
+    private func beginEmbeddedTextPreparation(indexOnly:Bool=false,manualFallback:Bool=false,scanGroup:Bool=false){
         guard selectedEmbeddedText else{return}
         embeddedCaptionTask?.cancel();attemptedEmbeddedCaptions.insert(selectedSubtitle)
         let source=sourceRequests.generation,choice=subtitleChoices.generation
         embeddedCaptionTask=Task{
             guard !Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice) else{return}
-            await extractSelectedTextTrack(indexOnly:indexOnly)
+            await extractSelectedTextTrack(indexOnly:indexOnly,scanGroup:scanGroup)
             if manualFallback,!Task.isCancelled,sourceRequests.accepts(source),subtitleChoices.accepts(choice),
                selectedEmbeddedText,extractedCaptionKey != selectedSubtitle,startupRetry == .manualScan {
                 startupIssue=nil
@@ -4047,7 +4052,7 @@ import Network
         cachedCaptionCatalog=(input,catalog)
         return catalog
     }
-    private func extractSelectedTextTrack(indexOnly:Bool=false) async {
+    private func extractSelectedTextTrack(indexOnly:Bool=false,scanGroup:Bool=false) async {
         guard let prepared,let ordinal=prepared.subtitles.firstIndex(where:{$0.key==selectedSubtitle}) else{return}
         let track=prepared.subtitles[ordinal],selected=selectedSubtitle,token=sourceRequests.generation,choice=subtitleChoices.generation
         subtitleDownloadBusy=true;subtitleIssue=nil
@@ -4068,7 +4073,8 @@ import Network
                 text=warm.text
                 PlaybackDiagnostics.record(.tracks,["phase":"caption_memory_hit","subtitle":selected])
             }
-            else if let cached=completeCaptionCache.get(startupKey) ?? (indexOnly ? nil : completeCaptionCache.get(cacheKey)){
+            else if let cached=completeCaptionCache.get(startupKey) ??
+                (indexOnly ? nil : (completeCaptionCache.get(CaptionDocumentCache.scanKey(startupKey)) ?? completeCaptionCache.get(cacheKey))){
                 text=cached
                 PlaybackDiagnostics.record(.tracks,["phase":"full_caption_cache","subtitle":selected])
             }
@@ -4084,12 +4090,29 @@ import Network
                 PlaybackDiagnostics.record(.tracks,["phase":"full_caption_request","subtitle":selected,"codec":track.codec])
                 let catalog=try await captionCatalog(for:prepared.directURL,sourceToken:token)
                 let actual=try catalog.selected(ordinal:ordinal,vlcID:Int(selected.dropFirst(4)),language:track.language,codec:track.codec)
-                // The selected document owns this request. Speculative alternate
-                // languages must not delay or invalidate the chosen subtitle.
-                text=try await CaptionExtractor.fullDocument(input:prepared.directURL,track:actual){[weak self] elapsed in
+                let progress:(Double)->Void = { [weak self] elapsed in
                     guard let self,self.sourceRequests.accepts(token),self.subtitleChoices.accepts(choice) else{return}
                     let seconds=Int(elapsed)
                     self.subtitlePreparation=seconds<8 ? "Preparo la traccia selezionata…":"Leggo la traccia selezionata · \(seconds) s. Il video può continuare."
+                }
+                if scanGroup {
+                    let group=catalog.scanGroup(selected:actual,choices:prepared.subtitles)
+                    PlaybackDiagnostics.record(.tracks,["phase":"caption_scan","tracks":String(group.count)])
+                    let documents=try await CaptionExtractor.fullDocuments(input:prepared.directURL,tracks:group,progress:progress)
+                    try validateSource(token);try Task.checkCancellation()
+                    guard subtitleChoices.accepts(choice),selectedSubtitle==selected else{throw CancellationError()}
+                    guard let primary=documents[actual.index] else{throw CaptionFailure.document}
+                    text=primary
+                    for alternate in group.dropFirst() {
+                        guard let document=documents[alternate.index] else{continue}
+                        let item=prepared.subtitles[alternate.ordinal]
+                        let key=CaptionDocumentCache.startupKey(input:prepared.directURL,downloadID:prepared.downloadID,
+                                                               ordinal:alternate.ordinal,track:item)
+                        completeCaptionCache.put(document,key:CaptionDocumentCache.scanKey(key))
+                    }
+                    PlaybackDiagnostics.record(.tracks,["phase":"caption_scan_ready","tracks":String(documents.count)])
+                } else {
+                    text=try await CaptionExtractor.fullDocument(input:prepared.directURL,track:actual,progress:progress)
                 }
                 try validateSource(token);try Task.checkCancellation()
                 if let verified=try? catalog.startupTrack(ordinal:ordinal,track:track),
@@ -4120,10 +4143,15 @@ import Network
             guard !Task.isCancelled,sourceRequests.accepts(token),subtitleChoices.accepts(choice),selectedSubtitle==selected else{return}
             if indexOnly {reportStartupIssue(CaptionStartupIssue(error as? CaptionFailure))}
             else {
-                subtitleIssue="Non riesco a preparare questa traccia testuale. Il video continua: puoi riprovare o scegliere i sottotitoli da Stremio e OpenSubtitles."
+                if scanGroup {
+                    startupIssue=nil
+                    subtitleIssue="Lettura delle tracce non riuscita. Riprova solo quella selezionata. Potrebbe essere necessario leggere di nuovo il file intero."
+                } else {
+                    subtitleIssue="Non riesco a preparare questa traccia testuale. Il video continua. Puoi riprovare o scegliere i sottotitoli da Stremio e OpenSubtitles."
+                }
                 subtitlePlaybackWarning=subtitleIssue
             }
-            PlaybackDiagnostics.record(.tracks,["phase":"full_caption_failed","subtitle":selected,"kind":String(describing:type(of:error)),"code":(error as? CaptionFailure).map{String(describing:$0)} ?? "other"])
+            PlaybackDiagnostics.record(.tracks,["phase":indexOnly ? "caption_index_failed":"full_caption_failed","subtitle":selected,"kind":String(describing:type(of:error)),"code":(error as? CaptionFailure).map{String(describing:$0)} ?? IndexedCaptionExtraction.failureCode(error)])
         }
     }
     func applySubtitleAppearance() {

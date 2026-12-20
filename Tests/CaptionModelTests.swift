@@ -14,6 +14,12 @@ import Foundation
         func match(_ tracks:[CaptionTrack],_ requested:RDTrack=vlc())->CaptionTrack? {
             try? CaptionCatalog(tracks:tracks,fonts:[]).startupTrack(ordinal:0,track:requested)
         }
+        let items=[track(),track("eng",ordinal:1),track("ita","hdmv_pgs_subtitle",ordinal:2),
+                   track(ordinal:3),track(ordinal:4),track(ordinal:5),track(ordinal:6)]
+        let choices=items.map { RDTrack(key:"vlc_\($0.index)",language:"ita",label:"Italiano",codec:$0.codec) }
+        let group=CaptionCatalog(tracks:items,fonts:[]).scanGroup(selected:items[5],choices:choices)
+        precondition(group.map{$0.ordinal} == [5,0,3,4])
+        precondition(CaptionDocumentCache.scanKey("key") != "key")
         precondition(match([track()])==track())
         precondition(match([track("eng"),track(ordinal:1)])==nil)
         precondition(match([track(ordinal:1)])==nil && match([track("ita","ass")])==nil)
