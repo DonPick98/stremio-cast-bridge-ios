@@ -59,6 +59,48 @@ enum SubtitleCatalogError:LocalizedError {
 }
 
 enum SubtitleCatalog {
+    // A provider's episode-specific response can omit episode labels. Reject any
+    // explicit contradictory episode, including in secondary release metadata.
+    static func replacements(_ rows:[OnlineSubtitle],language:String,type:String,id:String,
+                             filename:String?,fps:Double)->[OnlineSubtitle] {
+        let wanted=SubtitleLanguage.code(language)
+        guard wanted.range(of:"^[a-z]{2}$",options:.regularExpression) != nil,
+              !["xx","zz"].contains(wanted) else{return []}
+        let parts=id.split(separator:":",omittingEmptySubsequences:false)
+        let series=type=="series"
+        guard series ? (parts.count==3 && Int(parts[1]) != nil && Int(parts[2]) != nil) : type=="movie" else{return []}
+        let episode=try! NSRegularExpression(pattern:#"(?i)(?<![a-z0-9])(?:s(\d{1,2})[ ._-]*[ex](\d{1,3})|(\d{1,2})x(\d{1,3}))(?!\d)"#)
+        var ranked=[(row:OnlineSubtitle,score:Int,order:Int)]()
+        for (order,row) in rows.enumerated() {
+            guard SubtitleLanguage.code(row.lang)==wanted,OnlineSubtitle.safeURL(row.url) != nil else{continue}
+            let label=[row.label,row.subtitleFileName,row.movieReleaseName,row.releaseGroup,row.releaseFormat]
+                .compactMap{$0}.joined(separator:" ")
+            guard label.utf8.count<=2048,
+                  label.range(of:#"(?i)(?:^|[^a-z])(forced|forzat[ioae]|signs?|songs|cartelli|commentary|commento|trailer)(?:$|[^a-z])"#,options:.regularExpression)==nil else{continue}
+            guard label.range(of:#"(?i)(?:e|x)\d{1,3}(?:[ ._-]*[ex]|-)(?:\d{1,3})(?!\d)"#,options:.regularExpression)==nil else{continue}
+            let ns=label as NSString
+            let matches=episode.matches(in:label,range:NSRange(location:0,length:ns.length))
+            guard matches.allSatisfy({ match in
+                guard series else{return false}
+                let a=match.range(at:1).location==NSNotFound ? 3:1
+                return Int(ns.substring(with:match.range(at:a)))==Int(parts[1]) &&
+                    Int(ns.substring(with:match.range(at:a+1)))==Int(parts[2])
+            }) else{continue}
+            if let milli=row.fpsMilli,milli>0,fps>0,abs(Double(milli)/1000-fps)>0.1 {continue}
+            var score=row.score(filename:filename,fps:fps)
+            if !matches.isEmpty {score+=100}
+            if let milli=row.fpsMilli,fps>0,abs(Double(milli)/1000-fps)<0.05 {score+=20}
+            ranked.append((row,score,order))
+        }
+        return ranked.sorted { $0.score==$1.score ? $0.order<$1.order : $0.score>$1.score }.map{$0.row}
+    }
+
+    static func usableReplacement(count:Int,last:Double,duration:Double,position:Double)->Bool {
+        guard count>0,last.isFinite,last>position else{return false}
+        guard duration>0 else{return true}
+        return last<=duration+30 && (duration<600 || (count>=10 && last>=duration*0.6))
+    }
+
     static func sourceURL(_ subtitles:[OnlineSubtitle],language:String,fallback:URL?,fallbackLanguage:String?,automatic:Bool=false) -> URL? {
         let wanted=SubtitleLanguage.code(language)
         guard !["none","off","und", ""].contains(wanted) else{return nil}

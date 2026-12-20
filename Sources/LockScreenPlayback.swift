@@ -171,9 +171,8 @@ import MobileVLCKit
     func end()
 }
 
-/// Prefer the interactive Cast remote. Keep Apple's media card as the sole
-/// fallback on iOS 16, permission denial, dismissal, or a failed/background
-/// start. Neither presentation owns the local HTTP producer or caption workers.
+/// Widget buttons require authentication. Keep the system transport controls
+/// available while the app is inactive, even when a Live Activity exists.
 @MainActor final class LockScreenPlayback {
     private var appliedSeekStep=PlaybackPreferences.seekStep()
     var handler: ((String) async -> Bool)?
@@ -185,6 +184,7 @@ import MobileVLCKit
     private var publishPolicy=SystemMediaPublishPolicy()
     private let panel: any CastPlaybackPanelPresenting
     private var usesSystemPlayer = false
+    private var leavingForeground = UIApplication.shared.applicationState != .active
     private var latest:(title:String,device:String,position:Double,duration:Double,playing:Bool,loading:Bool,local:Bool,at:TimeInterval)?
     init(panel: (any CastPlaybackPanelPresenting)? = nil) {
         self.panel = panel ?? CastPlaybackPanel()
@@ -205,7 +205,7 @@ import MobileVLCKit
                 guard let self, self.usesSystemPlayer else { return }
                 self.seekTask?.cancel()
                 self.seekTask = Task {
-                    try? await Task.sleep(nanoseconds:250_000_000)
+                    try? await Task.sleep(nanoseconds:80_000_000)
                     guard !Task.isCancelled,self.usesSystemPlayer else { return }
                     _ = await self.handler?("seek:\(value)")
                 }
@@ -220,8 +220,16 @@ import MobileVLCKit
         for name in [UIApplication.willResignActiveNotification,UIApplication.didEnterBackgroundNotification,UIApplication.didBecomeActiveNotification,AVAudioSession.interruptionNotification,AVAudioSession.routeChangeNotification,AVAudioSession.mediaServicesWereResetNotification] {
             observers.append(NotificationCenter.default.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in Task { @MainActor in
                 self?.publishPolicy.reset()
-                if name == UIApplication.didBecomeActiveNotification {self?.refreshPresentation()}
-                else {self?.updateBackground()}
+                guard let self else{return}
+                switch name {
+                case UIApplication.didBecomeActiveNotification:
+                    self.leavingForeground=false
+                    self.refreshPresentation()
+                case UIApplication.willResignActiveNotification,UIApplication.didEnterBackgroundNotification:
+                    self.leavingForeground=true
+                    self.refreshPresentation()
+                default:self.updateBackground()
+                }
             } })
         }
         clear()
@@ -249,7 +257,9 @@ import MobileVLCKit
         let position=max(0,position.isFinite ? position:0)
         let duration=max(0,duration.isFinite ? duration:0)
         latest=(title,device,position,duration,playing,loading,local,ProcessInfo.processInfo.systemUptime)
-        if panel.publish(title:title,device:device,position:position,duration:duration,playing:playing,loading:loading,step:Int(step)) {
+        let visible=panel.publish(title:title,device:device,position:position,duration:duration,playing:playing,loading:loading,step:Int(step))
+        let preferSystem=UserDefaults.standard.object(forKey:"cast.controls.lockTransport") as? Bool ?? true
+        if visible && !(preferSystem && leavingForeground) {
             if usesSystemPlayer { clearSystemPlayer(reason:"cast_panel") }
             PlaybackDiagnostics.shared.changed("controls_surface",event:.app,["phase":"controls_surface","mode":"panel"])
             return

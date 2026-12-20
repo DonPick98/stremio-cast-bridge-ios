@@ -16,6 +16,8 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicType
     @State private var sourcePicker: SourcePickerSnapshot?
     @State private var stopRevision: UUID?
+    @AppStorage("cast.controls.lockTransport") private var lockTransport=true
+    @AppStorage("cast.controls.quickStart") private var quickStart=true
     @AppStorage("cast.updates.automatic") private var autoUpdate=true
     private var allowUpdatePrompt:Bool {
         autoUpdate && updatePhase == .active && !cast.blocksAutomaticUpdate &&
@@ -829,7 +831,7 @@ private struct PlaybackDock: View {
                     cast.userSeeking=false
                     let length=cast.dashboard.duration
                     guard length.isFinite,length>0 else{return}
-                    cast.seek(to:ratio*length)
+                    cast.seek(to:ratio*length,fromSlider:true)
                 })
         }
     }
@@ -1853,11 +1855,14 @@ private struct AppPreferencesView:View {
                     NavigationLink("Libreria e punto di ripresa"){StremioSettingsView()}
                 }
                 Section("Controlli") {
+                    Toggle("Avvio rapido su Google TV",isOn:$quickStart)
+                    Text("Per HEVC compatibile, avvia il video in copia e prepara i sottotitoli separatamente. Disattiva per provare HLS progressivo.").font(.footnote).foregroundStyle(.secondary)
                     Picker("Salto avanti e indietro",selection:$seekStep) {
                         ForEach(PlaybackPreferences.seekSteps,id:\.self){value in Text("\(Int(value)) secondi").tag(value)}
                     }
                     if #available(iOS 17.0,*) {
-                        Text("Il telecomando compare automaticamente sulla schermata di blocco se iOS consente le attività in tempo reale. Il titolo del video è visibile.")
+                        Toggle("Comandi multimediali a schermo bloccato",isOn:$lockTransport)
+                        Text("Per pausa e ripresa usa i comandi multimediali di iOS. I pulsanti della Live Activity richiedono lo sblocco. In background Cast Bridge può interrompere l’audio di altre app. Il titolo può essere visibile.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     if #available(iOS 18.0,*) {

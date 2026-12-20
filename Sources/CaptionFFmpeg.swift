@@ -23,6 +23,14 @@ import AVFAudio
     var successful:Bool { guard let handle else { return false }; return ffmpeg_kit_session_get_state(handle) == 2 && ffmpeg_kit_session_get_return_code(handle) == 0 }
     func recordFailure(_ phase:String) {
         guard let handle else{return}
+        if phase=="caption_extract_exit",let pointer=ffmpeg_kit_session_get_output(handle) {
+            defer {ffmpeg_kit_free(pointer)}
+            let log=String(decoding:Data(bytes:pointer,count:strnlen(pointer,65536)),as:UTF8.self).lowercased()
+            let codes=[("403 forbidden","denied"),("429 too many","rate_limit"),("timed out","timeout"),("connection reset","reset"),
+                       ("error opening input","open_input"),("error opening output","open_output"),
+                       ("error during demuxing","demux"),("input/output error","io")]
+            PlaybackDiagnostics.record(.error,["phase":"caption_io","kind":codes.first(where:{log.contains($0.0)})?.1 ?? "unknown"])
+        }
         PlaybackDiagnostics.record(.error,["phase":phase,"code":String(ffmpeg_kit_session_get_return_code(handle)),
             "status":String(ffmpeg_kit_session_get_state(handle)),"kind":kind == .probe ? "probe":"ffmpeg"])
     }
@@ -258,10 +266,10 @@ import AVFAudio
     }
     /// A standard Cast text track must be a complete document. Never serve a
     /// ninety-second extraction window as if it covered the whole movie.
-    static func fullDocument(input:URL,track:CaptionTrack,progress:((Double)->Void)?=nil) async throws -> String {
+    static func fullDocument(input:URL,track:CaptionTrack,skipIndex:Bool=false,progress:((Double)->Void)?=nil) async throws -> String {
         // Matroska's indexed output uses container time. Read by FFmpeg when
         // a nonzero origin requires the relative-clock conversion below.
-        if !input.isFileURL,abs(track.sourceStartTime ?? 0)<0.05,track.isASS || track.codec == "subrip" {
+        if !skipIndex,!input.isFileURL,abs(track.sourceStartTime ?? 0)<0.05,track.isASS || track.codec == "subrip" {
             let started = Date()
             do {
                 let output = try await IndexedCaptionExtraction.extract(input:input,ordinal:track.ordinal,language:track.language,format:track.isASS ? "ass" : "vtt")

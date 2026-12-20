@@ -150,7 +150,7 @@ struct IndexedContentRange {
                     guard !Task.isCancelled,let self,self.active else { return }
                     let now = ProcessInfo.processInfo.systemUptime
                     if now-began >= self.timeLimit || now-self.lastProgress >= 1.5 {
-                        self.finish(.failure(Failure.limit))
+                        self.finish(.failure(Failure.index(now-began >= self.timeLimit ? "deadline":"idle_timeout")))
                         return
                     }
                 }

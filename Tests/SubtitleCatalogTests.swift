@@ -5,6 +5,23 @@ import Foundation
         let data = Data(#"{"subtitles":[{"id":"wrong","url":"https://example.com/wrong.srt","lang":"eng","subtitleFileName":"Show.S01E00.Pilot.srt"},{"id":"right","url":"https://example.com/right.srt","lang":"eng","subtitleFileName":"Show.S01E01.DVDRip.Group.srt","fpsMilli":29970},{"id":"right","url":"https://example.com/right.srt","lang":"eng"},{"id":"unsafe","url":"http://example.com/no.srt","lang":"ita"}]}"#.utf8)
         let rows = try SubtitleCatalog.decode(data,filename:"Show.S01E01.DVDRip.Group.mkv",fps:29.97)
         precondition(rows.count == 2 && rows[0].id == "right")
+        var matching=rows[0]
+        matching.fpsMilli=23976
+        var forced=matching
+        forced.label="English Forced"
+        let otherLanguage=OnlineSubtitle(id:"other",url:matching.url,lang:"ita")
+        var wrongEpisode=matching
+        wrongEpisode.movieReleaseName="Show.S01x02"
+        let unknown=OnlineSubtitle(id:"unknown",url:matching.url,lang:"und")
+        let options=[forced,otherLanguage,wrongEpisode,unknown,rows[0],rows[1],matching]
+        let replacements=SubtitleCatalog.replacements(options,language:"en",type:"series",id:"tt1234567:1:1",
+            filename:"Show.S01E01.DVDRip.Group.mkv",fps:23.976)
+        precondition(replacements==[matching])
+        precondition(SubtitleCatalog.replacements(options,language:"en",type:"series",id:"tt1234567",filename:nil,fps:0).isEmpty)
+        precondition(SubtitleCatalog.usableReplacement(count:400,last:2680,duration:2775,position:60))
+        precondition(!SubtitleCatalog.usableReplacement(count:2,last:2680,duration:2775,position:60))
+        precondition(!SubtitleCatalog.usableReplacement(count:400,last:3700,duration:2775,position:60))
+        precondition(!SubtitleCatalog.usableReplacement(count:400,last:2600,duration:2775,position:2650))
         let url = try SubtitleCatalog.requestURL(type:"series",id:"tt1234567:1:1",filename:"A & B.mkv",size:1000000,hash:"0123456789abcdef")
         precondition(url.host == "opensubtitles-v3.strem.io" && url.query == nil)
         precondition(url.path.contains("videoHash=0123456789abcdef") && url.path.contains("videoSize=1000000"))

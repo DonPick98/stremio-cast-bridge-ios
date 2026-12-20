@@ -156,3 +156,11 @@ precondition(!ClassicStartup.currentError(pending:true,accepted:true,seen:15,ses
 precondition(ClassicStartup.preferCopy(h264:true,copyable:true,width:1920,height:1080))
 precondition(!ClassicStartup.preferCopy(h264:true,copyable:false,width:1920,height:1080))
 precondition(!ClassicStartup.preferCopy(h264:false,copyable:true,width:3840,height:2160))
+
+var sliderTest=PlaybackSeekIntent()
+sliderTest.submit(now:1,settle:0)
+let released=sliderTest.generation
+precondition(sliderTest.delay(for:released,now:1)==0)
+sliderTest.submit(now:2,settle:0.2)
+precondition(sliderTest.delay(for:released,now:2)==nil)
+precondition(abs((sliderTest.delay(for:sliderTest.generation,now:2) ?? -1)-0.2)<0.001)

@@ -1,3 +1,11 @@
+## Classic 0.8.26 (125) · candidata per aggiornamento dalla 124
+
+Avvio rapido, salti, controlli multimediali e sostituzione dei sottotitoli integrati. Collaudo fisico ancora da effettuare.
+
+## Classic 124 · cd083f4 · modifiche locali da verificare
+
+CB-005 / CB-006 / CB-019. Prova del 20 dicembre, 17:37–17:38 UTC. Limite indice, doppio errore FFmpeg -5 e stallo dopo nuovo LOAD per una traccia esterna. Il codice locale riusa gli URL WebVTT riservati in Copy e cerca una sostituzione nella lingua della traccia integrata dopo un errore. Prima Stremio, poi OpenSubtitles tramite add-on. Verificare su Google TV caption_replacement, external_live_switch e local_caption_get nella stessa sessione, senza nuovo LOAD. Controllare testo a schermo, sincronia, errore di rete, cambio manuale, traccia spenta e cambio episodio durante la ricerca. Controlli locali sulle espressioni regolari e sulla sintassi. Eseguire SubtitleCatalogTests.swift e compilare su macOS. Nessuna pubblicazione o aggiornamento del registro remoto.
+
 ## Classic 0.8.26 (124) · candidata per aggiornamento dalla 123 · CB-005 / CB-019 / CB-028
 
 HLS progressivo HEVC su Google TV, codec dal master FFmpeg, segmentazione sui fotogrammi chiave, controllo degli errori di lettura e nuova chiave cache. Prove desktop ClassicHEVCStartup, EmbeddedCaptionBatch, IndexedCaptionTests e campione in tempo reale senza indice superate. Verificare su iOS il master privato, la disponibilità dei log di FFmpegKit, la ripresa a 29:35, le battute a cavallo dei segmenti e il ritorno a Copy. Registro remoto da aggiornare.
@@ -1228,3 +1236,12 @@ correzioni funzionali né eseguito un nuovo collaudo fisico**. Aggiornare gli st
 nella issue quando viene implementata o verificata una correzione.
 
 ---
+
+### Classic · avvio, salti e blocco schermo (locale, da collaudare)
+Build 123, handoff → primo PLAYING 50,896 s, connessione → PLAYING 26,217 s.
+Avvio rapido Google TV privilegia Copy per HEVC compatibile con testo integrato.
+Misurare handoff_playing, source_playing, jump_ready e slider_ready con TV reale.
+Tests/LocalCopyTiming.py misura solo la decodifica locale con FFmpeg.
+Verificare pausa e ripresa tramite Now Playing con Face ID coperto, anche dopo
+una pausa prolungata, e la convivenza con audio di altre app. I controlli
+della Live Activity restano soggetti all’autenticazione di iOS.

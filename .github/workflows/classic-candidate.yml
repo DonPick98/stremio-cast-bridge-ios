@@ -64,19 +64,19 @@ jobs:
           mkdir Payload
           ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
           for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
-            test "$(plutil -extract CFBundleVersion raw "$p")" = 124
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 125
           done
           cmp Resources/CastBridgeOfflineLab.mp4 Payload/CastRemote.app/CastBridgeOfflineLab.mp4
           cmp Resources/CastBridgeOfflineLab.vtt Payload/CastRemote.app/CastBridgeOfflineLab.vtt
           cmp Resources/CastBridgeCaptionLab.mkv Payload/CastRemote.app/CastBridgeCaptionLab.mkv
           test "$(plutil -extract CastBridgeUpdateChannel raw Payload/CastRemote.app/Info.plist)" = classic
-          zip -qry CastBridge-124-unsigned.ipa Payload
-          unzip -tq CastBridge-124-unsigned.ipa
+          zip -qry CastBridge-125-unsigned.ipa Payload
+          unzip -tq CastBridge-125-unsigned.ipa
           python3 Scripts/classic-release.py
       - uses: actions/upload-artifact@v4
         with:
-          name: Classic-124
-          path: CastBridge-124-unsigned.ipa
+          name: Classic-125
+          path: CastBridge-125-unsigned.ipa
           retention-days: 7
   publish-classic:
     needs: [build, media-tests]
@@ -90,7 +90,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: Classic-124
+          name: Classic-125
       - run: python3 Scripts/classic-release.py --publish
         env:
           GH_TOKEN: ${{ github.token }}

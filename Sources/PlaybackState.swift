@@ -128,8 +128,8 @@ struct PlaybackSeekIntent {
     private(set) var generation = UUID()
     private var deadline:TimeInterval = 0
     private(set) var pending = false
-    mutating func submit(now:TimeInterval) {
-        generation=UUID();deadline=now+0.3;pending=true
+    mutating func submit(now:TimeInterval,settle:TimeInterval=0.3) {
+        generation=UUID();deadline=now+min(0.3,max(0,settle));pending=true
     }
     func accepts(_ token:UUID)->Bool {token==generation}
     func delay(for token:UUID,now:TimeInterval)->TimeInterval? {
