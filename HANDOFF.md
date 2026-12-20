@@ -1,3 +1,12 @@
+## Classic 0.8.26 (119) · test/classic-1-0 · ead6fb6
+
+- [ ] CB-005 / CB-007 · P1 · IMPLEMENTATO_DA_VERIFICARE
+  In assenza dei riferimenti SeekHead, il lettore MKV cerca Tracks, Tags e Cues saltando per dimensione fino a 16 elementi del segmento. Restano necessari tempi, identità e copertura verificabili. Un indice senza battute sufficienti non autorizza la pubblicazione parziale. Sul campione ASS senza SeekHead il test locale legge 66.948 byte su 8.389.226 e restituisce lo stesso testo. La prova WebVTT a 2220,083 s copre battuta passata, in corso e futura.
+  Dopo una lettura completa la cache di avvio accetta solo la traccia confermata anche dai controlli di avvio, con origine entro 50 ms da zero e testo entro 1 MiB. La chiave include URL, download, posizione e identità della traccia. Provare una seconda selezione e un salto, verificando lingua, primo testo visibile e continuità del video. URL cambiati possono richiedere nuova estrazione.
+  PGS, VobSub e DVB riconosciuti anche con alias e riempimento del codice. Controllare sul dispositivo la sovrimpressione dopo un salto e il ritorno al video senza sottotitoli. Le immagini richiedono ancora elaborazione video.
+- [ ] CB-014 · IMPLEMENTATO_DA_VERIFICARE
+  Per 90 s si evita una nuova ricerca dell’indice dopo un errore index o coverage durante il precaricamento della stessa traccia. La prima scansione completa può richiedere tempo e dati. Confrontare con 118 sullo stesso file.
+
 ## Classic 0.8.26 (118) · test/classic-1-0 · 9b2dd68
 
 - [ ] CB-005 / CB-007 · P1 · IMPLEMENTATO_DA_VERIFICARE
