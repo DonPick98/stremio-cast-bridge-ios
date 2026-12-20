@@ -219,7 +219,7 @@ enum OverlaySeekPolicy {
         contentType = videoMode == .softwareVP8 ? "video/webm" : "video/mp4"
         captionWindow = SubtitleWindow(center:subtitleDelay)
         captionScale = captionTimeScale
-        let bridge = LocalStreamProxy(localIP:localIP,peer:selfTest ? "127.0.0.1" : deviceIP,producerPort:port,contentType:contentType,expectsHEVC:expectsHEVC)
+        let bridge = LocalStreamProxy(localIP:localIP,peer:selfTest ? "127.0.0.1" : deviceIP,producerPort:port,contentType:contentType,expectsHEVC:expectsHEVC,largeVideo:videoMode == .copy && (video.map{$0.width>1920 || $0.height>1080} ?? false))
         proxy = bridge
         let url = try await bridge.start()
         let channel = try MediaOutputChannel(); outputChannel = channel

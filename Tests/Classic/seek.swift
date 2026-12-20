@@ -103,3 +103,19 @@ precondition(!precise(3840,1604) && !precise(1920,1080,60) && !precise(1919))
 precondition(!precise(0) && !precise(1920,1080,.nan) && !precise(fixed:false))
 precondition(!precise(hevc:false) && !precise(at:0) && !precise(at:.infinity))
 precondition(!precise(text:false) && !precise(retry:true))
+
+func warm(_ menu:Bool=false,_ stable:Bool=true,_ power:Bool=false,_ thermal:Int=0,
+          _ battery:Float=0.5,_ charging:Bool=false,_ foreground:Bool=true)->Bool {
+    CaptionWarmPolicy.allowed(menu:menu,foreground:foreground,stable:stable,lowPower:power,
+                              thermal:thermal,battery:battery,charging:charging)
+}
+precondition(warm() && warm(true,false) && !warm(false,false))
+precondition(!warm(true,true,true) && !warm(true,true,false,2))
+precondition(!warm(false,true,false,0,0.2) && warm(false,true,false,0,0.1,true))
+precondition(!warm(true,true,false,0,0.8,false,false))
+func uhd(_ w:Int,_ h:Int,_ hevc:Bool=true,_ allowed:Bool=true,_ indexed:Bool=true)->Bool {
+    CaptionWarmPolicy.preferIndexedCopy(width:w,height:h,hevc:hevc,copyable:allowed,indexed:indexed)
+}
+precondition(uhd(3840,1604) && uhd(3840,2160) && !uhd(1920,1080))
+precondition(!uhd(3840,1604,false) && !uhd(3840,1604,true,false) && !uhd(3840,1604,true,true,false))
+precondition(!uhd(4096,2160) && !uhd(0,2160))

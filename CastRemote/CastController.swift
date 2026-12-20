@@ -270,6 +270,8 @@ import Network
     private var subtitleSearchTask:Task<Void,Never>?
     private var subtitlePickTask:Task<Void,Never>?
     private var subtitleChoices = PlaybackRequestState()
+    private var warmDocument:(cache:String,text:String)?
+    private var automaticWarmSource:UUID?
     private var menuCaptionTask:Task<Void,Never>?
     private var menuCaptionKey:String?
     private var menuCaptionToken=UUID()
@@ -281,10 +283,19 @@ import Network
     }
     // Warm at most one preferred text track. Never select it, start a full
     // scan, or change transport while the picker is open.
-    func prepareSubtitleMenu() {
+    func prepareSubtitleMenu(automatic:Bool=false) {
         guard let media=prepared,hasLoaded,ownsCurrentMedia,!loadPending,!checkingStream,
               nativeEngine?.acceptsLiveText==true,embeddedCaptionTask==nil,
               !subtitleDownloadBusy,!userSeeking,!trackChangePending else{return}
+        let device=UIDevice.current, process=ProcessInfo.processInfo
+        guard CaptionWarmPolicy.allowed(menu:!automatic,foreground:UIApplication.shared.applicationState == .active,
+            stable:playing && progress.stable && bufferingSince==nil,
+            lowPower:process.isLowPowerModeEnabled,thermal:process.thermalState.rawValue,
+            battery:device.batteryLevel,charging:device.batteryState == .charging || device.batteryState == .full) else{return}
+        if automatic {
+            guard automaticWarmSource != sourceRequests.generation,selectedSubtitle=="none" else{return}
+            automaticWarmSource=sourceRequests.generation
+        }
         let key=PlaybackPreferences.subtitle(media.subtitles,external:false,handoff:handoff?.subtitleLanguage)
         guard RemoteTextStartup.indexCandidate(media,key:key),
               let ordinal=media.subtitles.firstIndex(where:{$0.key==key}),
@@ -292,9 +303,13 @@ import Network
         let track=media.subtitles[ordinal]
         guard SubtitleAutoSync.usableLabel(track.label),CastQualityPolicy.languageID(track.language) != nil else{return}
         let cache=CaptionDocumentCache.startupKey(input:media.directURL,downloadID:media.downloadID,ordinal:ordinal,track:track)
-        guard menuCaptionKey != cache,completeCaptionCache.get(cache)==nil,
-              completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:key))==nil else{return}
+        guard menuCaptionKey != cache,warmDocument?.cache != cache else{return}
         cancelMenuCaption()
+        if let text=completeCaptionCache.get(cache) {
+            warmDocument=(cache,text)
+            return
+        }
+        if completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:key)) != nil {return}
         let token=menuCaptionToken,source=sourceRequests.generation,start=Date()
         menuCaptionKey=cache
         menuCaptionTask=Task { [weak self] in
@@ -303,6 +318,7 @@ import Network
                 let text=try await CaptionExtractor.indexedStartupDocument(input:media.directURL,ordinal:ordinal,track:track)
                 guard let self,!Task.isCancelled,self.menuCaptionToken==token,self.sourceRequests.accepts(source),
                       self.prepared?.directURL==media.directURL else{return}
+                if text.utf8.count<=1_048_576 { self.warmDocument=(cache,text) }
                 self.completeCaptionCache.put(text,key:cache)
                 PlaybackDiagnostics.record(.tracks,["phase":"menu_caption_ready","subtitle":key,"seconds":PlaybackDiagnostics.number(Date().timeIntervalSince(start))])
             } catch {
@@ -1120,8 +1136,12 @@ import Network
             }
         }
         PlaybackDiagnostics.record(.app,["phase":"launch"])
-        NotificationCenter.default.addObserver(forName:UIApplication.didReceiveMemoryWarningNotification,object:nil,queue:.main) { _ in
-            Task { @MainActor in PlaybackDiagnostics.record(.app,["phase":"memory_warning"]) }
+        NotificationCenter.default.addObserver(forName:UIApplication.didReceiveMemoryWarningNotification,object:nil,queue:.main) { [weak self] _ in
+            Task { @MainActor in
+                self?.warmDocument=nil
+                self?.cancelMenuCaption()
+                PlaybackDiagnostics.record(.app,["phase":"memory_warning"])
+            }
         }
         positionKey = UserDefaults.standard.string(forKey: "cast.session.positionKey")
         if let positionKey { lastGoodPosition = UserDefaults.standard.double(forKey: positionKey) }
@@ -1156,6 +1176,7 @@ import Network
         lastPersistedPosition = value; lastPositionSave = now
     }
     func savePlaybackPosition(phase:String = "background") {
+        if embeddedCaptionTask==nil {cancelMenuCaption()}
         capturePosition();syncStremioProgress(force:true)
         refreshSystemControls()
         PlaybackDiagnostics.record(.app,["phase":phase,"position":PlaybackDiagnostics.number(lastGoodPosition)])
@@ -1221,7 +1242,7 @@ import Network
             if let old=self.transferCheckpoint,old.engine==identity {
                 let seconds=now.timeIntervalSince(old.time)
                 if seconds>0 {
-                    PlaybackDiagnostics.record(.producer,["phase":"transfer","bytes":String(metrics.bytes),"seconds":PlaybackDiagnostics.number(seconds),"rate":PlaybackDiagnostics.number(Double(max(0,metrics.bytes-old.metrics.bytes))*8/seconds),"upstreamWait":PlaybackDiagnostics.number(max(0,metrics.upstreamWait-old.metrics.upstreamWait)),"downstreamWait":PlaybackDiagnostics.number(max(0,metrics.downstreamWait-old.metrics.downstreamWait)),"paused":String(!self.playWhenReady),"mode":String(describing:engine.diagnosticMode),"generation":String((self.nativeEngineGeneration ?? self.streamRequests.generation).uuidString.prefix(8))])
+                    PlaybackDiagnostics.record(.producer,["phase":"transfer","writes":String(max(0,metrics.mediaWrites-old.metrics.mediaWrites)),"bytes":String(metrics.bytes),"seconds":PlaybackDiagnostics.number(seconds),"rate":PlaybackDiagnostics.number(Double(max(0,metrics.bytes-old.metrics.bytes))*8/seconds),"upstreamWait":PlaybackDiagnostics.number(max(0,metrics.upstreamWait-old.metrics.upstreamWait)),"downstreamWait":PlaybackDiagnostics.number(max(0,metrics.downstreamWait-old.metrics.downstreamWait)),"paused":String(!self.playWhenReady),"mode":String(describing:engine.diagnosticMode),"generation":String((self.nativeEngineGeneration ?? self.streamRequests.generation).uuidString.prefix(8))])
                 }
             }
             let canary=metrics.canary
@@ -1589,6 +1610,10 @@ import Network
                 applyPendingSubtitleAppearance()
                 applySubtitleTiming()
                 applyAutomaticSubtitleTimingIfSafe()
+                if progress.stable,playing,localProcessing,selectedSubtitle=="none",
+                   automaticWarmSource != sourceRequests.generation {
+                    prepareSubtitleMenu(automatic:true)
+                }
             } else if status.playerState == .buffering {
                 if bufferingSince == nil { bufferingSince = Date() }
                 let stalled = Date().timeIntervalSince(bufferingSince!) >= 45
@@ -1711,6 +1736,7 @@ import Network
     }
     private func beginSources(_ data: BridgeHandoff) {
         cancelMenuCaption()
+        warmDocument=nil
         refreshEpisodes()
         work?.cancel()
         sourceRequests.invalidate()
@@ -1998,7 +2024,16 @@ import Network
             return
         }
         // Prefer a separate text document or a packet-copy HLS rendition.
-        let indexedLocal = forceLocalPlayback && selectedEmbeddedText && !overlayText &&
+        // Keep compatible UHD video in its original codec when MKV text can
+        // travel as a separate document. Never replace an active remote stream.
+        let preferredKey = selectedSubtitle == "embedded" ? extractedCaptionKey:selectedSubtitle
+        let uhdText = !direct && !hasLoaded && !remoteConverted && !captionIsIndependent && !overlayText &&
+            startupRetry != .manualScan && startupRetry != .unavailable && (prepared.video.map {
+                CaptionWarmPolicy.preferIndexedCopy(width:$0.width,height:$0.height,hevc:$0.isHEVC,
+                    copyable:receiverProfile.canCopy($0),indexed:RemoteTextStartup.indexCandidate(prepared,key:preferredKey))
+            } ?? false)
+        if uhdText {PlaybackDiagnostics.record(.tracks,["phase":"uhd_index_copy","subtitle":preferredKey])}
+        let indexedLocal = (forceLocalPlayback || uhdText) && selectedEmbeddedText && !overlayText &&
             RemoteTextStartup.indexCandidate(prepared,key:selectedSubtitle) &&
             (prepared.video.map(receiverProfile.canCopy) ?? false) && startupRetry != .manualScan
         let hlsTrack = indexedLocal ? nil : progressiveCaptionTrack(in:prepared)
@@ -2021,8 +2056,8 @@ import Network
         PlaybackDiagnostics.record(.prepare,["phase":"route_plan","kind":receiverProfile.rawValue,
                                             "copyAudio":String(prepared.audio.first(where:{$0.key==audio})?.canCopyForCast == true),
                                             "codec":prepared.video?.codec ?? "unknown"])
-        let needsLocal = hlsTrack != nil || DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:mediaCORS[prepared.directURL])
-        if needsLocal,!hasLoaded,!remoteConverted,!forceLocalPlayback,
+        let needsLocal = uhdText || hlsTrack != nil || DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:mediaCORS[prepared.directURL])
+        if needsLocal,!uhdText,!hasLoaded,!remoteConverted,!forceLocalPlayback,
            !conversionApproved,!awaitingQualityChoice,requested==nil,recovery.attempts==0,
            CastQualityPolicy.shouldTryRemote(media:prepared,audio:audio,subtitle:subtitle,direct:direct,alreadyAttempted:triedPreferredRemote) {
             triedPreferredRemote=true
@@ -2827,6 +2862,8 @@ import Network
     @Published private(set) var captionCacheMessage:String?
     func refreshCaptionCacheInfo(){captionCacheBytes=completeCaptionCache.diskBytes()}
     func clearCaptionCache(){
+        cancelMenuCaption()
+        warmDocument=nil
         let cleared=completeCaptionCache.clear()
         captionCache.removeAll();captionFailures.removeAll();refreshCaptionCacheInfo()
         captionCacheMessage=cleared ? "Cache sottotitoli svuotata. La traccia attiva resta disponibile.":"Non riesco a eliminare tutti i file della cache. Puoi riprovare."
@@ -3721,7 +3758,11 @@ import Network
         if !captionIsIndependent, selectedEmbeddedText {
             if let media=prepared,nativeEngine?.acceptsLiveText==true,
                RemoteTextStartup.indexCandidate(media,key:selectedSubtitle) {
-                let cached=completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:selectedSubtitle)) != nil
+                let primed=media.subtitles.firstIndex(where:{$0.key==selectedSubtitle}).map {
+                    CaptionDocumentCache.startupKey(input:media.directURL,downloadID:media.downloadID,ordinal:$0,track:media.subtitles[$0])
+                }
+                let cached=primed != warmDocument?.cache && primed != menuCaptionKey &&
+                    completeCaptionCache.get(CaptionDocumentCache.key(input:media.directURL,track:selectedSubtitle)) != nil
                 beginEmbeddedTextPreparation(indexOnly:!cached,manualFallback:!cached)
                 return
             }
@@ -3950,7 +3991,11 @@ import Network
                 try validateSource(token)
                 guard subtitleChoices.accepts(choice),selectedSubtitle==selected else{throw CancellationError()}
             }
-            if let cached=completeCaptionCache.get(cacheKey){
+            if let warm=warmDocument,warm.cache==cacheKey {
+                text=warm.text
+                PlaybackDiagnostics.record(.tracks,["phase":"caption_memory_hit","subtitle":selected])
+            }
+            else if let cached=completeCaptionCache.get(cacheKey){
                 text=cached
                 PlaybackDiagnostics.record(.tracks,["phase":"full_caption_cache","subtitle":selected])
             }
@@ -4149,6 +4194,7 @@ import Network
     }
     private func stopCaptionDelivery(){
         cancelMenuCaption()
+        warmDocument=nil
         // A delayed RD response, picker download or debounce must not issue
         // another LOAD after Stop, completion or a handoff to other media.
         cancelRemotePreparation()

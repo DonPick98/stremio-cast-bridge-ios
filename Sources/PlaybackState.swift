@@ -667,3 +667,16 @@ struct LiveTextSlots {
         bindings[key]=id
     }
 }
+
+enum CaptionWarmPolicy {
+    static func allowed(menu:Bool,foreground:Bool,stable:Bool,lowPower:Bool,
+                        thermal:Int,battery:Float,charging:Bool) -> Bool {
+        guard foreground,!lowPower,thermal<2 else{return false}
+        guard charging || battery<0 || battery>0.20 else{return false}
+        return menu || stable
+    }
+    static func preferIndexedCopy(width:Int,height:Int,hevc:Bool,copyable:Bool,indexed:Bool) -> Bool {
+        hevc && copyable && indexed && (width>1920 || height>1080) &&
+        (1...3840).contains(width) && (1...2160).contains(height)
+    }
+}

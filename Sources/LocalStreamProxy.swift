@@ -9,6 +9,7 @@ struct LocalTransferMetrics:Sendable {
     let upstreamWait:TimeInterval
     let downstreamWait:TimeInterval
     let receiverNetworkErrorAt:TimeInterval?
+    var mediaWrites:Int = 0
     let canary: LocalMediaCanarySample
 }
 
@@ -215,6 +216,8 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var producerEnded = false
     private var paused = false
     private var deliveredBytes = 0
+    private var mediaWrites = 0
+    private let largeVideo:Bool
     private var upstreamWait:TimeInterval = 0
     private var downstreamWait:TimeInterval = 0
     private var receiverNetworkErrorAt:TimeInterval?
@@ -245,7 +248,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         var observeMediaBoxes = false
         init(_ client: NWConnection) { self.client = client }
     }
-    init(localIP:String, peer:String, producerPort:UInt16, contentType:String = "video/mp4", captions:[Int:Data] = [:], expectsHEVC:Bool = false) {
+    init(localIP:String, peer:String, producerPort:UInt16, contentType:String = "video/mp4", captions:[Int:Data] = [:], expectsHEVC:Bool = false,largeVideo:Bool=false) {
+        self.largeVideo=largeVideo && expectsHEVC
         self.localIP = localIP; self.peer = peer; self.producerPort = producerPort; self.contentType = contentType; self.captions = captions; self.expectsHEVC = expectsHEVC
     }
     var path: String { "/\(token)/stream.mp4" }
@@ -316,7 +320,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
     func transferMetrics() async -> LocalTransferMetrics {
         await withCheckedContinuation { c in queue.async {
-            c.resume(returning:LocalTransferMetrics(bytes:self.deliveredBytes,upstreamWait:self.upstreamWait,downstreamWait:self.downstreamWait,receiverNetworkErrorAt:self.receiverNetworkErrorAt,canary:self.localMediaCanary))
+            c.resume(returning:LocalTransferMetrics(bytes:self.deliveredBytes,upstreamWait:self.upstreamWait,downstreamWait:self.downstreamWait,receiverNetworkErrorAt:self.receiverNetworkErrorAt,mediaWrites:self.mediaWrites,canary:self.localMediaCanary))
         } }
     }
 #if CAST_ENGINE_TESTING
@@ -615,7 +619,10 @@ final class LocalStreamProxy: @unchecked Sendable {
         guard !paused else { return }
         pair.waiting = true
         let readBegan=Date()
-        upstream.receive(minimumIncompleteLength:1,maximumLength:65_536) { [weak self] data,_,complete,error in
+        // Increase the ceiling only. Keep the one-byte minimum so a sparse
+        // producer never waits to fill a batch. One send remains in flight.
+        let limit = largeVideo && deliveredBytes>=2_097_152 ? 262_144:65_536
+        upstream.receive(minimumIncompleteLength:1,maximumLength:limit) { [weak self] data,_,complete,error in
             guard let self, let pair = self.pairs[id] else { return }
             self.upstreamWait += Date().timeIntervalSince(readBegan)
             pair.waiting = false; pair.lastData = Date(); pair.sending = true
@@ -626,6 +633,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 self.observeReceiverError(error)
                 pair.sending = false
                 if error == nil {
+                    if let data,!data.isEmpty {self.mediaWrites += 1}
                     self.deliveredBytes += data?.count ?? 0
                     if let data,self.pairs[id] === pair {self.noteSuccessfulMediaBody(data,pair:pair)}
                 }
