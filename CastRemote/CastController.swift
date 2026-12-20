@@ -388,6 +388,8 @@ import Network
     private var lastGoodPosition: Double = 0
     private var loadPending = false
     private var loadAccepted = false
+    private var observedLoadSession:Int?
+    private var automaticRemoteLoad=false
     private var loadTimeout: Task<Void, Never>?
     private var sourceRequests = PlaybackRequestState()
     private var streamRequests = PlaybackRequestState()
@@ -958,6 +960,14 @@ import Network
                     let compact=self.constrainedPath || !receiver.allowsHEVC
                     let result=try await resolver.remoteSelection(id:id,original:media,audioKey:audio,cached:self.remotePlan,preferCompact:compact)
                     guard current() else{return}
+                    let probeStart=Date()
+                    let probe=await RDStartupCheck.check(result.playlist,base:result.url,position:max(0,self.lastGoodPosition))
+                    guard current(),self.subtitleIdentity==picked else{return}
+                    PlaybackDiagnostics.record(.prepare,["phase":"rd_segment","result":probe.0,"code":String(probe.1),"seconds":PlaybackDiagnostics.number(Date().timeIntervalSince(probeStart))])
+                    if automatic && (probe.0=="denied" || probe.0=="error_body") {
+                        self.remotePlan=nil
+                        return
+                    }
                     self.remotePlan=result.plan
                     url=result.url
                     PlaybackDiagnostics.record(.prepare,["phase":"remote_manifest","kind":receiver.rawValue,"mode":result.plan.quality.rawValue,"result":"ready"])
@@ -1064,7 +1074,7 @@ import Network
             self.processingDetail=self.selectedQuality == .medium ? "Real-Debrid · qualità media" : "Real-Debrid · qualità alta"
             self.forceLocalPlayback=false
             self.wantsPlayback=true
-            self.sendLoad(preservePosition:true,autoplay:self.playWhenReady,remoteManifest:url,deferredText:deferredText,retainingVideoOnly:retainingVideoOnly)
+            self.sendLoad(preservePosition:true,autoplay:self.playWhenReady,remoteManifest:url,automaticRemote:automatic,deferredText:deferredText,retainingVideoOnly:retainingVideoOnly)
         }
     }
     private var progressiveCaptionFailed = false
@@ -1474,6 +1484,21 @@ import Network
                status.mediaInformation == nil, let loadedMediaSessionID, loadedMediaSessionID > 0,
                loadedMediaSessionID == status.mediaSessionID {
                 abandonDelivery(); message = "Riproduzione interrotta."
+                return
+            }
+            if loadPending,ownsCurrentMedia,status.playerState != .idle,status.mediaSessionID>0 {
+                observedLoadSession=status.mediaSessionID
+            }
+            if status.playerState == .idle,status.idleReason == .error,
+               ClassicStartup.currentError(pending:loadPending,accepted:loadAccepted,seen:observedLoadSession,
+                                           session:status.mediaSessionID,missingInfo:status.mediaInformation==nil) {
+                PlaybackDiagnostics.record(.cast,["phase":"load_idle_error","session":String(status.mediaSessionID),"local":String(localProcessing)])
+                clearLoadRequest()
+                hasLoaded=false
+                if nativeEngine?.progressiveCaptions != nil,recoverPlayback(allowVideoConversion:false){return}
+                if advanceAutoplaySource() || recoverPlayback(allowVideoConversion:false){return}
+                message="La TV ha rifiutato il flusso. La posizione è conservata."
+                playbackIssue=message
                 return
             }
             // Receivers can reuse mediaSessionID across LOAD calls. Match the
@@ -2033,16 +2058,19 @@ import Network
             return
         }
         // Prefer a separate text document or a packet-copy HLS rendition.
-        // Keep compatible UHD video in its original codec when MKV text can
+        // Keep compatible AVC and UHD video in its original codec when MKV text can
         // travel as a separate document. Never replace an active remote stream.
         let preferredKey = selectedSubtitle == "embedded" ? extractedCaptionKey:selectedSubtitle
-        let uhdText = !direct && !hasLoaded && !remoteConverted && !captionIsIndependent && !overlayText &&
+        let compatibleAVC = prepared.video.map {
+            ClassicStartup.preferCopy(h264:$0.isH264,copyable:receiverProfile.canCopy($0),width:$0.width,height:$0.height)
+        } ?? false
+        let indexedCopyStart = !direct && !hasLoaded && !remoteConverted && !captionIsIndependent && !overlayText &&
             startupRetry != .manualScan && startupRetry != .unavailable && (prepared.video.map {
-                CaptionWarmPolicy.preferIndexedCopy(width:$0.width,height:$0.height,hevc:$0.isHEVC,
+                compatibleAVC || CaptionWarmPolicy.preferIndexedCopy(width:$0.width,height:$0.height,hevc:$0.isHEVC,
                     copyable:receiverProfile.canCopy($0),indexed:RemoteTextStartup.indexCandidate(prepared,key:preferredKey))
             } ?? false)
-        if uhdText {PlaybackDiagnostics.record(.tracks,["phase":"uhd_index_copy","subtitle":preferredKey])}
-        let indexedLocal = (forceLocalPlayback || uhdText) && selectedEmbeddedText && !overlayText &&
+        if indexedCopyStart {PlaybackDiagnostics.record(.tracks,["phase":compatibleAVC ? "avc_index_copy":"uhd_index_copy","subtitle":preferredKey])}
+        let indexedLocal = (forceLocalPlayback || indexedCopyStart) && selectedEmbeddedText && !overlayText &&
             RemoteTextStartup.indexCandidate(prepared,key:selectedSubtitle) &&
             (prepared.video.map(receiverProfile.canCopy) ?? false) && startupRetry != .manualScan
         let hlsTrack = indexedLocal ? nil : progressiveCaptionTrack(in:prepared)
@@ -2065,8 +2093,8 @@ import Network
         PlaybackDiagnostics.record(.prepare,["phase":"route_plan","kind":receiverProfile.rawValue,
                                             "copyAudio":String(prepared.audio.first(where:{$0.key==audio})?.canCopyForCast == true),
                                             "codec":prepared.video?.codec ?? "unknown"])
-        let needsLocal = uhdText || hlsTrack != nil || DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:mediaCORS[prepared.directURL])
-        if needsLocal,!uhdText,!hasLoaded,!remoteConverted,!forceLocalPlayback,
+        let needsLocal = indexedCopyStart || hlsTrack != nil || DirectCaptionPolicy.needsMediaProxy(force:forceLocalPlayback,compatible:direct,audioChanged:audio != prepared.defaultAudioKey,burn:burnedSubtitle != "none",textSelected:textSelected,corsAllowed:mediaCORS[prepared.directURL])
+        if needsLocal,!indexedCopyStart,(!compatibleAVC || burnedSubtitle != "none"),!hasLoaded,!remoteConverted,!forceLocalPlayback,
            !conversionApproved,!awaitingQualityChoice,requested==nil,recovery.attempts==0,
            CastQualityPolicy.shouldTryRemote(media:prepared,audio:audio,subtitle:subtitle,direct:direct,alreadyAttempted:triedPreferredRemote) {
             triedPreferredRemote=true
@@ -2553,7 +2581,7 @@ import Network
                                       languageCode:SubtitleLanguage.code(language),customData:nil) else {return nil}
         return .init(id:id,url:url,track:track)
     }
-    private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true, remoteManifest:URL? = nil, deferredText:Bool = false,retainingVideoOnly:Bool = false,bufferedASS:PreparedBufferedASSTrack? = nil) {
+    private func sendLoad(preservePosition: Bool, urlOverride: URL? = nil, contentTypeOverride: String? = nil, autoplay: Bool = true, remoteManifest:URL? = nil, automaticRemote:Bool = false, deferredText:Bool = false,retainingVideoOnly:Bool = false,bufferedASS:PreparedBufferedASSTrack? = nil) {
         guard !episodeAudioSelectionPending else{return}
         PlaybackDiagnostics.record(.load,["phase":"request","local":String(urlOverride != nil),"position":PlaybackDiagnostics.number(position),"paused":String(!autoplay),"mode":remoteManifest != nil ? "remote":urlOverride == nil ? "direct":nativeEngine?.progressiveCaptions != nil ? "hls":"buffered"])
         guard let prepared else { return }
@@ -2681,6 +2709,8 @@ import Network
             if !deferredText {cancelStartupText()}
             bufferingSince=nil
             subtitleSwitchFailed = false
+            observedLoadSession=nil
+            automaticRemoteLoad=automaticRemote && remoteManifest != nil
             loadPending = true
             loadStartPosition = urlOverride == nil ? max(0,lastGoodPosition) : loadOffset
             lastAppliedSubtitleDelay = subtitleDelay
@@ -2755,10 +2785,11 @@ import Network
     private func armLoadTimeout() {
         loadTimeout?.cancel()
         let armedAt = Date()
+        let seconds:UInt64=automaticRemoteLoad ? 10 : 20
         loadTimeout = Task { [weak self] in
-            try? await Task.sleep(nanoseconds:20_000_000_000)
+            try? await Task.sleep(nanoseconds:seconds*1_000_000_000)
             guard !Task.isCancelled, let self, self.loadPending else { return }
-            if Date().timeIntervalSince(armedAt) > 22,self.connected {
+            if Date().timeIntervalSince(armedAt) > Double(seconds)+2,self.connected {
                 // iOS may deliver this timer before the first status on wake.
                 // Give that status a bounded chance to preserve a healthy TV.
                 self.client?.requestStatus()
@@ -2768,6 +2799,7 @@ import Network
             guard GCKCastContext.sharedInstance().sessionManager.hasConnectedCastSession() else {
                 self.castConnectionLost(); return
             }
+            PlaybackDiagnostics.record(.cast,["phase":"load_timeout","mode":self.remoteConverted ? "remote":"other","result":self.observedLoadSession==nil ? "no_session":"no_progress","seconds":String(seconds)])
             self.clearLoadRequest()
             if self.nativeEngine?.progressiveCaptions != nil,self.recoverPlayback(allowVideoConversion:false){return}
             if self.advanceAutoplaySource() || self.recoverPlayback(allowVideoConversion:false) { return }

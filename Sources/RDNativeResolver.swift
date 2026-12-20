@@ -4,6 +4,78 @@ import CryptoKit
 import FoundationNetworking
 #endif
 
+enum ClassicStartup {
+    static func preferCopy(h264:Bool,copyable:Bool,width:Int,height:Int) -> Bool {
+        h264 && copyable && (1...1920).contains(width) && (1...1080).contains(height)
+    }
+    static func currentError(pending:Bool,accepted:Bool,seen:Int?,session:Int,missingInfo:Bool) -> Bool {
+        pending && accepted && missingInfo && session>0 && seen==session
+    }
+    static func segment(_ playlist:String,base:URL,position:Double)->URL? {
+        guard position.isFinite,position>=0,base.scheme=="https",
+              !playlist.contains("#EXT-X-BYTERANGE"),!playlist.contains("#EXT-X-KEY"),
+              !playlist.contains("#EXT-X-STREAM-INF"),!playlist.contains("#EXT-X-GAP") else{return nil}
+        var end=0.0,waiting=false
+        for raw in playlist.split(whereSeparator:\.isNewline) {
+            let line=raw.trimmingCharacters(in:.whitespaces)
+            if line.hasPrefix("#EXTINF:") {
+                guard !waiting,let value=line.dropFirst(8).split(separator:",").first,
+                      let seconds=Double(value),seconds.isFinite,seconds>0 else{return nil}
+                end+=seconds
+                waiting=true
+            } else if !line.hasPrefix("#") && !line.isEmpty {
+                guard waiting else{return nil}
+                waiting=false
+                if end>position {
+                    guard let url=URL(string:line,relativeTo:base)?.absoluteURL,
+                          url.scheme=="https",url.host==base.host,url.port==nil,url.user==nil,url.password==nil else{return nil}
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+    static func verdict(status:Int,prefix:[UInt8])->String {
+        if [401,403,404,410].contains(status){return "denied"}
+        guard status==200 || status==206 else{return "inconclusive"}
+        let start=String(decoding:prefix.prefix(64),as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        if start.hasPrefix("<html") || start.hasPrefix("<!doctype html") || start.hasPrefix("{"){return "error_body"}
+        if prefix.count>188 && prefix[0]==0x47 && prefix[188]==0x47{return "ts"}
+        if prefix.count>=8 && ["ftyp","moof","styp","sidx"].contains(String(decoding:prefix[4..<8],as:UTF8.self)){return "mp4"}
+        return "inconclusive"
+    }
+}
+
+final class RDStartupCheck:NSObject,URLSessionTaskDelegate {
+    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
+                    newRequest request:URLRequest,completionHandler:@escaping (URLRequest?)->Void) {
+        completionHandler(nil)
+    }
+    static func check(_ playlist:String,base:URL,position:Double) async -> (String,Int) {
+        guard let url=ClassicStartup.segment(playlist,base:base,position:position) else{return ("skipped",0)}
+        let config=URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource=1.5
+        config.httpShouldSetCookies=false
+        config.urlCredentialStorage=nil
+        let session=URLSession(configuration:config)
+        defer {session.invalidateAndCancel()}
+        var request=URLRequest(url:url)
+        request.setValue("bytes=0-511",forHTTPHeaderField:"Range")
+        do {
+            let (stream,response)=try await session.bytes(for:request,delegate:RDStartupCheck())
+            let status=(response as? HTTPURLResponse)?.statusCode ?? 0
+            var prefix=[UInt8]()
+            if status==200 || status==206 {
+                for try await byte in stream {
+                    prefix.append(byte)
+                    if prefix.count==512 {break}
+                }
+            }
+            return (ClassicStartup.verdict(status:status,prefix:prefix),status)
+        } catch {return ("inconclusive",(error as NSError).code)}
+    }
+}
+
 enum CastContentIdentity {
     static func matches(expected: String, contentURL: String?, contentID: String?) -> Bool {
         !expected.isEmpty && (contentURL == expected || contentID == expected)
@@ -560,15 +632,15 @@ struct RDNativeResolver {
     func remoteCompatibilityURL(id:String,original:RDPreparedMedia,audioKey:String) async throws -> URL {
         try await remoteSelection(id:id,original:original,audioKey:audioKey,cached:nil).url
     }
-    func remoteSelection(id:String,original:RDPreparedMedia,audioKey:String,cached:RemotePlan?,preferCompact:Bool=false) async throws -> (url:URL,plan:RemotePlan) {
+    func remoteSelection(id:String,original:RDPreparedMedia,audioKey:String,cached:RemotePlan?,preferCompact:Bool=false) async throws -> (url:URL,plan:RemotePlan,playlist:String) {
         guard validID(id),original.downloadID==id,
               CastQualityPolicy.uniqueAudio(original.audio,key:audioKey) != nil else {throw RDResolverError.invalidTrack}
         if let plan=cached,plan.prefersCompact==preferCompact,
            plan.usable(id:id,media:original,account:account,now:ProcessInfo.processInfo.systemUptime),
            let url=plan.urls[audioKey] {
             do {
-                try await validateRendition(url)
-                return (url,plan)
+                let playlist=try await validateRendition(url)
+                return (url,plan,playlist)
             } catch RDResolverError.invalidStream {
                 try Task.checkCancellation()
             }
@@ -600,18 +672,18 @@ struct RDNativeResolver {
                     urls[local.key]=try remote.streamURL(audio:match.key,quality:quality)
                 }
                 guard let url=urls[audioKey] else{throw RDResolverError.invalidTrack}
-                try await validateRendition(url)
+                let playlist=try await validateRendition(url)
                 try Task.checkCancellation()
                 let plan=RemotePlan(id:id,input:original.directURL,account:account,audio:original.audio,urls:urls,
                                     created:ProcessInfo.processInfo.systemUptime,quality:quality,prefersCompact:preferCompact)
-                return (url,plan)
+                return (url,plan,playlist)
             } catch RDResolverError.invalidStream {
                 continue
             }
         }
         throw RDResolverError.invalidStream
     }
-    private func validateRendition(_ url:URL) async throws {
+    private func validateRendition(_ url:URL) async throws -> String {
             // Validate this rendition before replacing the TV session. Never send the API bearer to the CDN.
             var request=URLRequest(url:url)
             request.timeoutInterval=10
@@ -633,6 +705,7 @@ struct RDNativeResolver {
             guard let playlist=String(data:data,encoding:.utf8), Self.hasPlayableEntries(playlist) else {
                 throw RDResolverError.invalidStream
             }
+            return playlist
     }
 
     // Detect HTML and truncated responses before replacing a playing TV
