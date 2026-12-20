@@ -63,6 +63,7 @@ struct AvailableAppUpdate {
     let build:Int
     let ipa:URL
     let notes:String
+    var label:String {version+" ("+String(build)+")"}
     func installURL(for store:UpdateStore)->URL? {
         guard let endpoint=store.installEndpoint,
               var components=URLComponents(url:endpoint,resolvingAgainstBaseURL:false) else{return nil}
@@ -83,19 +84,30 @@ enum AppUpdatePolicy {
         url.scheme=="https" && url.host=="github.com" && url.user==nil && url.password==nil && url.port==nil && url.query==nil && url.fragment==nil &&
         url.pathComponents==["/",owner,repository,"releases","download",tag,name] && !tag.contains("/") && !name.contains("/")
     }
-    static func manifestAsset(_ release:AppRelease)throws->AppRelease.Asset {
+    static func classicNumber(_ release:AppRelease)->Int? {
+        guard release.prerelease,!release.draft,release.tag_name.hasPrefix("classic-"),
+              let n=Int(release.tag_name.dropFirst(8)),n>0,n<=Int(Int32.max),
+              release.tag_name=="classic-"+String(n) else{return nil}
+        return n
+    }
+    static func latestClassic(_ releases:[AppRelease])->AppRelease? {
+        releases.compactMap { row in classicNumber(row).map {($0,row)} }.max { $0.0 < $1.0 }?.1
+    }
+    static func manifestAsset(_ release:AppRelease,classic:Bool=false)throws->AppRelease.Asset {
         let found=release.assets.filter{$0.name==manifestName}
-        guard !release.draft,!release.prerelease,found.count==1,let asset=found.first,asset.size>0,asset.size<=65_536,
+        guard !release.draft,(classic ? classicNumber(release) != nil : !release.prerelease),found.count==1,let asset=found.first,asset.size>0,asset.size<=65_536,
               assetURL(asset.browser_download_url,tag:release.tag_name,name:asset.name) else{throw AppUpdateError.metadata}
         return asset
     }
-    static func candidate(_ release:AppRelease,manifest:AppUpdateManifest,currentVersion:String,currentBuild:Int,systemVersion:String,bundleIdentifier:String)throws->AvailableAppUpdate? {
-        _ = try manifestAsset(release)
+    static func candidate(_ release:AppRelease,manifest:AppUpdateManifest,currentVersion:String,currentBuild:Int,systemVersion:String,bundleIdentifier:String,classic:Bool=false)throws->AvailableAppUpdate? {
+        _ = try manifestAsset(release,classic:classic)
         guard let version=AppVersion(manifest.version),let current=AppVersion(currentVersion),let minimum=AppVersion(manifest.minimumIOS),let system=AppVersion(systemVersion),
               (1...Int(Int32.max)).contains(manifest.build),manifest.bundleIdentifier==bundleIdentifier,
-              release.tag_name=="v"+manifest.version,
+              release.tag_name == (classic ? "classic-"+String(manifest.build) : "v"+manifest.version),
+              !classic || manifest.asset=="CastBridge-"+String(manifest.build)+"-unsigned.ipa",
               manifest.asset.hasSuffix(".ipa"),!manifest.asset.contains("/"),!manifest.asset.contains("\\"),
               manifest.sha256.range(of:"^[a-fA-F0-9]{64}$",options:.regularExpression) != nil else{throw AppUpdateError.metadata}
+        if classic && manifest.build<=currentBuild {return nil}
         guard version>current || (version==current && manifest.build>currentBuild) else{return nil}
         guard system>=minimum else{throw AppUpdateError.incompatible}
         let found=release.assets.filter{$0.name==manifest.asset}
@@ -109,6 +121,7 @@ enum AppUpdatePolicy {
 #if canImport(UIKit)
 @MainActor final class AppUpdater:ObservableObject {
     static let shared=AppUpdater()
+    let classic=Bundle.main.object(forInfoDictionaryKey:"CastBridgeUpdateChannel") as? String == "classic"
     @Published var preference=UpdateStore(rawValue:UserDefaults.standard.string(forKey:"cast.updates.store") ?? "") ?? .automatic {
         didSet { UserDefaults.standard.set(preference.rawValue,forKey:"cast.updates.store") }
     }
@@ -142,7 +155,7 @@ enum AppUpdatePolicy {
     func deferUpdate() {
         automaticOffer=nil
         guard let update=available else{return}
-        UserDefaults.standard.set(update.version,forKey:"cast.updates.deferred")
+        UserDefaults.standard.set(update.label,forKey:"cast.updates.deferred")
         UserDefaults.standard.set(Date().addingTimeInterval(86400),forKey:"cast.updates.until")
     }
     var currentLabel:String {
@@ -157,28 +170,38 @@ enum AppUpdatePolicy {
             await check()
         }
         guard !Task.isCancelled,automaticEnabled,let update=available,
-              AppUpdatePolicy.shouldOffer(update.version,deferred:UserDefaults.standard.string(forKey:"cast.updates.deferred"),
+              AppUpdatePolicy.shouldOffer(update.label,deferred:UserDefaults.standard.string(forKey:"cast.updates.deferred"),
                   until:UserDefaults.standard.object(forKey:"cast.updates.until") as? Date,now:Date()) else{return}
-        automaticOffer=update.version
+        automaticOffer=update.label
     }
     func check() async {
         guard !busy else{return}
         automaticOffer=nil;busy=true;message="Controllo le versioni disponibili…"
         defer{busy=false}
         do {
-            let url=URL(string:"https://api.github.com/repos/\(AppUpdatePolicy.owner)/\(AppUpdatePolicy.repository)/releases/latest")!
+            let endpoint=classic ? "releases?per_page=20" : "releases/latest"
+            let url=URL(string:"https://api.github.com/repos/\(AppUpdatePolicy.owner)/\(AppUpdatePolicy.repository)/\(endpoint)")!
             let (data,status)=try await fetch(url,limit:524_288)
             if status==404 {available=nil;message="Nessuna versione pubblica disponibile. Le build di sviluppo si installano ancora manualmente.";return}
             guard status==200 else{throw AppUpdateError.http}
-            let release=try JSONDecoder().decode(AppRelease.self,from:data)
-            let asset=try AppUpdatePolicy.manifestAsset(release)
+            let release:AppRelease
+            if classic {
+                let releases=try JSONDecoder().decode([AppRelease].self,from:data)
+                guard let latest=AppUpdatePolicy.latestClassic(releases) else {
+                    available=nil;message="Nessuna build Classic pubblicata.";return
+                }
+                release=latest
+            } else {
+                release=try JSONDecoder().decode(AppRelease.self,from:data)
+            }
+            let asset=try AppUpdatePolicy.manifestAsset(release,classic:classic)
             let (manifestData,manifestStatus)=try await fetch(asset.browser_download_url,limit:65_536)
             guard manifestStatus==200 else{throw AppUpdateError.http}
             let manifest=try JSONDecoder().decode(AppUpdateManifest.self,from:manifestData)
             let info=Bundle.main.infoDictionary ?? [:]
             guard let version=info["CFBundleShortVersionString"] as? String,let rawBuild=info["CFBundleVersion"] as? String,let build=Int(rawBuild),
                   let canonical=info["CastBridgeCanonicalBundleID"] as? String else{throw AppUpdateError.metadata}
-            available=try AppUpdatePolicy.candidate(release,manifest:manifest,currentVersion:version,currentBuild:build,systemVersion:UIDevice.current.systemVersion,bundleIdentifier:canonical)
+            available=try AppUpdatePolicy.candidate(release,manifest:manifest,currentVersion:version,currentBuild:build,systemVersion:UIDevice.current.systemVersion,bundleIdentifier:canonical,classic:classic)
             lastAutomaticCheck=Date()
 
             message=available==nil ? "Hai già questa versione o una build più recente.":"È disponibile una nuova versione."
@@ -209,9 +232,12 @@ enum AppUpdatePolicy {
             message=storeHint
             return
         }
-        deferUpdate()
+        let offer=available?.label
+        automaticOffer=nil
         UIApplication.shared.open(url,options:[:]){[weak self] success in
-            Task { @MainActor in self?.message=success ? "Continua in \(store.title) per firmare e installare l’aggiornamento.":"Impossibile aprire \(store.title). Seleziona un altro store oppure scarica l’IPA." }
+            Task { @MainActor in
+                if success,self?.available?.label==offer {self?.deferUpdate()}
+                self?.message=success ? "Continua in \(store.title) per firmare e installare l’aggiornamento.":"Impossibile aprire \(store.title). Seleziona un altro store oppure scarica l’IPA." }
         }
     }
 }

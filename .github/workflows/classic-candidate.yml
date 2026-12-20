@@ -2,7 +2,7 @@ name: Classic iOS candidate
 on:
   push:
     branches: [test/classic-1-0]
-    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'ThirdParty/MKVSubtitleExtractor/**', 'Scripts/bundle-mkv-extractor.mjs', 'Resources/CastBridgeOfflineLab.*', 'Resources/CastBridgeCaptionLab.mkv', 'Tests/IndexedCaptionNativeTests.swift', 'Tests/RemoteCaptionSlotTests.swift', 'Tests/ResolverTests.swift', 'Tests/UHDTextCopyTests.mjs', 'Resources/MKVSubtitleExtractor.js', 'Tests/IndexedCaptionTests.mjs', 'Tests/CaptionModelTests.swift', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
+    paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'Tests/AppUpdateTests.swift', 'Scripts/classic-release.py', 'ThirdParty/MKVSubtitleExtractor/**', 'Scripts/bundle-mkv-extractor.mjs', 'Resources/CastBridgeOfflineLab.*', 'Resources/CastBridgeCaptionLab.mkv', 'Tests/IndexedCaptionNativeTests.swift', 'Tests/RemoteCaptionSlotTests.swift', 'Tests/ResolverTests.swift', 'Tests/UHDTextCopyTests.mjs', 'Resources/MKVSubtitleExtractor.js', 'Tests/IndexedCaptionTests.mjs', 'Tests/CaptionModelTests.swift', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
 permissions:
   contents: read
 concurrency:
@@ -56,20 +56,41 @@ jobs:
           "$RUNNER_TEMP/remote-caption-tests"
           swiftc -parse-as-library Sources/RDNativeResolver.swift Tests/ResolverTests.swift -o "$RUNNER_TEMP/resolver-tests"
           "$RUNNER_TEMP/resolver-tests"
+          swiftc -parse-as-library Sources/AppUpdate.swift Tests/AppUpdateTests.swift -o "$RUNNER_TEMP/update-tests"
+          "$RUNNER_TEMP/update-tests"
+          plutil -insert CastBridgeUpdateChannel -string classic CastRemote/Info.plist
           pod install --silent
           xcodebuild -quiet -workspace CastRemote.xcworkspace -scheme CastRemote -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/out" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SWIFT_ENABLE_EXPLICIT_MODULES=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build
           mkdir Payload
           ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
           for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
-            test "$(plutil -extract CFBundleVersion raw "$p")" = 121
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 122
           done
           cmp Resources/CastBridgeOfflineLab.mp4 Payload/CastRemote.app/CastBridgeOfflineLab.mp4
           cmp Resources/CastBridgeOfflineLab.vtt Payload/CastRemote.app/CastBridgeOfflineLab.vtt
           cmp Resources/CastBridgeCaptionLab.mkv Payload/CastRemote.app/CastBridgeCaptionLab.mkv
-          zip -qry CastBridge-121-unsigned.ipa Payload
-          unzip -tq CastBridge-121-unsigned.ipa
+          test "$(plutil -extract CastBridgeUpdateChannel raw Payload/CastRemote.app/Info.plist)" = classic
+          zip -qry CastBridge-122-unsigned.ipa Payload
+          unzip -tq CastBridge-122-unsigned.ipa
+          python3 Scripts/classic-release.py
       - uses: actions/upload-artifact@v4
         with:
-          name: Classic-121
-          path: CastBridge-121-unsigned.ipa
+          name: Classic-122
+          path: CastBridge-122-unsigned.ipa
           retention-days: 7
+  publish-classic:
+    needs: [build, media-tests]
+    if: github.ref == 'refs/heads/test/classic-1-0' && vars.CAST_CLASSIC_PRERELEASES == 'enabled'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Classic-122
+      - run: python3 Scripts/classic-release.py --publish
+        env:
+          GH_TOKEN: ${{ github.token }}

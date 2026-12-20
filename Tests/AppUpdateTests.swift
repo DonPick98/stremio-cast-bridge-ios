@@ -73,6 +73,28 @@ import Foundation
         for url in ["http://github.com/DonPick98/stremio-cast-bridge-ios/releases/download/v0.8.2/CastBridge.ipa",base+"CastBridge.ipa?token=bad",base+"CastBridge.ipa#x","https://github.com/other/repo/releases/download/v0.8.2/CastBridge.ipa","https://github.com.evil.example/download/CastBridge.ipa",base+"Other.ipa"] {
             rejected{_ = try candidate(release(url:url))}
         }
+        func trial(_ n:Int, draft:Bool=false)->AppRelease {
+            let tag="classic-"+String(n)
+            let prefix="https://github.com/DonPick98/stremio-cast-bridge-ios/releases/download/"+tag+"/"
+            let name="CastBridge-"+String(n)+"-unsigned.ipa"
+            return AppRelease(tag_name:tag,draft:draft,prerelease:true,body:nil,assets:[
+                .init(name:AppUpdatePolicy.manifestName,browser_download_url:URL(string:prefix+AppUpdatePolicy.manifestName)!,size:300,digest:nil),
+                .init(name:name,browser_download_url:URL(string:prefix+name)!,size:70_000_000,digest:"sha256:"+hash)])
+        }
+        let rows=[release(),trial(122),trial(123,draft:true),trial(99),release(tag:"classic-999")]
+        precondition(AppUpdatePolicy.latestClassic(rows)?.tag_name=="classic-122")
+        let info122=AppUpdateManifest(version:"0.8.26",build:122,minimumIOS:"16.1",bundleIdentifier:"app.example.castbridge",asset:"CastBridge-122-unsigned.ipa",sha256:hash)
+        func checkTrial(_ row:AppRelease,_ n:Int) throws->AvailableAppUpdate? {
+            try AppUpdatePolicy.candidate(row,manifest:info122,currentVersion:"0.8.26",currentBuild:n,systemVersion:"17.0",bundleIdentifier:"app.example.castbridge",classic:true)
+        }
+        let offer122=try checkTrial(trial(122),121)
+        let same122=try checkTrial(trial(122),122)
+        precondition(same122==nil && offer122?.label=="0.8.26 (122)")
+        precondition(offer122?.installURL(for:.sidestore)?.scheme=="sidestore")
+        precondition(AppUpdatePolicy.shouldOffer("0.8.26 (123)",deferred:offer122?.label,until:now.addingTimeInterval(3600),now:now))
+        rejected{_ = try checkTrial(trial(123),121)}
+        rejected{_ = try checkTrial(release(),121)}
+        rejected{_ = try candidate(trial(122),info122)}
         let encoded=Data(#"{"version":"0.8.2","build":36,"minimumIOS":"16.1","bundleIdentifier":"app.example.castbridge","asset":"CastBridge.ipa","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.utf8)
         let decoded=try JSONDecoder().decode(AppUpdateManifest.self,from:encoded)
         precondition(decoded.build==36)

@@ -318,7 +318,7 @@ struct ContentView: View {
         Menu {
             if let update=updater.available {
                 if let store=updater.selected {
-                    Button("Aggiorna a \(update.version) con \(store.title)") { updater.install() }.disabled(updater.busy)
+                    Button("Aggiorna a \(update.label) con \(store.title)") { updater.install() }.disabled(updater.busy)
                 } else {
                     Button("Aggiornamento disponibile · \(update.version)") { showPreferences=true }
                 }
@@ -1741,7 +1741,7 @@ private struct AutomaticUpdatePrompt:View {
     @State private var seconds=10
     private func start() {
         guard phase == .active,!cast.blocksAutomaticUpdate,updater.automaticOffer==version,
-              updater.available?.version==version,!updater.busy else{return}
+              updater.available?.label==version,!updater.busy else{return}
         updater.install()
     }
     var body:some View {
@@ -1877,6 +1877,7 @@ private struct AppPreferencesView:View {
                 }
                 Section {
                     LabeledContent("Versione installata",value:updater.currentLabel)
+                    LabeledContent("Canale",value:updater.classic ? "Classic · prova" : "Stabile")
                     Toggle("Aggiornamenti automatici",isOn:$automaticUpdates)
                     UpdateStorePicker(updater:updater).onAppear {updater.detectStores()}
                     Button {Task{await updater.check()}} label:{
