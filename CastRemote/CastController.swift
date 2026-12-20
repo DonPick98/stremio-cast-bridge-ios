@@ -292,16 +292,22 @@ import Network
         guard let media=prepared,hasLoaded,ownsCurrentMedia,!loadPending,!checkingStream,
               nativeEngine?.acceptsLiveText==true,embeddedCaptionTask==nil,
               !subtitleDownloadBusy,!userSeeking,!trackChangePending else{return}
-        let device=UIDevice.current, process=ProcessInfo.processInfo
-        guard CaptionWarmPolicy.allowed(menu:!automatic,foreground:UIApplication.shared.applicationState == .active,
-            stable:playing && progress.stable && bufferingSince==nil,
-            lowPower:process.isLowPowerModeEnabled,thermal:process.thermalState.rawValue,
-            battery:device.batteryLevel,charging:device.batteryState == .charging || device.batteryState == .full) else{return}
+        guard canWarmCaption(automatic:automatic) else{return}
         if automatic {
             guard automaticWarmSource != sourceRequests.generation,selectedSubtitle=="none" else{return}
             automaticWarmSource=sourceRequests.generation
         }
         let key=PlaybackPreferences.subtitle(media.subtitles,external:false,handoff:handoff?.subtitleLanguage)
+        warmIndexedCaption(media,key:key)
+    }
+    private func canWarmCaption(automatic:Bool)->Bool {
+        let device=UIDevice.current, process=ProcessInfo.processInfo
+        return CaptionWarmPolicy.allowed(menu:!automatic,foreground:UIApplication.shared.applicationState == .active,
+            stable:playing && progress.stable && bufferingSince==nil,
+            lowPower:process.isLowPowerModeEnabled,thermal:process.thermalState.rawValue,
+            battery:device.batteryLevel,charging:device.batteryState == .charging || device.batteryState == .full)
+    }
+    private func warmIndexedCaption(_ media:RDPreparedMedia,key:String) {
         guard RemoteTextStartup.indexCandidate(media,key:key),
               let ordinal=media.subtitles.firstIndex(where:{$0.key==key}),
               key != extractedCaptionKey else{return}
@@ -679,6 +685,13 @@ import Network
     }
     private func askForConversion() {
         awaitingQualityChoice=true
+        // Use the choice interval for a bounded text read. No video encoder
+        // runs before consent, and accepting never waits for this task.
+        if !hasLoaded,let media=prepared,selectedEmbeddedText,!captionIsIndependent,
+           startupRetry==nil,embeddedCaptionTask==nil,!subtitleDownloadBusy,
+           canWarmCaption(automatic:false) {
+            warmIndexedCaption(media,key:selectedSubtitle)
+        }
         timeline.cancelActive()
         playbackIssue=nil
         message="La combinazione scelta richiede una conversione video. Puoi cambiare sorgente o traccia."
