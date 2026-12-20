@@ -1,3 +1,15 @@
+## Classic 0.8.26 (121) · test/classic-1-0 · 634667f
+
+[CI e IPA non firmata](https://github.com/DonPick98/stremio-cast-bridge-ios/actions/runs/50623800751) superate. SHA256 857341CB5AC45665F5860697B0730AF3C374FEA1E8D78D2A580EF6E499DDD7F3. Test MKV superato anche con il JS estratto dal pacchetto. UI del laboratorio e tempi sulla TV da verificare.
+
+- [ ] CB-005 / CB-007 / CB-014 · P1 · IMPLEMENTATO_DA_VERIFICARE
+  Prima della scelta di trasporto, il controller cerca il WebVTT verificato per sorgente, lingua e traccia (caption_ready_before_route). Se il telefono è in primo piano e lo stato energetico lo consente, il dialogo di conversione anticipa la lettura indicizzata del testo. Nessuna scansione completa speculativa. I420 resta possibile a cache fredda per salti HEVC con testo sovrapposto e il costo per fotogramma rimane invariato. Verificare su Chromecast 3 il primo testo visibile, la posizione a 37 minuti, la lingua dopo due cambi, il numero di LOAD e il consumo.
+- [ ] CB-004 / CB-019 · IMPLEMENTATO_DA_VERIFICARE
+  La sonda Range del telefono tratta 401, 403 e 416 come inconcludenti. La TV può provare la propria GET. 404, 410 e risposte di errore HTML/JSON riconosciute conservano il recupero automatico. Non è confermata la causa degli stalli RD storici.
+- [x] CB-037 · P1 · VERIFICATO · Riproducibilità MKV
+  Ripristinata la ricerca limitata nel sorgente TypeScript. La CI rigenera il JS su Node 24.14.0 e verifica che non cambi. Ripristinati IndexedCaptionNativeTests, RemoteCaptionSlotTests e ResolverTests. Verifica locale con node Scripts/bundle-mkv-extractor.mjs e node Tests/IndexedCaptionTests.mjs. Stesso testo su campione senza SeekHead con 66.948 byte letti su 8.389.226.
+- Laboratorio facoltativo recuperato da R8 101 (2ccd284). Dal menu, a riproduzione ferma, scegliere Prova senza Chromecast. Misura l’estrazione locale di due battute MKV senza SeekHead. Controlla inoltre il campione HEVC 1080p con due tracce AAC e le battute WebVTT separate. Esportazione JSON manuale. Nessuna dipendenza dal ricevitore R8. Tempi su campione locale distinti dai tempi di rete e visualizzazione sulla TV.
+
 ## Classic 0.8.26 (120) · test/classic-1-0
 
 - [ ] CB-004 / CB-019 · P1 · IMPLEMENTATO_DA_VERIFICARE

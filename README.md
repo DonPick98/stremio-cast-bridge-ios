@@ -1,6 +1,8 @@
-# Cast Bridge iOS · Classic 0.8.26 (120)
+# Cast Bridge iOS · Classic 0.8.26 (121)
 
 [Checkpoint e istruzioni di prova](HANDOFF.md) · [Registro del team](https://github.com/DonPick98/stremio-cast-bridge-ios/issues/1)
+
+La 121 cerca il testo MKV verificato prima di scegliere come riprodurre il video. Nel menu, a riproduzione ferma, **Prova senza Chromecast** misura il tempo di estrazione delle battute integrate da un campione locale.
 
 La 120 privilegia la copia H.264 compatibile per Chromecast 3 e verifica i segmenti Real-Debrid idonei prima del caricamento. Le misure sul ricevitore sono ancora aperte.
 
