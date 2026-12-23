@@ -1581,13 +1581,18 @@ import Network
             let reportedTime = status.streamPosition+streamOffset
             let progressed = !loadPending || PlaybackReadiness.progressed(actual:reportedTime,start:loadStartPosition,paused:!playWhenReady)
             let freshLoad = fresh && loadPending && loadAccepted && playWhenReady && playing
-            let confirmed = timeline.observe(observed,ready:ready && progressed && (!loadPending || loadAccepted),
+            let remoteJump = timeline.awaitingRemoteSeek
+            let confirmed = remoteJump
+                ? timeline.observeRemoteSeek(reported:reportedTime,ready:ready && !loadPending,
+                    fresh:freshClock && loadedMediaSessionID == status.mediaSessionID)
+                : timeline.observe(observed,ready:ready && progressed && (!loadPending || loadAccepted),
                 freshPlayingLoad:freshLoad ? (reportedTime,Date.timeIntervalSinceReferenceDate) : nil)
             if loadPending,loadAccepted,ready,!confirmed,!fresh,
                timeline.shouldProbeLoad(now:Date.timeIntervalSinceReferenceDate) {
                 client.requestStatus()
             }
             if confirmed && timeline.queuedTarget == nil {
+                let observed = remoteJump ? reportedTime : observed
                 lastGoodPosition = observed
                 let actual=status.streamPosition+streamOffset
                 if actual.isFinite,actual >= 0 { lastConfirmedPosition=actual }
@@ -4399,6 +4404,9 @@ import Network
                 startPlayback(requestedPosition:target,autoplay:playWhenReady,explicitSeek:true)
                 return
             }
+            timeline.beginRemoteSeek(at:target)
+            let streamToken=streamRequests.generation
+            let sessionID=loadedMediaSessionID
             if remoteConverted,let id=loadedMediaSessionID, id>0 {
                 progress.reset()
                 remoteSeekWatch=(streamRequests.generation,seekToken,id)
@@ -4409,9 +4417,35 @@ import Network
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
             if !success && connected { success = await performActivityCommand("seek:\(target)") }
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
-            if !success && !directFirst && !localProcessing { success = await directCommand("seek:\(target)") }
+            // SDK ACK only acknowledges delivery. Probe before retrying, including
+            // when the ACK itself was lost. Never retry a newer film or destination.
+            if !directFirst && success {
+                for delay in [0,500,1000,2000,3000] {
+                    guard timeline.awaitingRemoteSeek else {break}
+                    if delay>0 {
+                        do {try await Task.sleep(nanoseconds:UInt64(delay)*1_000_000)} catch {return}
+                    }
+                    guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
+                    guard timeline.awaitingRemoteSeek,streamRequests.accepts(streamToken),
+                          sessionID==loadedMediaSessionID,connected,ownsCurrentMedia else {break}
+                    client?.requestStatus()
+                }
+            }
+            if !directFirst && timeline.awaitingRemoteSeek && !localProcessing &&
+                streamRequests.accepts(streamToken) && sessionID==loadedMediaSessionID &&
+                !backgroundServiceStopped && !loadPending && !checkingStream && ownsCurrentMedia {
+                PlaybackDiagnostics.record(.seek,["phase":"seek_retry","target":PlaybackDiagnostics.number(target)])
+                _ = await directCommand("seek:\(target)")
+            }
             guard !Task.isCancelled,sourceRequests.accepts(sourceToken),seekIntent.accepts(seekToken) else{return}
-            if !success { remoteSeekWatch=nil;timeline.cancelActive(); message = "La TV non ha confermato lo spostamento. Puoi riprovare." }
+            if timeline.awaitingRemoteSeek,streamRequests.accepts(streamToken),sessionID==loadedMediaSessionID {
+                remoteSeekWatch=nil;timeline.cancelActive();jumpStart=nil
+                if let actual=lastConfirmedPosition {position=actual;lastGoodPosition=actual}
+                message = "La TV non ha confermato lo spostamento. Puoi riprovare."
+                PlaybackDiagnostics.record(.seek,["phase":"seek_unconfirmed","target":PlaybackDiagnostics.number(target)])
+                updateActivity(status:playing ? "In riproduzione":"In pausa")
+                client?.requestStatus()
+            }
             seekDispatchTask = nil
             flushQueuedSeek()
         }
@@ -4713,10 +4747,18 @@ import Network
         let sourceToken = sourceRequests.generation
         let streamToken=streamRequests.generation
         let controlToken = controlRequests.generation
+        let seekToken=seekIntent.generation
+        let isSeek=command.hasPrefix("seek:")
         let success = await CastDirectControl.perform(command,offset:streamOffset,originalDuration:localProcessing ? duration : nil) { [weak self] position,duration,playing in
             guard let self,self.sourceRequests.accepts(sourceToken),self.streamRequests.accepts(streamToken),
                   !self.backgroundServiceStopped,self.hasLoaded,!self.checkingStream,!self.loadPending else{return}
-            if self.timeline.observe(position,ready:true) && self.timeline.queuedTarget == nil { self.position = position; self.lastGoodPosition = position }
+            guard self.seekIntent.accepts(seekToken) else {return}
+            let accepted = isSeek
+                ? self.timeline.observeRemoteSeek(reported:position,ready:true,fresh:true)
+                : self.timeline.observe(position,ready:true)
+            if accepted && self.timeline.queuedTarget == nil {
+                self.position=position; self.lastGoodPosition=position; self.lastConfirmedPosition=position
+            }
             if duration > 0 { self.duration = duration }
             if self.controlRequests.accepts(controlToken), self.playbackIntent.accepts(playing) {
                 self.playing = playing; self.playWhenReady = playing
@@ -4788,7 +4830,8 @@ import Network
             let current = timeline.target ?? lastGoodPosition
             guard current.isFinite, current >= 0 else { return false }
             guard var target = CastWire.seekTarget(command,current:current,duration:duration,step:PlaybackPreferences.seekStep()) else { return false }
-            timeline.begin(at:target); position = target; lastGoodPosition = target
+            if localProcessing {timeline.begin(at:target)} else {timeline.beginRemoteSeek(at:target)}
+            position = target; lastGoodPosition = target
             updateActivity(status:"Caricamento")
             if localProcessing {
                 if duration > 0 { target = min(target,max(0,duration-1)) }

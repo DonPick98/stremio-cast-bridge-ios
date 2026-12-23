@@ -1,3 +1,7 @@
+## Classic 0.8.26 (126) · test/classic-126 · CB-035 / CB-004 / CB-027
+
+Base 125 a9528c3. IMPLEMENTATO_DA_VERIFICARE per la conferma del salto remoto. Il tempo stimato non conferma più un SEEK. Richieste di stato limitate, secondo percorso su sessione attiva e ripristino dell'ultimo punto confermato in caso di mancata risposta. La causa audio di CB-035 resta IN_ANALISI. CB-005 controllo locale su indice e tracce multiple. Su iPhone controllare salto a 600 s, ritorno a 90 s, pausa, salti rapidi, sottotitoli e ripresa a schermo bloccato. Confrontare voce e fotogramma e verificare seek_retry e seek_unconfirmed. Nessuna pubblicazione sul canale stabile.
+
 ## Classic 0.8.26 (125) · candidata per aggiornamento dalla 124
 
 Avvio rapido, salti, controlli multimediali e sostituzione dei sottotitoli integrati. Collaudo fisico ancora da effettuare.

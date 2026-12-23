@@ -474,6 +474,7 @@ struct PlaybackProgressMonitor {
 struct PlaybackTimeline {
     private(set) var target: Double?
     private(set) var queuedTarget: Double?
+    private(set) var awaitingRemoteSeek = false
     private var loadSentAt: TimeInterval?
     private var nextStatusProbe: TimeInterval?
     private var statusProbeCount = 0
@@ -482,6 +483,7 @@ struct PlaybackTimeline {
     mutating func consumeQueued() -> Double? { let value = queuedTarget; queuedTarget = nil; return value }
     mutating func cancelActive() {
         target = nil
+        awaitingRemoteSeek = false
         loadSentAt = nil; nextStatusProbe = nil; statusProbeCount = 0
     }
     func restoring(_ checkpoint:PlaybackTimeline) -> PlaybackTimeline {
@@ -497,10 +499,24 @@ struct PlaybackTimeline {
         cancelActive()
         target = max(0,value)
     }
+    mutating func beginRemoteSeek(at value:Double) {
+        guard value.isFinite else {return}
+        begin(at:value)
+        awaitingRemoteSeek=true
+    }
+    // A sender estimate can cross the destination even when the TV ignored SEEK.
+    // Only the active receiver's clock can commit a remote seek.
+    mutating func observeRemoteSeek(reported:Double,ready:Bool,fresh:Bool) -> Bool {
+        guard awaitingRemoteSeek,queuedTarget == nil,fresh,ready,let target,
+              reported.isFinite,reported >= 0,abs(reported-target) <= 3 else {return false}
+        cancelActive()
+        return true
+    }
     // Measure from the actual LOAD, not the beginning of transcode/preparation.
     // The clock must include time the phone spent asleep.
     mutating func dispatchedLoad(now:TimeInterval) {
         guard now.isFinite else { return }
+        awaitingRemoteSeek=false
         loadSentAt=now; nextStatusProbe=now+1; statusProbeCount=0
     }
 
@@ -515,7 +531,7 @@ struct PlaybackTimeline {
 
     mutating func observe(_ value: Double, ready: Bool,
                           freshPlayingLoad: (reported:Double,now:TimeInterval)? = nil) -> Bool {
-        guard ready, value.isFinite, value >= 0 else { return false }
+        guard !awaitingRemoteSeek, ready, value.isFinite, value >= 0 else { return false }
         if let target,abs(value-target) > 3 {
             // A TV can keep playing while iOS suspends the sender. Only a
             // fresh, owned, accepted PLAYING load may exceed the normal seek

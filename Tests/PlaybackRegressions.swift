@@ -176,6 +176,23 @@ import Foundation
 
         // Four real tap timings from build49: the old 150ms leading timer
         // launched at +60s. A trailing debounce must dispatch only +120s.
+        var remoteClock=PlaybackTimeline()
+        remoteClock.beginRemoteSeek(at:600)
+        precondition(!remoteClock.observe(600,ready:true))
+        precondition(!remoteClock.observeRemoteSeek(reported:600,ready:true,fresh:false))
+        precondition(!remoteClock.observeRemoteSeek(reported:0,ready:true,fresh:true))
+        precondition(!remoteClock.observeRemoteSeek(reported:600,ready:false,fresh:true))
+        precondition(!remoteClock.observeRemoteSeek(reported:.nan,ready:true,fresh:true))
+        precondition(remoteClock.observeRemoteSeek(reported:601,ready:true,fresh:true))
+        precondition(remoteClock.target == nil && remoteClock.observe(605,ready:true))
+        remoteClock.beginRemoteSeek(at:90)
+        remoteClock.queue(at:120)
+        precondition(!remoteClock.observeRemoteSeek(reported:90,ready:true,fresh:true))
+        remoteClock.cancelActive()
+        precondition(remoteClock.consumeQueued()==120)
+        remoteClock.beginRemoteSeek(at:120)
+        remoteClock.dispatchedLoad(now:0)
+        precondition(remoteClock.observe(120,ready:true))
         var burst=PlaybackSeekIntent(),seekTimeline=PlaybackTimeline()
         let taps:[Double]=[0,0.168,0.354,0.535]
         var destination=2124.859

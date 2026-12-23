@@ -168,7 +168,34 @@ final class CastCommandSocket: @unchecked Sendable {
                 }
                 return true
             }
-            guard let actual=statuses.first(where:{($0["mediaSessionId"] as? Int)==session}) else{return false}
+            guard var actual=statuses.first(where:{($0["mediaSessionId"] as? Int)==session}) else{return false}
+            if body["type"] as? String == "SEEK",let target=body["currentTime"] as? Double {
+                // A BUFFERING response may contain the clock from before the jump.
+                // Query the same session without repeating the command.
+                func confirmed(_ sample:[String:Any])->Bool {
+                    guard let time=(sample["currentTime"] as? NSNumber)?.doubleValue,
+                          let state=sample["playerState"] as? String,
+                          state=="PLAYING" || state=="PAUSED" else{return false}
+                    return time.isFinite && time>=0 && abs(time-target)<=3
+                }
+                for delay in [250,500,1000,1500] {
+                    if confirmed(actual) {break}
+                    try await Task.sleep(nanoseconds:UInt64(delay)*1_000_000)
+                    guard !Task.isCancelled,currentContext()?.storedAt==ctx.storedAt else{return false}
+                    let poll=try await socket.request(["type":"GET_STATUS","mediaSessionId":session],
+                        namespace:CastWire.media,destination:transport)
+                    guard !Task.isCancelled,currentContext()?.storedAt==ctx.storedAt,
+                          poll["type"] as? String=="MEDIA_STATUS",
+                          let samples=poll["status"] as? [[String:Any]],
+                          let next=samples.first(where:{($0["mediaSessionId"] as? Int)==session}) else{return false}
+                    if let info=next["media"] as? [String:Any] {
+                        let ids=[info["contentUrl"] as? String,info["contentId"] as? String].compactMap{$0}
+                        guard ids.isEmpty || ids.contains(where:{CastWire.digest($0)==ctx.contentDigest}) else{return false}
+                    }
+                    actual=next
+                }
+                guard confirmed(actual) else{return false}
+            }
             let actualPosition = ((actual["currentTime"] as? NSNumber)?.doubleValue ?? current) + offset
             let actualDuration = originalDuration ?? (((actual["media"] as? [String:Any])?["duration"] as? NSNumber)?.doubleValue ?? duration)
             guard actualPosition.isFinite,actualPosition>=0,actualDuration.isFinite,actualDuration>=0 else{return false}
