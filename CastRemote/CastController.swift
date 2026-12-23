@@ -7,7 +7,7 @@ import UIKit
 import AVFAudio
 import Network
 
-@MainActor final class CastController: NSObject, ObservableObject, GCKRequestDelegate, GCKSessionManagerListener, GCKRemoteMediaClientListener {
+@MainActor final class CastController: NSObject, ObservableObject, @preconcurrency GCKRequestDelegate, @preconcurrency GCKSessionManagerListener, @preconcurrency GCKRemoteMediaClientListener {
     @Published private(set) var episodes:[SeriesEpisode]=[]
     @Published private(set) var episodeIssue:String?
     @Published private(set) var episodeBusy=false
@@ -971,14 +971,35 @@ import Network
                 do {
                     let receiver=CastReceiverVideoProfile(modelName:self.castSession?.device.modelName)
                     let compact=self.constrainedPath || !receiver.allowsHEVC
-                    let result=try await resolver.remoteSelection(id:id,original:media,audioKey:audio,cached:self.remotePlan,preferCompact:compact)
+                    let budget=AutomaticRemoteBudget(started:ProcessInfo.processInfo.systemUptime)
+                    let cached=self.remotePlan
+                    let selection=Task {
+                        try await resolver.remoteSelection(id:id,original:media,audioKey:audio,cached:cached,preferCompact:compact)
+                    }
+                    let cutoff:Task<Void,Never>? = automatic ? Task {
+                        do {try await Task.sleep(nanoseconds:5_500_000_000)} catch {return}
+                        selection.cancel()
+                    } : nil
+                    defer {cutoff?.cancel()}
+                    let result=try await withTaskCancellationHandler(operation:{
+                        try await selection.value
+                    },onCancel:{selection.cancel()})
+                    cutoff?.cancel()
                     guard current() else{return}
                     let probeStart=Date()
-                    var probe=await RDStartupCheck.check(result.playlist,base:result.url,position:max(0,self.lastGoodPosition))
+                    let firstWindow=automatic ? budget.probe(at:ProcessInfo.processInfo.systemUptime):1.5
+                    guard let firstWindow else {
+                        PlaybackDiagnostics.record(.prepare,["phase":"rd_budget","result":"expired"])
+                        self.remotePlan=nil;return
+                    }
+                    var probe=await RDStartupCheck.check(result.playlist,base:result.url,position:max(0,self.lastGoodPosition),timeout:firstWindow)
                     guard current(),self.subtitleIdentity==picked else{return}
                     PlaybackDiagnostics.record(.prepare,["phase":"rd_segment","result":probe.0,"code":String(probe.1),"seconds":PlaybackDiagnostics.number(Date().timeIntervalSince(probeStart))])
                     if automatic && probe.0=="inconclusive" && probe.1==NSURLErrorTimedOut {
-                        probe=await RDStartupCheck.check(result.playlist,base:result.url,position:max(0,self.lastGoodPosition))
+                        guard let retryWindow=budget.probe(at:ProcessInfo.processInfo.systemUptime) else {
+                            self.remotePlan=nil;return
+                        }
+                        probe=await RDStartupCheck.check(result.playlist,base:result.url,position:max(0,self.lastGoodPosition),timeout:retryWindow)
                         guard current(),self.subtitleIdentity==picked else{return}
                         PlaybackDiagnostics.record(.prepare,["phase":"rd_segment_retry","result":probe.0,"code":String(probe.1)])
                         if probe.0=="inconclusive" && probe.1==NSURLErrorTimedOut {
@@ -1584,7 +1605,7 @@ import Network
             let remoteJump = timeline.awaitingRemoteSeek
             let confirmed = remoteJump
                 ? timeline.observeRemoteSeek(reported:reportedTime,ready:ready && !loadPending,
-                    fresh:freshClock && loadedMediaSessionID == status.mediaSessionID)
+                    fresh:freshClock && loadedMediaSessionID == status.mediaSessionID,playing:playing)
                 : timeline.observe(observed,ready:ready && progressed && (!loadPending || loadAccepted),
                 freshPlayingLoad:freshLoad ? (reportedTime,Date.timeIntervalSinceReferenceDate) : nil)
             if loadPending,loadAccepted,ready,!confirmed,!fresh,
@@ -1683,6 +1704,7 @@ import Network
                 flushQueuedSeek()
                 applyPendingTrackChange()
                 applyStartupTextIfReady()
+                applyLateOpeningCaption()
                 tryExternalReplacement()
                 applyPendingSubtitleAppearance()
                 applySubtitleTiming()
@@ -1930,6 +1952,9 @@ import Network
             }
             do {
                 guard let key = configuration?.realDebridKey, !key.isEmpty else { throw BridgeError.cannotResolve }
+                try validateSource(sourceToken)
+                if PlaybackPreferences.subtitleSource() != "internal" {beginOpeningCaptions()}
+                defer {if sourceRequests.accepts(sourceToken),openingMedia==nil {cancelOpeningCaptions()}}
                 let resolver = RDNativeResolver(apiKey:key, session:URLSession(configuration:.ephemeral))
                 var result: RDPreparedMedia
                 let cacheKey = contentDigest(key + "|" + handoff.id + "|" + source.identity + "|" + (source.torrentHash ?? "") + "|" + source.url)
@@ -1971,6 +1996,19 @@ import Network
                         if !automaticEpisode {UserDefaults.standard.set(remote,forKey:content.positionKey)}
                     }
                 }
+                let preferredInternal=PlaybackPreferences.subtitleSource()=="internal"
+                let internalKey=PlaybackPreferences.subtitle(result.subtitles,external:false,handoff:handoff.subtitleLanguage)
+                if preferredInternal && internalKey=="none" {beginOpeningCaptions()}
+                let openingPoint=PlaybackResume.initial(lastGoodPosition,duration:result.duration,liveHandoff:resume != nil)
+                if openingChoice != nil {
+                    openingMedia=(result.video?.frameRate ?? 0,result.duration,openingPoint)
+                    let deadline=ProcessInfo.processInfo.systemUptime+(automaticEpisode ? 2.5:1.5)
+                    while openingPending>0,openingChoice==subtitleChoices.generation,
+                          matchingOpeningCaption(at:openingPoint)==nil,ProcessInfo.processInfo.systemUptime<deadline {
+                        try await Task.sleep(nanoseconds:50_000_000)
+                        try validateSource(sourceToken)
+                    }
+                }
                 let audioLanguage=UserDefaults.standard.string(forKey:"cast.preferred.audio")
                 let matches:[RDTrack]? = requireEpisodeLanguage && audioLanguage != "auto" ? audioLanguage.map { language in
                     result.audio.filter {PlaybackPreferences.language($0.language)==language}
@@ -2001,9 +2039,15 @@ import Network
                 for track in result.subtitles { PlaybackDiagnostics.record(.metadata,["kind":"subtitle","subtitle":track.key,"codec":track.codec]) }
                 selectedQuality = result.availableQualities.contains(.high) ? .high : (result.availableQualities.first ?? .high)
                 compatibilityMode = false
-                let automaticExternal=SubtitleCatalog.sourceURL(sourceSubtitleOptions,language:defaultSubtitleLanguage,
-                    fallback:handoff.externalSubtitleURL,fallbackLanguage:handoff.subtitleLanguage,automatic:true)
-                selectedSubtitle = PlaybackPreferences.subtitle(result.subtitles,external:automaticExternal != nil,handoff:handoff.subtitleLanguage,externalLanguage:defaultSubtitleLanguage)
+                let opening=matchingOpeningCaption(at:openingPoint)
+                selectedSubtitle = PlaybackPreferences.subtitle(result.subtitles,external:opening != nil,handoff:handoff.subtitleLanguage,externalLanguage:defaultSubtitleLanguage)
+                if selectedSubtitle=="external",let opening {
+                    useOpeningCaption(opening)
+                    selectedOnlineSubtitle=opening.row
+                    subtitleIssue=nil;subtitlePlaybackWarning=nil
+                } else if selectedSubtitle != "none" || openingPending==0 {
+                    cancelOpeningCaptions()
+                }
                 restoreSubtitleDelay()
                 busy = false
                 if result.duration > 0 {
@@ -2057,7 +2101,8 @@ import Network
         if episodeAudioChoice != nil {sourceResume=nil;return}
         guard let handoff else { return }
         capturePosition()
-        sourceResume = (PlaybackContent(type:handoff.type,id:handoff.id),lastGoodPosition,duration,playWhenReady)
+        let point=timeline.checkpoint(lastGood:lastGoodPosition,confirmed:lastConfirmedPosition)
+        sourceResume = point.map { (PlaybackContent(type:handoff.type,id:handoff.id),$0,duration,playWhenReady) }
         if ownsCurrentMedia { _ = client?.pause() }
     }
     private func showPreparationStatus(_ state: String, progress: Int?, sourceToken: UUID) {
@@ -2974,7 +3019,112 @@ import Network
         captionCacheMessage=cleared ? "Cache sottotitoli svuotata. La traccia attiva resta disponibile.":"Non riesco a eliminare tutti i file della cache. Puoi riprovare."
     }
     var defaultSubtitleLanguage:String { PlaybackPreferences.subtitleLanguage(handoff:handoff?.subtitleLanguage) }
+    // Each provider owns one bounded download at a time. Never hold the video
+    // for the full add-on timeout or let a late result replace a manual pick.
+    private var openingTasks=[Task<Void,Never>]()
+    private var openingDocs=[OpeningCaption]()
+    private var openingPending=0
+    private var openingGeneration=UUID()
+    private var openingChoice:UUID?
+    private var openingURLs=Set<URL>()
+    private var openingMedia:(fps:Double,duration:Double,position:Double)?
+    private func cancelOpeningCaptions() {
+        openingGeneration=UUID()
+        for task in openingTasks {task.cancel()}
+        openingTasks.removeAll();openingDocs.removeAll();openingPending=0
+        openingChoice=nil;openingMedia=nil;openingURLs.removeAll()
+    }
+    private func beginOpeningCaptions() {
+        cancelOpeningCaptions()
+        guard let handoff,let source=selectedSource,
+              PlaybackPreferences.subtitlesRequested(handoff:handoff.subtitleLanguage) else{return}
+        let language=defaultSubtitleLanguage
+        let generation=openingGeneration,token=sourceRequests.generation,choice=subtitleChoices.generation
+        openingChoice=choice
+        var rows=sourceSubtitleOptions
+        if let url=handoff.externalSubtitleURL,let lang=handoff.subtitleLanguage,
+           OnlineSubtitle.safeURL(url) != nil {
+            rows.insert(OnlineSubtitle(id:"handoff-"+String(contentDigest(url.absoluteString).prefix(16)),
+                                        url:url,lang:lang,provider:"Stremio"),at:0)
+        }
+        let local=rows
+        let online=handoff.type=="movie" || (handoff.type=="series" && handoff.id.split(separator:":").count==3)
+        if online {searchSubtitles(automatic:true)}
+        for remote in [false,true] {
+            if remote ? !online : local.isEmpty {continue}
+            openingPending+=1
+            openingTasks.append(Task { [weak self] in
+                guard let self else{return}
+                defer {if self.openingGeneration==generation {self.openingPending-=1}}
+                @MainActor func current()->Bool {
+                    !Task.isCancelled && self.openingGeneration==generation &&
+                    self.sourceRequests.accepts(token) && self.subtitleChoices.accepts(choice) &&
+                    self.defaultSubtitleLanguage==language &&
+                    PlaybackPreferences.subtitlesRequested(handoff:handoff.subtitleLanguage)
+                }
+                guard current() else{return}
+                if remote {await self.subtitleSearchTask?.value}
+                guard current() else{return}
+                let ranked=SubtitleCatalog.replacements(remote ? self.onlineSubtitles:local,language:language,
+                    type:handoff.type,id:handoff.id,filename:source.filename,fps:self.openingMedia?.fps ?? 0)
+                var attempts=0
+                for candidate in ranked {
+                    guard current(),attempts<2 else{return}
+                    guard let url=OnlineSubtitle.safeURL(candidate.url),self.openingURLs.insert(url).inserted else{continue}
+                    attempts+=1
+                    do {
+                        let text:String
+                        if let cached=self.captionCache[url] {text=cached}
+                        else {text=try await WebVTTTimeline.fetch(url)}
+                        guard current() else{return}
+                        let doc=try await Task.detached(priority:.userInitiated) {
+                            try OpeningCaption(row:candidate,text:text)
+                        }.value
+                        guard current() else{return}
+                        self.openingDocs.append(doc)
+                        // Wait for real duration and cadence before giving up on a second release.
+                        while current(),self.openingMedia==nil {try await Task.sleep(nanoseconds:80_000_000)}
+                        guard current(),let meta=self.openingMedia else{return}
+                        if doc.matches(language:language,type:handoff.type,id:handoff.id,
+                                       fps:meta.fps,duration:meta.duration,position:meta.position) {return}
+                    } catch {continue}
+                }
+            })
+        }
+    }
+    private func matchingOpeningCaption(at point:Double)->OpeningCaption? {
+        guard let handoff,let meta=openingMedia,let choice=openingChoice,
+              subtitleChoices.accepts(choice),
+              PlaybackPreferences.subtitlesRequested(handoff:handoff.subtitleLanguage) else{return nil}
+        return openingDocs.first{$0.matches(language:defaultSubtitleLanguage,type:handoff.type,id:handoff.id,
+                                           fps:meta.fps,duration:meta.duration,position:point)}
+    }
+    private func useOpeningCaption(_ doc:OpeningCaption) {
+        guard let url=OnlineSubtitle.safeURL(doc.row.url) else{return}
+        if captionCache.count>=8 {captionCache.removeAll()}
+        captionFailures[url]=nil;captionCache[url]=doc.text
+        PlaybackDiagnostics.record(.tracks,["phase":"opening_caption","kind":doc.row.provider=="Stremio" ? "source":"opensubtitles","result":"ready"])
+        cancelOpeningCaptions()
+    }
+    private func applyLateOpeningCaption() {
+        guard openingChoice != nil,openingMedia != nil else{return}
+        guard selectedSubtitle=="none",openingChoice==subtitleChoices.generation else {cancelOpeningCaptions();return}
+        guard let doc=matchingOpeningCaption(at:position) else {
+            if openingPending==0 {cancelOpeningCaptions()}
+            return
+        }
+        guard hasLoaded,connected,ownsCurrentMedia,!loadPending,!loading,!checkingStream,!remotePreparing,
+              !userSeeking,timeline.target==nil,timeline.queuedTarget==nil,!trackChangePending,
+              subtitlePickTask==nil,subtitleRequest==nil,embeddedCaptionTask==nil,
+              captionIsIndependent || (localProcessing && nativeEngine?.acceptsLiveText==true && nativeSelection?.subtitle=="none") ||
+              (remoteConverted && canOfferRemote && !fastTextDisabled && !remoteSlots.urls.isEmpty && activeRemoteURL != nil)
+              else{return}
+        useOpeningCaption(doc)
+        pickSubtitle(doc.row,automatic:true)
+    }
+
     private func clearSubtitleChoices() {
+        cancelOpeningCaptions()
         cancelStartupText()
         startupIssue=nil;subtitleBrowserIssue=nil
         replacementChoice=nil;replacementAttempt=nil
@@ -2987,7 +3137,7 @@ import Network
         subtitlePlaybackWarning = nil
         subtitleSearchTask = nil; subtitlePickTask = nil
         onlineSubtitles = []; selectedOnlineSubtitle = nil; subtitleSearchBusy = false; subtitleDownloadBusy = false; subtitleIssue = nil
-        subtitleSearchStamp = .distantPast; subtitleRetryAfter = .distantPast
+        subtitleSearchStamp = .distantPast // Preserve the provider cooldown across episodes.
         extractedCaptionText = nil; extractedCaptionKey = ""; extractedCaptionLanguage = "en"; exactASSDocument=nil;failedBufferedASS=nil
         cachedCaptionCatalog=nil
         subtitleDelay = 0; subtitleSourceFrameRate = nil; subtitleMeasuredScale = nil
@@ -3064,7 +3214,7 @@ import Network
                         captionCache[url]=text
                         subtitlePickTask=nil
                         PlaybackDiagnostics.record(.tracks,["phase":"caption_replacement","kind":remote ? "opensubtitles":"source","result":"ready"])
-                        pickSubtitle(candidate)
+                        pickSubtitle(candidate,automatic:true)
                         return
                     } catch {continue}
                 }
@@ -3075,13 +3225,14 @@ import Network
         }
     }
 
-    func searchSubtitles(refresh:Bool = false) {
+    func searchSubtitles(refresh:Bool = false,automatic:Bool=false) {
         guard let handoff, let source = selectedSource, !subtitleSearchBusy else { return }
         if Date() < subtitleRetryAfter { return }
         if !refresh && Date().timeIntervalSince(subtitleSearchStamp) < 300 { return }
         subtitleSearchTask?.cancel(); subtitleSearchBusy = true; subtitleBrowserIssue = nil
         let sourceToken = sourceRequests.generation
         let filename = source.filename, size = source.behaviorHints?.videoSize, original = prepared?.directURL
+        let queryName = automatic ? nil : filename
         subtitleSearchTask = Task {
             defer { if sourceRequests.accepts(sourceToken) { subtitleSearchBusy = false } }
             do {
@@ -3092,7 +3243,7 @@ import Network
                     if let first = try? await reader.read(0,65536), let last = try? await reader.read(Int(size)-65536,65536) { hash = SubtitleCatalog.hash(first:first,last:last,size:size) }
                 }
                 try validateSource(sourceToken)
-                let results = try await SubtitleCatalog.search(type:handoff.type,id:handoff.id,filename:filename,size:size,hash:hash,fps:prepared?.video?.frameRate ?? 0)
+                let results = try await SubtitleCatalog.search(type:handoff.type,id:handoff.id,filename:queryName,size:size,hash:hash,fps:prepared?.video?.frameRate ?? 0)
                 try validateSource(sourceToken)
                 onlineSubtitles = results; subtitleSearchStamp = Date()
                 PlaybackDiagnostics.record(.tracks,["phase":"catalog_ready","tracks":String(results.count),"kind":hash == nil ? "identity" : "file_hash"])
@@ -3105,7 +3256,8 @@ import Network
             }
         }
     }
-    func pickSubtitle(_ subtitle:OnlineSubtitle) {
+    func pickSubtitle(_ subtitle:OnlineSubtitle,automatic:Bool=false) {
+        cancelOpeningCaptions()
         guard let url = OnlineSubtitle.safeURL(subtitle.url) else { return }
         let retained=retainedStartupIssue
         interruptPreparationForTrackChange()
@@ -3139,7 +3291,7 @@ import Network
                 captionFailures[url] = nil; captionCache[url] = text; selectedOnlineSubtitle = subtitle; selectedSubtitle = "external"
                 startupIssue=nil;subtitleIssue=nil;subtitlePlaybackWarning=nil;subtitleBrowserIssue=nil
                 restoreSubtitleDelay()
-                PlaybackPreferences.remember(audio:nil,subtitle:subtitle.lang)
+                if !automatic {PlaybackPreferences.remember(audio:nil,subtitle:subtitle.lang)}
                 PlaybackDiagnostics.record(.tracks,["phase":"subtitle_chosen","kind":subtitle.provider == "Stremio" ? "stremio" : "opensubtitles","subtitle":String(contentDigest(subtitle.id).prefix(8)),"codec":"webvtt"])
                 queueAutomaticSubtitleTiming()
                 if hasLoaded || loading || loadPending || checkingStream { trackIntent.enqueue() }
@@ -3683,6 +3835,7 @@ import Network
         }
     }
     func disableSubtitlesAndResume(automatic:Bool = false) {
+        cancelOpeningCaptions()
         cancelRemotePreparation()
         directCaptionTask?.cancel();directCaptionTask=nil;directCaptionAttempt="";standardCaptions.cancelPreparation()
         if automatic {
@@ -3827,6 +3980,7 @@ import Network
         return true
     }
     func selectSubtitle(_ key:String) {
+        cancelOpeningCaptions()
         let selected = key == extractedCaptionKey && extractedCaptionText != nil ? "embedded" : key
         if selected == selectedSubtitle {
             if selected=="embedded",subtitleSwitchFailed,hasLoaded,ownsCurrentMedia,
@@ -4889,6 +5043,7 @@ import Network
         if flush {flushQueuedSeek()}
     }
     private func resetPlayback(preserveAutoplay:Bool=false) {
+        cancelOpeningCaptions()
         jumpStart=nil;sourceStart=nil
         fastTextDisabled=false;triedPreferredRemote=false
         conversionApproved=false;awaitingQualityChoice=false;remoteConverted=false;activeRemoteURL=nil;remoteCaptionError=false
@@ -4906,7 +5061,7 @@ import Network
         independentCaptions.clearSource();loadedAudioKey="";loadedSourceInput=nil
         processingDetail = "Automatico"
         sourceRequests.invalidate(); streamRequests.invalidate(); controlRequests.invalidate(); playbackIntent.reset()
-        recovery.reset();progress.reset();lastConfirmedPosition=nil;confirmedChoice=nil;intentCorrection=nil
+        recovery.reset();progress.reset();confirmedChoice=nil;intentCorrection=nil
         transferCheckpoint=nil
         intentCorrectionRequest?.cancel();intentCorrectionRequest=nil
         wantsPlayback = false; reconnectTask?.cancel(); reconnectTask = nil; rejoinStatus.reset()
@@ -4920,10 +5075,12 @@ import Network
         stopLocalProcessing(); forceLocalPlayback = false; localFallbackLevel = 0; progressiveCaptionFailed=false;streamingOverlayFailures.removeAll()
         normalizedOverlayTracks.removeAll();overlayOriginalResult=nil;overlayNormalizedResult=nil
         captionCache.removeAll(); captionFailures.removeAll()
-        if episodeAudioChoice==nil,let positionKey,lastGoodPosition>0 {
-            UserDefaults.standard.set(lastGoodPosition,forKey:positionKey)
+        if episodeAudioChoice==nil,let positionKey,
+           let saved=timeline.checkpoint(lastGood:lastGoodPosition,confirmed:lastConfirmedPosition),saved>0 {
+            UserDefaults.standard.set(saved,forKey:positionKey)
         }
         episodeAudioChoice=nil
+        lastConfirmedPosition=nil;remoteSeekWatch=nil
         positionKey = nil; lastPersistedPosition = nil; lastPositionSave = .distantPast
         finishCommand(false)
         loadTimeout?.cancel(); loadPending = false; loading = false; loadAccepted = false; loadRequest = nil; bufferingSince = nil; clearBufferingConnectionNotice()

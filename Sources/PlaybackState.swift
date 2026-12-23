@@ -475,6 +475,7 @@ struct PlaybackTimeline {
     private(set) var target: Double?
     private(set) var queuedTarget: Double?
     private(set) var awaitingRemoteSeek = false
+    private var seekSentAt:TimeInterval?
     private var loadSentAt: TimeInterval?
     private var nextStatusProbe: TimeInterval?
     private var statusProbeCount = 0
@@ -483,6 +484,7 @@ struct PlaybackTimeline {
     mutating func consumeQueued() -> Double? { let value = queuedTarget; queuedTarget = nil; return value }
     mutating func cancelActive() {
         target = nil
+        seekSentAt=nil
         awaitingRemoteSeek = false
         loadSentAt = nil; nextStatusProbe = nil; statusProbeCount = 0
     }
@@ -499,16 +501,22 @@ struct PlaybackTimeline {
         cancelActive()
         target = max(0,value)
     }
-    mutating func beginRemoteSeek(at value:Double) {
+    mutating func beginRemoteSeek(at value:Double,now:TimeInterval=ProcessInfo.processInfo.systemUptime) {
         guard value.isFinite else {return}
         begin(at:value)
-        awaitingRemoteSeek=true
+        awaitingRemoteSeek=true;seekSentAt=now
     }
     // A sender estimate can cross the destination even when the TV ignored SEEK.
     // Only the active receiver's clock can commit a remote seek.
-    mutating func observeRemoteSeek(reported:Double,ready:Bool,fresh:Bool) -> Bool {
+    mutating func observeRemoteSeek(reported:Double,ready:Bool,fresh:Bool,playing:Bool=false,
+                                    now:TimeInterval=ProcessInfo.processInfo.systemUptime) -> Bool {
         guard awaitingRemoteSeek,queuedTarget == nil,fresh,ready,let target,
-              reported.isFinite,reported >= 0,abs(reported-target) <= 3 else {return false}
+              reported.isFinite,reported >= 0 else {return false}
+        // A delayed status can arrive after playback has already advanced.
+        // Never allow elapsed time to excuse a clock behind the destination.
+        let elapsed=now-(seekSentAt ?? now)
+        let advance=playing && elapsed.isFinite ? min(8,max(0,elapsed)):0
+        guard reported>=target-3,reported<=target+max(3,advance+0.75) else{return false}
         cancelActive()
         return true
     }
@@ -544,6 +552,11 @@ struct PlaybackTimeline {
         }
         cancelActive()
         return true
+    }
+    func checkpoint(lastGood:Double,confirmed:Double?)->Double? {
+        let value=(target != nil || queuedTarget != nil) ? confirmed:lastGood
+        guard let value,value.isFinite,value>=0 else{return nil}
+        return value
     }
     mutating func reset() { cancelActive(); queuedTarget = nil }
 }

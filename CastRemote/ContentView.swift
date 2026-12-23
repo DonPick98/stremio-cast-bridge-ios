@@ -1796,7 +1796,7 @@ private struct AppPreferencesView:View {
     @AppStorage("cast.series.sourceAttempts") private var sourceAttempts=3
     @AppStorage("cast.preferred.audio") private var audio="auto"
     @AppStorage("cast.preferred.subtitle") private var subtitle="auto"
-    @AppStorage("cast.preferred.subtitleSource") private var subtitleSource="internal"
+    @AppStorage("cast.preferred.subtitleSource") private var subtitleSource="external"
     @AppStorage("cast.controls.lockTransport") private var lockTransport=true
     @AppStorage("cast.controls.quickStart") private var quickStart=true
     @AppStorage("cast.controls.seekStep") private var seekStep=30.0
@@ -1876,12 +1876,12 @@ private struct AppPreferencesView:View {
                         Text("Preferisci interni").tag("internal")
                         Text("Solo esterni").tag("externalOnly")
                     }
-                    Text("Si applica alle prossime sorgenti, nella lingua scelta. Con Solo esterni, se non ne sono disponibili i sottotitoli restano spenti: puoi cercarli da Stremio e OpenSubtitles nel player. La scelta manuale delle tracce rimane disponibile.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Con gli esterni cerco su Stremio e OpenSubtitles mentre preparo il video. Controllo lingua, episodio e durata. Se non trovo una versione compatibile, uso la traccia interna con “Preferisci esterni” o lascio il testo spento con “Solo esterni”. Puoi sempre cambiare traccia nel player.").font(.footnote).foregroundStyle(.secondary)
                     Button { showAppearance=true } label: { Label("Aspetto e anteprima",systemImage:"textformat.size") }
                     Text("La sincronizzazione si regola per il video corrente dal menu Sottotitoli.").font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
-                    LabeledContent("Versione installata",value:updater.currentLabel)
+                    LabeledContent("Versione installata",value:updater.currentLabel + (updater.currentLabel == "1.0.0 (127)" ? " · RC 1":""))
                     LabeledContent("Canale",value:updater.classic ? "Classic · prova" : "Stabile")
                     Toggle("Aggiornamenti automatici",isOn:$automaticUpdates)
                     UpdateStorePicker(updater:updater).onAppear {updater.detectStores()}

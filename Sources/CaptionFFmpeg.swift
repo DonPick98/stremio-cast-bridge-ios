@@ -3,6 +3,14 @@ import Darwin
 import MobileVLCKit
 import AVFAudio
 
+// The last native reference and its optional owner move together to a
+// single release queue. The original process has already cleared its handle.
+private struct CaptionRelease: @unchecked Sendable {
+    let pointer:UnsafeMutableRawPointer
+    let owner:AnyObject?
+    func finish() {ffmpeg_kit_handle_release(pointer);withExtendedLifetime(owner){}}
+}
+
 @MainActor final class CaptionProcess {
     enum Kind { case ffmpeg,probe }
     private var handle:UnsafeMutableRawPointer?
@@ -108,7 +116,8 @@ import AVFAudio
         guard let handle else { return }; self.handle = nil
         if kind == .ffmpeg { ffmpeg_kit_session_cancel(handle) }
         else { ffprobe_kit_cancel_session(ffmpeg_kit_session_get_session_id(handle)) }
-        DispatchQueue.global(qos:.utility).async { ffmpeg_kit_handle_release(handle); withExtendedLifetime(object){};afterRelease?() }
+        let release=CaptionRelease(pointer:handle,owner:object)
+        DispatchQueue.global(qos:.utility).async {release.finish();afterRelease?()}
     }
 }
 

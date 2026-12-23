@@ -176,6 +176,10 @@ import Foundation
 
         // Four real tap timings from build49: the old 150ms leading timer
         // launched at +60s. A trailing debounce must dispatch only +120s.
+        let budget=AutomaticRemoteBudget(started:10)
+        precondition(budget.probe(at:10)==1.5 && budget.probe(at:15.5)==0.5)
+        precondition(budget.probe(at:15.8)==nil && budget.probe(at:16)==nil)
+        precondition(budget.probe(at:.nan)==nil && budget.probe(at:9)==nil)
         var remoteClock=PlaybackTimeline()
         remoteClock.beginRemoteSeek(at:600)
         precondition(!remoteClock.observe(600,ready:true))
@@ -193,6 +197,16 @@ import Foundation
         remoteClock.beginRemoteSeek(at:120)
         remoteClock.dispatchedLoad(now:0)
         precondition(remoteClock.observe(120,ready:true))
+        remoteClock.beginRemoteSeek(at:600,now:10)
+        precondition(remoteClock.checkpoint(lastGood:600,confirmed:42)==42)
+        precondition(remoteClock.checkpoint(lastGood:600,confirmed:nil)==nil)
+        precondition(!remoteClock.observeRemoteSeek(reported:606,ready:true,fresh:true,playing:false,now:16))
+        precondition(!remoteClock.observeRemoteSeek(reported:590,ready:true,fresh:true,playing:true,now:20))
+        precondition(!remoteClock.observeRemoteSeek(reported:630,ready:true,fresh:true,playing:true,now:200))
+        precondition(remoteClock.observeRemoteSeek(reported:606,ready:true,fresh:true,playing:true,now:16))
+        precondition(remoteClock.checkpoint(lastGood:607,confirmed:606)==607)
+        remoteClock.queue(at:900)
+        precondition(remoteClock.checkpoint(lastGood:900,confirmed:606)==606)
         var burst=PlaybackSeekIntent(),seekTimeline=PlaybackTimeline()
         let taps:[Double]=[0,0.168,0.354,0.535]
         var destination=2124.859

@@ -4,6 +4,20 @@ import CryptoKit
 import FoundationNetworking
 #endif
 
+/// One cumulative budget across manifest selection and both segment probes.
+/// Manual requests retain the resolver's normal timeouts.
+struct AutomaticRemoteBudget {
+    let started:TimeInterval
+    func remaining(at now:TimeInterval)->TimeInterval {
+        guard now.isFinite,started.isFinite,now>=started else{return 0}
+        return max(0,6-(now-started))
+    }
+    func probe(at now:TimeInterval)->TimeInterval? {
+        let left=remaining(at:now)
+        return left>=0.35 ? min(1.5,left):nil
+    }
+}
+
 enum ClassicStartup {
     static func preferCopy(h264:Bool,copyable:Bool,width:Int,height:Int) -> Bool {
         h264 && copyable && (1...1920).contains(width) && (1...1080).contains(height)
@@ -53,10 +67,10 @@ final class RDStartupCheck:NSObject,URLSessionTaskDelegate {
                     newRequest request:URLRequest,completionHandler:@escaping (URLRequest?)->Void) {
         completionHandler(nil)
     }
-    static func check(_ playlist:String,base:URL,position:Double) async -> (String,Int) {
+    static func check(_ playlist:String,base:URL,position:Double,timeout:TimeInterval=1.5) async -> (String,Int) {
         guard let url=ClassicStartup.segment(playlist,base:base,position:position) else{return ("skipped",0)}
         let config=URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource=1.5
+        config.timeoutIntervalForResource=timeout
         config.httpShouldSetCookies=false
         config.urlCredentialStorage=nil
         let session=URLSession(configuration:config)

@@ -61,13 +61,16 @@ enum PlaybackPreferences {
         let generic=[track.language,code,"und",Locale(identifier:"en").localizedString(forLanguageCode:code) ?? "",Locale(identifier:"it").localizedString(forLanguageCode:code) ?? ""]
         return text.isEmpty || generic.contains(where:{$0.caseInsensitiveCompare(text) == .orderedSame}) ? nil:text
     }
+    static func subtitleSource(defaults:UserDefaults = .standard)->String {
+        let saved=defaults.string(forKey:"cast.preferred.subtitleSource") ?? "external"
+        return ["internal","external","externalOnly"].contains(saved) ? saved:"internal"
+    }
     static func subtitle(_ tracks:[RDTrack],external:Bool,handoff:String?,externalLanguage:String? = nil,defaults:UserDefaults = .standard) -> String {
         let raw = defaults.string(forKey:"cast.preferred.subtitle")
         let saved = raw == "auto" ? nil : raw
         if saved == "none" || (saved == nil && handoff == "off") { return "none" }
         let wanted = language(saved ?? handoff ?? "en")
-        let rawSource=defaults.string(forKey:"cast.preferred.subtitleSource") ?? "internal"
-        let source=["internal","external","externalOnly"].contains(rawSource) ? rawSource:"internal"
+        let source=subtitleSource(defaults:defaults)
         let matchingExternal=external && wanted == language(externalLanguage ?? handoff ?? "en")
         if source != "internal",matchingExternal{return "external"}
         if source=="externalOnly"{return "none"}

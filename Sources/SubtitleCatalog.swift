@@ -58,6 +58,23 @@ enum SubtitleCatalogError:LocalizedError {
     }
 }
 
+/// Prepared concurrently with media inspection. A download alone is not evidence
+/// of compatibility. Validate again against the actual cut and resume position.
+struct OpeningCaption {
+    let row:OnlineSubtitle
+    let text:String
+    let count:Int
+    let last:Double
+    init(row:OnlineSubtitle,text:String) throws {
+        let cues=try WebVTTTimeline.phrases(text)
+        self.row=row;self.text=text;count=cues.count;last=cues.map{$0.end}.max() ?? 0
+    }
+    func matches(language:String,type:String,id:String,fps:Double,duration:Double,position:Double)->Bool {
+        !SubtitleCatalog.replacements([row],language:language,type:type,id:id,filename:nil,fps:fps).isEmpty &&
+        SubtitleCatalog.usableReplacement(count:count,last:last,duration:duration,position:position)
+    }
+}
+
 enum SubtitleCatalog {
     // A provider's episode-specific response can omit episode labels. Reject any
     // explicit contradictory episode, including in secondary release metadata.

@@ -128,6 +128,9 @@ import Foundation
         PlaybackPreferences.remember(audio:tracks[1],subtitle:"it",defaults:defaults)
         let changed = [RDTrack(key:"new",language:"it-IT",label:"Italiano",codec:"eac3")]
         precondition(PlaybackPreferences.audio(changed,fallback:"other",defaults:defaults) == "new")
+        precondition(PlaybackPreferences.subtitleSource(defaults:defaults)=="external")
+        precondition(PlaybackPreferences.subtitle(changed,external:true,handoff:"ita",defaults:defaults)=="external")
+        defaults.set("internal",forKey:"cast.preferred.subtitleSource")
         precondition(PlaybackPreferences.subtitle(changed,external:true,handoff:"ita",defaults:defaults) == "new")
         precondition(PlaybackPreferences.subtitle([],external:true,handoff:"ita",defaults:defaults) == "external")
         precondition(PlaybackPreferences.subtitle(tracks,external:true,handoff:"eng",defaults:defaults) == "b")

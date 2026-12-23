@@ -1,6 +1,13 @@
 import Foundation
 import Darwin
 
+// Ownership is transferred once after cancellation. No producer callback
+// can reach this handle after its completion ID has been removed.
+private struct AudioRelease: @unchecked Sendable {
+    let pointer:UnsafeMutableRawPointer
+    func finish() {ffmpeg_kit_handle_release(pointer)}
+}
+
 struct CaptionBurnDocument {
     let text:String
     let fonts:[CaptionFontData]
@@ -295,6 +302,7 @@ struct CaptionBurnDocument {
         if let completionID {Self.completions.removeValue(forKey:completionID)}
         completionID=nil; onFinish=nil
         if let handle {
+            self.handle=nil
 #if CAST_ENGINE_TESTING
             record(handle)
             testingStopCompleted = false
@@ -302,16 +310,16 @@ struct CaptionBurnDocument {
             ffmpeg_kit_session_cancel(handle)
             // The backend can wait for its worker to exit when releasing the
             // last handle. Never block the player/UI during a seek or stop.
+            let release=AudioRelease(pointer:handle)
             DispatchQueue.global(qos:.utility).async { [weak self] in
-                ffmpeg_kit_handle_release(handle)
+                release.finish()
                 if let directory {try? FileManager.default.removeItem(at:directory)}
 #if CAST_ENGINE_TESTING
                 Task { @MainActor [weak self] in self?.testingStopCompleted = true }
 #endif
             }
-        }
-        if handle == nil,let directory {try? FileManager.default.removeItem(at:directory)}
-        handle = nil; url = nil
+        } else if let directory {try? FileManager.default.removeItem(at:directory)}
+        url = nil
     }
 }
 
