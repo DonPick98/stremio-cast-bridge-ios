@@ -10,7 +10,10 @@ run(f,['-v','error','-f','lavfi','-i','testsrc2=size=64x48:rate=24','-f','lavfi'
 const ff=(args)=>run(f,['-v','error',...args.split(' ')]);
 const probe=(args)=>run(p,['-v','error',...args.split(' ')]).toString().trim();
 const key=Number(probe('-select_streams v:0 -read_intervals 2225.574%+#1 -show_entries packet=pts_time -of csv=p=0 sample.mkv'));
-if(Math.abs(key-2220.021)>.01)throw Error(key);
+// Some muxers shift both tracks to eliminate the AAC encoder's negative PTS.
+// Measure the video origin and keep the same 10 ms relative tolerance.
+const first=Number(probe('-select_streams v:0 -read_intervals 0%+#1 -show_entries packet=pts_time -of csv=p=0 sample.mkv'));
+if(!Number.isFinite(first)||!Number.isFinite(key)||Math.abs(key-first-2220)>.01)throw Error(key);
 for(const v of ["relative","absolute-experiment"]){
 const out=v+'.mp4';
 ff((v==="absolute-experiment"?'-copyts ':'')+'-seek_timestamp 1 -ss '+(key+.132434)+' -noaccurate_seek -i sample.mkv -map 0:v:0 -map 0:a:0 -sn -dn -c:v copy -af atrim=start='+(v==="relative"?'-0.132434':key)+' -c:a aac -b:a 192k -ac 2 '+(v==="absolute-experiment"?'-output_ts_offset -'+key+' ':'')+'-max_muxing_queue_size 2048 -avoid_negative_ts make_zero -f mp4 -movflags frag_keyframe+delay_moov+default_base_moof -frag_duration 1000000 -flush_packets 1 -y '+out);

@@ -1,12 +1,12 @@
 name: Classic iOS candidate
 on:
   push:
-    branches: [test/classic-1-0]
+    branches: [test/classic-1-0, test/classic-126]
     paths: ['CastRemote.xcodeproj/project.pbxproj', 'CastRemote/**', 'Sources/**', 'Tests/Classic/**', 'Tests/AppUpdateTests.swift', 'Scripts/classic-release.py', 'ThirdParty/MKVSubtitleExtractor/**', 'Scripts/bundle-mkv-extractor.mjs', 'Resources/CastBridgeOfflineLab.*', 'Resources/CastBridgeCaptionLab.mkv', 'Tests/IndexedCaptionNativeTests.swift', 'Tests/RemoteCaptionSlotTests.swift', 'Tests/ResolverTests.swift', 'Tests/UHDTextCopyTests.mjs', 'Resources/MKVSubtitleExtractor.js', 'Tests/IndexedCaptionTests.mjs', 'Tests/CaptionModelTests.swift', 'Tests/LocalStreamProxyTests.swift', '.github/workflows/classic-candidate.yml']
 permissions:
   contents: read
 concurrency:
-  group: classic-candidate
+  group: classic-candidate-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   media-tests:
@@ -40,6 +40,8 @@ jobs:
           cat Tests/Classic/seek.swift >> "$RUNNER_TEMP/main.swift"
             swift "$RUNNER_TEMP/main.swift"
           fi
+          swiftc -parse-as-library Sources/RDNativeResolver.swift Sources/PlaybackState.swift Tests/PlaybackRegressions.swift -o "$RUNNER_TEMP/playback-regressions"
+          "$RUNNER_TEMP/playback-regressions"
           echo 'import Foundation' > "$RUNNER_TEMP/audio.swift"
           sed -n '/^struct PacketCopyResume {/,/^}/p' Sources/CaptionModel.swift >> "$RUNNER_TEMP/audio.swift"
           cat Tests/Classic/resumeAudio.swift >> "$RUNNER_TEMP/audio.swift"
@@ -64,19 +66,20 @@ jobs:
           mkdir Payload
           ditto "$RUNNER_TEMP/out/Build/Products/Release-iphoneos/CastRemote.app" Payload/CastRemote.app
           for p in Payload/*.app/Info.plist Payload/*.app/PlugIns/*.appex/Info.plist; do
-            test "$(plutil -extract CFBundleVersion raw "$p")" = 125
+            test "$(plutil -extract CFBundleVersion raw "$p")" = 126
           done
           cmp Resources/CastBridgeOfflineLab.mp4 Payload/CastRemote.app/CastBridgeOfflineLab.mp4
           cmp Resources/CastBridgeOfflineLab.vtt Payload/CastRemote.app/CastBridgeOfflineLab.vtt
           cmp Resources/CastBridgeCaptionLab.mkv Payload/CastRemote.app/CastBridgeCaptionLab.mkv
           test "$(plutil -extract CastBridgeUpdateChannel raw Payload/CastRemote.app/Info.plist)" = classic
-          zip -qry CastBridge-125-unsigned.ipa Payload
-          unzip -tq CastBridge-125-unsigned.ipa
+          zip -qry CastBridge-126-unsigned.ipa Payload
+          unzip -tq CastBridge-126-unsigned.ipa
           python3 Scripts/classic-release.py
+          shasum -a 256 CastBridge-126-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Classic-125
-          path: CastBridge-125-unsigned.ipa
+          name: Classic-126
+          path: CastBridge-126-unsigned.ipa
           retention-days: 7
   publish-classic:
     needs: [build, media-tests]
@@ -90,7 +93,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: Classic-125
+          name: Classic-126
       - run: python3 Scripts/classic-release.py --publish
         env:
           GH_TOKEN: ${{ github.token }}
